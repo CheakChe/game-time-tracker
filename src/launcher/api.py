@@ -40,9 +40,7 @@ from launcher.tracking_loop import TrackingController, build_live_session_payloa
 from library.manager import GameLibraryManager
 from library.models import GameMeta, format_size_bytes
 from library.network import (
-    ALL_ONLINE_SOURCES,
     INTEGRATION_HEALTH,
-    NET_MONITOR,
     get_network_policy,
 )
 from library.scanners import is_game_installed

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from launcher.api import LauncherApi
+from launcher.main import main, run_self_check
 from launcher.api_helpers import (
     PROFILE_JSON_MAX_BYTES,
     annotate_scanned_games,
@@ -156,9 +157,11 @@ __all__ = [
     "load_network_policy",
     "load_ui_prefs",
     "load_window_state",
+    "main",
     "open_file_dialog",
     "open_path_in_os",
     "resolve_runtime_paths",
+    "run_self_check",
     "sanitize_ui_pref",
     "save_file_dialog",
     "save_network_policy",

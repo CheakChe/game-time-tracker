@@ -69,15 +69,15 @@ def clamp_region(
     if mon_w <= 0 or mon_h <= 0:
         return None
 
-    l, t, r, b = bounds
+    left, top, right, bottom = bounds
     # Если окно вообще не пересекается с этим монитором — не зажимаем в полосу 1px
-    if r <= mon_l or l >= mon_r or b <= mon_t or t >= mon_b:
+    if right <= mon_l or left >= mon_r or bottom <= mon_t or top >= mon_b:
         return None
 
-    local_l = max(0, l - mon_l)
-    local_t = max(0, t - mon_t)
-    local_r = min(mon_w, r - mon_l)
-    local_b = min(mon_h, b - mon_t)
+    local_l = max(0, left - mon_l)
+    local_t = max(0, top - mon_t)
+    local_r = min(mon_w, right - mon_l)
+    local_b = min(mon_h, bottom - mon_t)
     if local_r <= local_l or local_b <= local_t:
         return None
     if local_l == 0 and local_t == 0 and local_r == mon_w and local_b == mon_h:

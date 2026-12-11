@@ -59,7 +59,6 @@ class TestAchievementsAndManager(unittest.TestCase):
 
     def test_retroachievements_api_and_cloudflare_detection(self):
         """RetroAchievements Web API Key работает в обход HTML-парсинга, а Cloudflare 403 даёт понятное сообщение."""
-        import io
         orig_urlopen = urllib.request.urlopen
         orig_pol = glib.get_network_policy()
 

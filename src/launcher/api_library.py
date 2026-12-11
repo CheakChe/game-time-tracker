@@ -30,7 +30,6 @@ from library.metadata import (
     search_metadata_candidates,
 )
 from library.models import is_safe_launch_uri, slugify
-from library.network import INTEGRATION_HEALTH, is_offline_mode
 from library.scanners import (
     _pick_newer_version,
     enrich_local_game_info,

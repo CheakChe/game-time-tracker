@@ -544,6 +544,11 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                 self.assertIn("GameTimeTracker/GameTimeTracker.exe", names)
                 self.assertIn("GameTimeTracker/_internal/data.txt", names)
 
+        # Защита от регрессии коллизии launcher.pyw <-> src/launcher в PyInstaller
+        spec_txt = (BASE_DIR / 'packaging' / 'game_time_tracker.spec').read_text(encoding='utf-8')
+        self.assertIn('pyinstaller_entry.py', spec_txt)
+        self.assertIn('comtypes.test', spec_txt)
+        self.assertTrue((BASE_DIR / 'packaging' / 'pyinstaller_entry.py').is_file())
         # Headless --self-check в source-режиме
         self.assertEqual(glaunch.run_self_check(), 0)
 

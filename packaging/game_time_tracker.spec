@@ -16,6 +16,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 ROOT = Path(SPECPATH).resolve().parent  # noqa: F821
 SRC_DIR = ROOT / "src"
 UI_DIR = SRC_DIR / "ui"
+ENTRY_SCRIPT = ROOT / "packaging" / "pyinstaller_entry.py"
 
 
 def _find_icon(filename: str) -> Path | None:
@@ -32,9 +33,12 @@ def _safe_collect_all(pkg_name: str):
         return [], [], []
 
 
-def _safe_collect_submodules(pkg_name: str):
+def _safe_collect_submodules(pkg_name: str, *, exclude_prefixes: tuple[str, ...] = ()):
     try:
-        return collect_submodules(pkg_name)
+        return collect_submodules(
+            pkg_name,
+            filter=lambda name: not any(name == p or name.startswith(p + ".") for p in exclude_prefixes),
+        )
     except Exception:
         return []
 
@@ -66,8 +70,10 @@ for pkg in ("webview", "pythonnet", "clr_loader", "dxcam", "winrt"):
     binaries.extend(p_bins)
     hiddenimports.extend(p_hidden)
 
-for local_pkg in ("tracker", "library", "launcher", "comtypes"):
+for local_pkg in ("tracker", "library", "launcher"):
     hiddenimports.extend(_safe_collect_submodules(local_pkg))
+
+hiddenimports.extend(_safe_collect_submodules("comtypes", exclude_prefixes=("comtypes.test",)))
 
 # Дедупликация hiddenimports с сохранением порядка
 hiddenimports = list(dict.fromkeys(hiddenimports))
@@ -78,6 +84,7 @@ excludes = [
     "PyQt6",
     "PySide2",
     "PySide6",
+    "comtypes.test",
     "matplotlib",
     "pandas",
     "pytest",
@@ -91,7 +98,7 @@ version_file_env = os.environ.get("GTT_VERSION_FILE", "").strip()
 version_file = version_file_env if version_file_env and Path(version_file_env).is_file() else None
 
 a = Analysis(  # noqa: F821
-    [str(ROOT / "launcher.pyw")],
+    [str(ENTRY_SCRIPT)],
     pathex=[str(SRC_DIR)],
     binaries=binaries,
     datas=datas,

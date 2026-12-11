@@ -5,12 +5,11 @@ from __future__ import annotations
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List
 
 from launcher.api_helpers import api_err, api_ok, open_file_dialog, save_file_dialog
 from launcher.config import (
     load_network_policy,
-    load_ui_prefs,
     sanitize_ui_pref,
     save_network_policy,
     save_ui_prefs,

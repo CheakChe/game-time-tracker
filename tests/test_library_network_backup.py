@@ -10,7 +10,7 @@ import warnings
 import zipfile
 from pathlib import Path
 
-from tests.helpers import BASE_DIR, NetworkPolicyTestCase, glib, gtt, load_launcher_module, make_sample_game
+from tests.helpers import BASE_DIR, NetworkPolicyTestCase, glib, load_launcher_module, make_sample_game
 
 glaunch = load_launcher_module()
 
@@ -150,9 +150,7 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
     def test_stage3_library_modules_secret_sanitization_and_backup_merge(self):
         """Этап 3: пакет library/, санитизация секретов в логах/бэкапе, дубликаты ZIP, merge ачивок и restore_backup_zip."""
         import io
-        import zipfile
         import library
-        import library.backup as lib_backup
         import library.models as lib_models
         import library.network as lib_network
 
