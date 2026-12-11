@@ -162,6 +162,12 @@ def build_portable_zip(app_dir: Path, zip_path: Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser(description="Сборка портативного релиза Game Time Tracker (--onedir).")
     parser.add_argument("--version", default="", help="Ожидаемая версия или тег (например, v1.0.0) для сверки.")
     parser.add_argument("--check-version-only", action="store_true", help="Только проверить согласованность версий и выйти.")
