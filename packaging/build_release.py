@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import os
 import re
@@ -35,7 +36,7 @@ __all__ = [
 ]
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SRC_DIR = ROOT_DIR / "src"
+RUNTIME_PATH = ROOT_DIR / "src" / "launcher" / "runtime.py"
 PYPROJECT_PATH = ROOT_DIR / "pyproject.toml"
 SPEC_PATH = ROOT_DIR / "packaging" / "game_time_tracker.spec"
 BUILD_DIR = ROOT_DIR / "build"
@@ -66,12 +67,19 @@ def read_pyproject_version(pyproject_path: Path = PYPROJECT_PATH) -> str:
     return version
 
 
-def read_runtime_version() -> str:
-    """Читает APP_VERSION из src/launcher/runtime.py."""
-    if str(SRC_DIR) not in sys.path:
-        sys.path.insert(0, str(SRC_DIR))
-    from launcher.runtime import APP_VERSION
-    return str(APP_VERSION).strip()
+def read_runtime_version(runtime_path: Path = RUNTIME_PATH) -> str:
+    """Читает APP_VERSION из src/launcher/runtime.py через AST (без импорта runtime-зависимостей)."""
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "APP_VERSION":
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                return node.value.value.strip()
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "APP_VERSION":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value.strip()
+    raise ValueError(f"Константа APP_VERSION не найдена в {runtime_path}")
 
 
 def verify_versions(expected_tag_or_version: str | None = None) -> Tuple[str, Tuple[int, int, int, int]]:
