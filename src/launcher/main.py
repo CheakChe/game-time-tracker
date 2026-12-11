@@ -43,7 +43,7 @@ from launcher.runtime import (
 __all__ = ["main", "run_self_check"]
 
 
-def run_self_check() -> int:
+def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
     """
     Headless самопроверка собранного приложения (`--self-check`):
     проверяет пути APP_DIR/BUNDLE_DIR, наличие UI, локальный HTTP-сервер с CSP
@@ -64,7 +64,12 @@ def run_self_check() -> int:
     if not (UI_DIR / "js" / "app.js").is_file():
         errors.append(f"Отсутствует UI entrypoint: {UI_DIR / 'js' / 'app.js'}")
 
-    if sys.platform == "win32":
+    should_check_deps = (
+        (IS_FROZEN and sys.platform == "win32")
+        if check_runtime_deps is None
+        else bool(check_runtime_deps)
+    )
+    if should_check_deps:
         required_modules = (
             "webview",
             "psutil",
