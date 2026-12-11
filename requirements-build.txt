@@ -1,0 +1,34 @@
+# Зафиксированные зависимости для воспроизводимой Windows-сборки портативного релиза.
+# Синхронизировано с рабочим Windows-окружением проекта.
+
+# GUI (pywebview + Edge WebView2 / pythonnet)
+pywebview==6.2.1
+pythonnet==3.2.1
+clr_loader==0.3.1
+bottle==0.13.5
+proxy_tools==0.1.0
+cffi==2.0.0
+pycparser==3.0
+typing_extensions==4.15.0
+
+# Трекинг процессов, захват экрана DXGI и OCR (WinRT)
+psutil==7.2.2
+numpy==2.4.6
+opencv-python==5.1.0.95
+dxcam==0.3.0
+comtypes==1.5.0
+pillow==12.1.1
+winrt-runtime==4.2.1
+winrt-Windows.Foundation==4!10.0.28000.2957
+winrt-Windows.Foundation.Collections==4!10.0.28000.2957
+winrt-Windows.Globalization==4!10.0.28000.2957
+winrt-Windows.Graphics.Imaging==4!10.0.28000.2957
+winrt-Windows.Media.Ocr==4!10.0.28000.2957
+winrt-Windows.Storage.Streams==4!10.0.28000.2957
+
+# Инструментарий сборки PyInstaller
+pyinstaller==6.21.0
+pyinstaller-hooks-contrib==2026.6
+pefile==2024.8.26
+altgraph==0.17.5
+pywin32-ctypes==0.2.3

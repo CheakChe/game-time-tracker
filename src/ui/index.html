@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="ru">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Game Time Tracker</title>
+  <link rel="icon" type="image/x-icon" href="/app_icon.ico" />
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Top Navigation -->
+    <header class="topbar">
+      <nav class="nav-tabs">
+        <img class="brand-logo" src="/app_icon.png" alt="" data-img-fallback="hide" />
+        <button class="nav-tab active" data-nav="games" data-action="nav-set" data-nav="games">Игры</button>
+        <button class="nav-tab" data-nav="session" data-action="nav-set" data-nav="session">Текущая сессия<span id="navSessionDot"
+            class="live-dot-mini" data-dyn-display="none"></span></button>
+        <button class="nav-tab" data-nav="favorites" data-action="nav-set" data-nav="favorites">Избранное</button>
+        <button class="nav-tab" data-nav="analytics" data-action="nav-set" data-nav="analytics">Аналитика</button>
+      </nav>
+      <div class="top-actions">
+        <button id="backupBtn" class="btn" title="Резервное копирование и восстановление (.zip)"
+          data-action="backup-open">Бэкап</button>
+        <button id="netPolicyBtn" class="btn" title="Приватность и сетевые источники"
+          data-action="net-policy-open">Сеть</button>
+        <button id="healthBtn" class="btn health-btn" title="Диагностика интеграций и ошибок"
+          data-action="health-open"><span id="healthBtnDot" class="health-dot"></span><span
+            id="healthBtnText">Интеграции</span></button>
+        <button class="btn" data-action="scan-open">Сканировать ПК</button>
+        <button class="btn" data-action="manual-open">+ Добавить</button>
+        <button id="trackToggleBtn" class="btn" data-action="tracking-toggle">Запустить трекинг</button>
+      </div>
+    </header>
+
+    <div class="main-body">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-controls" data-stop-prop="1">
+          <div class="sb-sort-row">
+            <select id="sbSortSelect" class="sb-sort-select" data-change="lib-sort"
+              title="Сортировка библиотеки">
+              <option value="title">По алфавиту</option>
+              <option value="recent">По недавней игре</option>
+              <option value="playtime">По чистому времени</option>
+              <option value="store_time">По времени в магазине</option>
+              <option value="size">По размеру на диске</option>
+              <option value="rating">По оценке</option>
+              <option value="deaths">По смертям</option>
+              <option value="added">По дате добавления</option>
+            </select>
+            <button id="sbSortDirBtn" class="sb-mini-btn" title="Порядок сортировки"
+              data-action="lib-sort-dir">↑</button>
+            <button id="sbRecentQuickBtn" class="sb-mini-btn csp-u1"
+              title="Быстро: по недавним" data-action="lib-quick-recent">Нед.</button>
+            <button id="sbInstalledQuickBtn" class="sb-mini-btn csp-u1"
+              title="Только установленные на диске" data-action="lib-quick-installed">Уст.</button>
+          </div>
+          <div class="sb-search-row">
+            <div class="sb-search-box">
+              <input id="searchInput" type="text" placeholder="Поиск по названию..." data-input="sidebar-search" />
+              <button id="searchClearBtn" class="sb-search-clear" title="Очистить"
+                data-action="sidebar-search-clear">✕</button>
+            </div>
+            <button id="sbFilterBtn" class="sb-mini-btn" title="Фильтры библиотеки"
+              data-action="lib-filter-toggle" data-stop-prop="1"><svg width="14" height="14" viewBox="0 0 16 16"
+                fill="currentColor">
+                <path d="M1 3h14v1.6H1V3zm2.5 4.2h9v1.6h-9V7.2zm2.5 4.2h4V13H6v-1.6z" />
+              </svg>
+              <span id="sbFilterBadge" class="sb-filter-badge" data-dyn-display="none">0</span>
+            </button>
+          </div>
+          <div id="sbActiveChips" class="sb-active-chips" data-dyn-display="none"></div>
+        </div>
+
+        <!-- Steam-style Library Filters Popover -->
+        <div id="libFilterPopover" class="lib-filter-popover" data-stop-prop="1">
+          <div class="lfp-head">
+            <h3>Фильтры библиотеки</h3>
+            <button class="btn csp-u2"
+              data-action="lib-filter-close">✕</button>
+          </div>
+          <div id="libFilterBody" class="lfp-body"></div>
+          <div class="lfp-foot">
+            <span class="csp-u3" id="libFilterCount">Показано игр: 0</span>
+            <button class="btn csp-u4" data-action="lib-filter-reset">Сбросить
+              фильтры</button>
+          </div>
+        </div>
+
+        <div id="sidebarList" class="sidebar-list"></div>
+        <div class="sidebar-footer">
+          <div class="csp-u5">
+            <span class="csp-u6" id="ocrStatusLabel">OCR:
+              загрузка...</span>
+            <span class="csp-u7">
+              <span id="gamesCountLabel">0 игр</span>
+              <button class="csp-u8" data-action="dev-toggle" title="Dev: сетевой монитор (Alt+F9 или Ctrl+Shift+D)">DEV</button>
+            </span>
+          </div>
+          <div class="csp-u9" id="sidebarActiveMarksBar"
+            data-action="nav-set" data-nav="session" data-dyn-display="none"></div>
+        </div>
+      </aside>
+      <div id="sidebarResizer" class="sidebar-resizer" title="Потяните, чтобы изменить ширину боковой панели"></div>
+
+      <!-- Main Right Panel -->
+      <main id="mainContent" class="content"></main>
+    </div>
+  </div>
+
+  <!-- Modal: Scan Steam/Epic/GOG -->
+  <div id="scanModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <span>Поиск установленных игр (Steam, Epic Games, GOG)</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="scanModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="csp-u11" id="scanStatus">Сканирование...</div>
+        <div class="csp-u12" id="scanProgBox" data-dyn-display="none">
+          <div class="csp-u13">
+            <span id="scanProgDetail">Поиск установленных игр...</span>
+            <span class="csp-u14" id="scanProgPct">0%</span>
+          </div>
+          <div class="prog-track">
+            <div id="scanProgFill" class="prog-fill csp-u15"></div>
+          </div>
+        </div>
+        <div class="csp-u16" id="scanList"></div>
+        <label class="check-row csp-u17">
+          <input id="scanFetchCovers" type="checkbox" checked />
+          Автоматически скачать HD-обложки и описания (Steam, Epic, GOG, Wikipedia, HLTB)
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-action="modal-close" data-modal="scanModal">Отмена</button>
+        <button class="btn btn-primary" data-action="scan-confirm">Добавить выбранные</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Add Manual Game -->
+  <div id="manualModal" class="modal-backdrop">
+    <div class="modal csp-u18">
+      <div class="modal-head">
+        <span>Добавить игру вручную</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="manualModal">✕</button>
+      </div>
+      <div class="modal-body csp-u19">
+        <div class="field">
+          <label>Название игры</label>
+          <input id="manTitle" type="text" placeholder="Например: Hollow Knight" />
+        </div>
+        <div class="field">
+          <label>Исполняемый файл (.exe)</label>
+          <div class="csp-u20">
+            <input class="csp-u21" id="manExePath" type="text" placeholder="C:\Games\...\Game.exe" />
+            <button class="btn" data-action="manual-pick-exe">Обзор...</button>
+          </div>
+          <div class="csp-u22">Укажите путь к .exe — по нему
+            автоматически определятся размер, дата обновления и версия игры.</div>
+        </div>
+        <div class="field">
+          <label>Имя процесса для трекера (.exe)</label>
+          <input id="manProc" type="text" placeholder="Game.exe" />
+        </div>
+        <div class="field">
+          <label>Аргументы запуска (опционально)</label>
+          <input id="manArgs" type="text" placeholder="-windowed" />
+        </div>
+        <div class="csp-u23">
+          <label class="check-row csp-u24">
+            <input id="manFetchCover" type="checkbox" checked data-change="manual-fetch-toggle" />
+            Найти обложку и описание в интернете
+          </label>
+          <button id="manSearchCandsBtn" class="btn csp-u25"
+            data-action="manual-search-cand">Найти варианты</button>
+        </div>
+        <div class="csp-u26" id="manCandidatesBox" data-dyn-display="none">
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-action="modal-close" data-modal="manualModal">Отмена</button>
+        <button class="btn btn-primary" data-action="manual-confirm">Добавить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Import Profile JSON -->
+  <div id="importModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <span>Импорт профиля трекера (JSON)</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="importModal">✕</button>
+      </div>
+      <div class="modal-body csp-u27">
+        <div class="csp-u28">
+          Вставьте JSON из ответа LLM (можно прямо с <code>```json```</code>) или загрузите файл:
+        </div>
+        <div class="csp-u20">
+          <button class="btn" data-action="import-load-file">Загрузить .json</button>
+          <button class="btn" data-action="import-clear-text">Очистить</button>
+        </div>
+        <div class="field">
+          <textarea id="importJsonText" rows="12" placeholder='{"process_name": "Game.exe", ...}'></textarea>
+        </div>
+        <label class="check-row">
+          <input id="importApplySelected" type="checkbox" checked />
+          Применить к текущей выбранной игре (сохранить её .exe и пути логов)
+        </label>
+        <label class="check-row">
+          <input id="importMergeDefaults" type="checkbox" />
+          Дополнить ключевые слова базовым словарём
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-action="modal-close" data-modal="importModal">Отмена</button>
+        <button class="btn btn-primary" data-action="import-confirm">Импортировать</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create / Edit Annotation -->
+  <div id="annModal" class="modal-backdrop">
+    <div class="modal csp-u29">
+      <div class="modal-head">
+        <span id="annModalTitle">Пометить период</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="annModal">✕</button>
+      </div>
+      <div class="modal-body csp-u19">
+        <div class="field">
+          <label>Название метки (глава, босс, этап)</label>
+          <input id="annLabel" type="text" placeholder="Например: Глава 1 или Босс: Маргит" />
+        </div>
+        <div class="field">
+          <label>Родительская метка (для вложенности, необязательно)</label>
+          <select class="csp-u30" id="annParentId">
+            <option value="">— Без родителя (верхний уровень) —</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Начало (ISO)</label>
+          <input id="annStart" type="text" />
+        </div>
+        <div class="field">
+          <label>Конец (ISO, оставьте пустым для активной метки)</label>
+          <input id="annEnd" type="text" />
+        </div>
+        <label class="check-row">
+          <input id="annIsTest" type="checkbox" />
+          Тестовый период (скрывается фильтром «Скрыть тесты»)
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-action="modal-close" data-modal="annModal">Отмена</button>
+        <button class="btn btn-primary" data-action="ann-save">Сохранить метку</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Add / Edit Death -->
+  <div id="deathModal" class="modal-backdrop modal-nested">
+    <div class="modal csp-u31">
+      <div class="modal-head">
+        <span id="deathModalTitle">Добавить смерть</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="deathModal">✕</button>
+      </div>
+      <div class="modal-body csp-u19">
+        <div class="field">
+          <label>Дата и время (ISO)</label>
+          <div class="csp-u32">
+            <input class="csp-u21" id="deathAt" type="text" placeholder="YYYY-MM-DDTHH:MM:SS" />
+            <button type="button" class="btn csp-u33"
+              data-action="death-set-now">Сейчас</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Причина / фраза</label>
+          <input id="deathMatched" type="text"
+            placeholder="Например: Ручная запись, Босс: Преследователь, ВЫ ПОГИБЛИ" />
+        </div>
+        <div class="field">
+          <label>Заметка (необязательно)</label>
+          <input id="deathNote" type="text" placeholder="Например: 2-я фаза, кончился эстус" />
+        </div>
+      </div>
+      <div class="modal-foot csp-u34">
+        <div>
+          <button id="deathDeleteBtn" class="btn btn-danger"
+            data-action="death-delete-editing" data-dyn-display="none">Удалить</button>
+        </div>
+        <div class="csp-u20">
+          <button class="btn" data-action="modal-close" data-modal="deathModal">Отмена</button>
+          <button class="btn btn-primary" data-action="death-save">Сохранить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Edit Store Playtime -->
+  <div id="storeTimeModal" class="modal-backdrop">
+    <div class="modal csp-u35">
+      <div class="modal-head">
+        <span>Время в магазине (вручную)</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="storeTimeModal">✕</button>
+      </div>
+      <div class="modal-body csp-u19">
+        <div class="csp-u28">
+          Укажите накопленное время из Steam / Epic / GOG, если оно не подтянулось автоматически. На точную аналитику
+          трекера это поле не влияет.
+        </div>
+        <div class="csp-u36">
+          <div class="field">
+            <label>Часы</label>
+            <input id="storeTimeHours" type="number" min="0" max="99999" step="1" value="0" />
+          </div>
+          <div class="field">
+            <label>Минуты</label>
+            <input id="storeTimeMins" type="number" min="0" max="59" step="1" value="0" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot csp-u34">
+        <button class="btn btn-danger" data-action="store-time-reset">Сбросить</button>
+        <div class="csp-u20">
+          <button class="btn" data-action="modal-close" data-modal="storeTimeModal">Отмена</button>
+          <button class="btn btn-primary" data-action="store-time-save">Сохранить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Pick Metadata Source / Version (Original vs Remake / HLTB) -->
+  <div id="refreshCandModal" class="modal-backdrop">
+    <div class="modal csp-u37">
+      <div class="modal-head">
+        <span>Выбрать источник / версию игры</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="refreshCandModal">✕</button>
+      </div>
+      <div class="modal-body csp-u19">
+        <div class="csp-u38">
+          <button id="refModeMainBtn" class="btn btn-primary csp-u39"
+            data-action="refresh-cand-mode" data-mode="main">Основной источник</button>
+          <button id="refModeHltbBtn" class="btn csp-u39"
+            data-action="refresh-cand-mode" data-mode="hltb">Только HLTB (прохождение)</button>
+        </div>
+        <div class="csp-u28" id="refCandHint">
+          Выберите нужную версию (оригинал, ремейк, HLTB) — выбор сохранится и будет использоваться при будущих нажатиях
+          «Обновить данные».
+        </div>
+        <div class="csp-u20">
+          <input class="csp-u40" id="refCandQuery" type="text" placeholder="Название игры (можно с годом, напр. Silent Hill 2 2001)"
+            data-keydown="refresh-cand-search" data-key="Enter" />
+          <button class="btn btn-primary" data-action="refresh-cand-search">Найти</button>
+        </div>
+        <div class="csp-u41" id="refCandBox">
+          <div class="csp-u42">Нажмите «Найти» для поиска в Steam, GOG, HLTB
+            и Wikipedia...</div>
+        </div>
+        <label id="refForceCoverWrap" class="check-row csp-u43" data-dyn-display="none">
+          <input id="refForceCover" type="checkbox" />
+          Перезаписать мою ручную обложку обложкой из этого источника
+        </label>
+      </div>
+      <div class="modal-foot csp-u44">
+        <button class="btn" data-action="modal-close" data-modal="refreshCandModal">Отмена</button>
+        <button class="btn btn-primary" data-action="refresh-cand-confirm">Обновить по выбранному</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Privacy & Network Sources -->
+  <div id="netPolicyModal" class="modal-backdrop">
+    <div class="modal csp-u45">
+      <div class="modal-head">
+        <span>Приватность и сетевые источники</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="netPolicyModal">✕</button>
+      </div>
+      <div class="modal-body csp-u46">
+        <label class="check-row csp-u47">
+          <input id="netOfflineCb" type="checkbox" data-change="net-offline-toggle" />
+          <span>Офлайн-режим (полностью отключить все внешние запросы)</span>
+        </label>
+        <div class="csp-u48">
+          В офлайн-режиме при добавлении и обновлении игр используются только локальные данные с диска; названия игр
+          никуда не отправляются.
+        </div>
+        <div class="csp-u49" id="netSourcesWrap">
+          <div class="csp-u50">
+            <span class="csp-u51">Разрешённые онлайн-источники</span>
+            <span class="csp-u52">
+              <button class="btn csp-u53"
+                data-action="net-sources-all" data-enabled="1">Включить все</button>
+              <button class="btn csp-u53"
+                data-action="net-sources-all" data-enabled="0">Снять все</button>
+            </span>
+          </div>
+          <div class="csp-u54" id="netSourcesList">
+          </div>
+        </div>
+        <div class="field csp-u24">
+          <label class="csp-u3">RetroAchievements Web API Key <span class="csp-u55">(опционально, обходит Cloudflare 403)</span></label>
+          <input id="netRaApiKeyInput" type="password" placeholder="Вставьте ключ с retroachievements.org/settings"
+            autocomplete="off" />
+        </div>
+      </div>
+      <div class="modal-foot csp-u56">
+        <button class="btn" data-action="net-open-dev">Журнал запросов (Dev)</button>
+        <div class="csp-u20">
+          <button class="btn" data-action="modal-close" data-modal="netPolicyModal">Отмена</button>
+          <button class="btn btn-primary" data-action="net-policy-save">Сохранить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Manual ZIP Backup & Restore -->
+  <!-- Modal: Выбор источника ачивок -->
+  <div id="achSourceModal" class="modal-backdrop">
+    <div class="modal csp-u57" data-stop-prop="1">
+      <div class="modal-head">
+        <h3>Выбрать источник ачивок</h3>
+        <button class="btn btn-icon" data-action="modal-close" data-modal="achSourceModal">✕</button>
+      </div>
+      <div class="modal-body csp-u58">
+        <div class="csp-u59" id="achSourceHint"></div>
+        <div class="csp-u60">
+          Локальные и базовые режимы</div>
+        <div id="achLocalSourcesBox"></div>
+        <div class="csp-u61">
+          <div class="csp-u62">
+            Онлайн-каталоги (ручные отметки)</div>
+          <div class="ach-seg">
+            <button id="achProvSteamBtn" class="active" data-action="ach-provider" data-provider="steam_web">Steam</button>
+            <button id="achProvEpicBtn" data-action="ach-provider" data-provider="epic_web">Epic Games</button>
+            <button id="achProvRaBtn" data-action="ach-provider" data-provider="retroachievements">RetroAchievements</button>
+          </div>
+        </div>
+        <div class="csp-u63">
+          <input class="csp-u64" id="achSourceSearchInput" type="text" placeholder="Название игры или числовой Steam AppID..."
+            data-keydown="ach-search-web" data-key="Enter" />
+          <button class="btn btn-primary csp-u65" data-action="ach-search-web">Найти</button>
+        </div>
+        <div id="achWebCandidatesBox"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-action="modal-close" data-modal="achSourceModal">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="achImportModal" class="modal-backdrop">
+    <div class="modal csp-u57" data-stop-prop="1">
+      <div class="modal-head">
+        <h3>Импорт ачивок (CSV / JSON / HTML TrueAchievements)</h3>
+        <button class="btn btn-icon" data-action="modal-close" data-modal="achImportModal">✕</button>
+      </div>
+      <div class="modal-body csp-u66">
+        <div class="csp-u67">
+          Поддерживаются <b>CSV/TSV</b>, <b>JSON</b>, сохранённая HTML-страница или скопированный фрагмент с
+          <b>TrueAchievements / TrueSteamAchievements</b>, а также простой список «Название — Описание».
+          Флаги TA (<i>Missable, Difficulty</i> → <b>Ограничение</b>; <i>Cumulative, Collectable</i> →
+          <b>Накопительная</b>; <i>Main Storyline</i> → <b>Разовая</b>) проставляются автоматически.
+        </div>
+        <div class="csp-u68">
+          <label class="csp-u69">
+            <span>Режим:</span>
+            <select id="achImportMode" class="ach-filter-sel csp-u70">
+              <option value="merge" selected>Объединить с текущими (сохранить отметки)</option>
+              <option value="replace">Заменить весь список</option>
+            </select>
+          </label>
+          <button class="btn btn-primary csp-u71" data-action="ach-import-file">Выбрать
+            файл...</button>
+        </div>
+        <div>
+          <div class="csp-u72">Или вставьте CSV / JSON / HTML / текст
+            из буфера обмена:</div>
+          <textarea class="csp-u73" id="achImportText" rows="8"
+            placeholder="Вставьте сюда содержимое CSV, JSON, HTML со страницы TrueAchievements или строки вида:&#10;Без радио — Пройти игру, не включая радио"></textarea>
+        </div>
+        <div class="csp-u74" id="achImportFeedback" data-dyn-display="none"></div>
+      </div>
+      <div class="modal-foot csp-u75">
+        <button class="btn"
+          data-action="ach-import-clear">Очистить</button>
+        <div class="csp-u20">
+          <button class="btn" data-action="modal-close" data-modal="achImportModal">Закрыть</button>
+          <button class="btn btn-primary" data-action="ach-import-text">Импортировать из текста</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="backupModal" class="modal-backdrop">
+    <div class="modal csp-u18">
+      <div class="modal-head">
+        <span>Резервное копирование (.zip)</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="backupModal">✕</button>
+      </div>
+      <div class="modal-body csp-u46">
+        <!-- Export section -->
+        <div class="csp-u76">
+          <div class="csp-u77">Создать резервную копию</div>
+          <div class="csp-u78">
+            В архив попадут история сессий (<code>timeline.jsonl</code>), метки, профили OCR, метаданные, настройки и
+            ваши ручные обложки с проверкой целостности SHA-256.
+          </div>
+          <label class="check-row csp-u79">
+            <input id="backupAllCoversCb" type="checkbox" data-change="backup-stats-refresh" />
+            <span>Включить все обложки (включая скачанные из магазинов)</span>
+          </label>
+          <div class="csp-u80">
+            <span class="csp-u3" id="backupStatsText">Подсчёт данных…</span>
+            <button id="backupExportBtn" class="btn btn-primary" data-action="backup-export">Сохранить .zip</button>
+          </div>
+        </div>
+
+        <!-- Restore section -->
+        <div class="csp-u76">
+          <div class="csp-u77">Восстановить из архива</div>
+          <div class="csp-u81">
+            <label class="check-row csp-u82">
+              <input type="radio" name="backupRestoreMode" value="merge" checked />
+              <span><strong class="csp-u83">Объединить (безопасно)</strong> — добавит отсутствующие игры и аккуратно
+                объединит логи и метки без потери новых сессий.</span>
+            </label>
+            <label class="check-row csp-u82">
+              <input type="radio" name="backupRestoreMode" value="replace" />
+              <span><strong class="csp-u83">Полная замена</strong> — полностью восстановит библиотеку из архива
+                (текущие данные сохранятся в <code>backup_before_restore.zip</code>).</span>
+            </label>
+          </div>
+          <div class="csp-u84" id="backupInspectBox" data-dyn-display="none">
+          </div>
+          <div class="csp-u85">
+            <button id="backupPickBtn" class="btn" data-action="backup-pick-zip">Выбрать .zip…</button>
+            <button id="backupConfirmCancelBtn" class="btn"
+              data-action="backup-restore-cancel" data-dyn-display="none">Сбросить</button>
+            <button id="backupConfirmRestoreBtn" class="btn btn-primary"
+              data-action="backup-restore-confirm" data-dyn-display="none">Восстановить</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot csp-u86">
+        <button class="btn" data-action="modal-close" data-modal="backupModal">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Session Detail View -->
+  <div id="sessionDetailModal" class="modal-backdrop">
+    <div class="modal csp-u87">
+      <div class="modal-head">
+        <div class="csp-u88">
+          <span class="csp-u89" id="sessDetTitle">Детали
+            сессии</span>
+          <span class="csp-u90" id="sessDetRange"></span>
+        </div>
+        <div class="csp-u91">
+          <button id="sessDetOpenGameBtn" class="btn csp-u25"
+            data-action="sess-detail-open-game" data-dyn-display="none">Открыть игру</button>
+          <button class="btn csp-u10" data-action="modal-close" data-modal="sessionDetailModal">✕</button>
+        </div>
+      </div>
+      <div id="sessDetBody" class="modal-body csp-u92">
+        <div class="csp-u93">Загрузка деталей сессии...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Custom Confirmation Dialog -->
+  <div id="appConfirmModal" class="modal-backdrop modal-confirm">
+    <div class="modal csp-u31">
+      <div class="modal-head">
+        <div class="csp-u94">
+          <span class="csp-u95" id="appConfirmIcon"></span>
+          <span id="appConfirmTitle">Подтверждение</span>
+        </div>
+        <button class="btn csp-u10" data-action="confirm-resolve" data-val="0">✕</button>
+      </div>
+      <div class="modal-body csp-u49">
+        <div class="csp-u96" id="appConfirmMessage">
+        </div>
+        <div class="csp-u97" id="appConfirmDetail" data-dyn-display="none"></div>
+      </div>
+      <div class="modal-foot csp-u44">
+        <button id="appConfirmCancelBtn" class="btn" data-action="confirm-resolve" data-val="0">Отмена</button>
+        <button id="appConfirmOkBtn" class="btn btn-danger" data-action="confirm-resolve" data-val="1">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Game Rating, Review & Completed -->
+  <div id="gameReviewModal" class="modal-backdrop">
+    <div class="modal csp-u98">
+      <div class="modal-head">
+        <span>Оценка и отзыв</span>
+        <button class="btn csp-u10" data-action="modal-close" data-modal="gameReviewModal">✕</button>
+      </div>
+      <div class="modal-body csp-u46">
+        <div class="field">
+          <label>Оценка (от 0.1 до 10.0)</label>
+          <div class="csp-u94">
+            <input class="csp-u99" id="reviewRatingInput" type="number" min="0.1" max="10.0" step="0.1" placeholder="Нет оценки" data-input="review-rating-num" />
+            <input class="csp-u100" id="reviewRatingRange" type="range" min="0.1" max="10.0" step="0.1" value="8.0" data-input="review-rating-range" />
+            <button class="btn csp-u101"
+              data-action="review-rating-clear">Убрать</button>
+          </div>
+        </div>
+        <label class="lfp-check csp-u102">
+          <input id="reviewCompletedInput" type="checkbox" />
+          <span>Игра завершена (пройдена)</span>
+        </label>
+        <div class="field">
+          <label>Отзыв / впечатления</label>
+          <textarea class="csp-u103" id="reviewTextInput" rows="5"
+            placeholder="Напишите впечатления, заметки о прохождении или что понравилось / не понравилось..."></textarea>
+        </div>
+      </div>
+      <div class="modal-foot csp-u44">
+        <button class="btn" data-action="modal-close" data-modal="gameReviewModal">Отмена</button>
+        <button class="btn btn-primary" data-action="review-save">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="healthModal" class="modal-backdrop">
+    <div class="modal csp-u104">
+      <div class="modal-head">
+        <div class="csp-u94">
+          <h3 class="csp-u24">Диагностика интеграций</h3>
+          <span id="healthModalOverall" class="health-badge ok">Всё работает</span>
+        </div>
+        <button class="btn" data-action="modal-close" data-modal="healthModal">✕</button>
+      </div>
+      <div class="modal-body csp-u105">
+        <div id="healthModalSummary" class="health-summary-bar"></div>
+        <div class="health-sec-title"><span>Сетевые источники</span></div>
+        <div id="healthNetGrid" class="health-grid"></div>
+        <div class="health-sec-title"><span>Локальные модули и ОС</span></div>
+        <div id="healthLocalGrid" class="health-grid"></div>
+        <div class="health-sec-title">
+          <span>Журнал сбоев (текущая сессия)</span>
+          <span class="csp-u106" id="healthErrCountLabel"></span>
+        </div>
+        <div id="healthLogList" class="health-log-list"></div>
+      </div>
+      <div class="modal-foot csp-u107">
+        <div class="csp-u20">
+          <button class="btn" data-action="health-open-log">Открыть лог-файл</button>
+          <button class="btn" data-action="health-clear">Сбросить счётчики</button>
+        </div>
+        <div class="csp-u20">
+          <button class="btn" data-action="health-refresh">Обновить</button>
+          <button class="btn btn-primary" data-action="modal-close" data-modal="healthModal">Закрыть</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="bgJobToast" class="bg-job-toast">
+    <div class="csp-u108">
+      <span class="csp-u109" id="bgJobTitle">Обработка...</span>
+      <span class="csp-u110" id="bgJobPct">0%</span>
+    </div>
+    <div class="csp-u111" id="bgJobDetail">
+    </div>
+    <div class="prog-track">
+      <div id="bgJobFill" class="prog-fill csp-u112"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+
+  <script type="module" src="/ui/js/app.js"></script>
+</body>
+
+</html>

@@ -1,0 +1,221 @@
+"""
+Локальный HTTP-сервер (127.0.0.1:<port>) для отдачи офлайн-UI и кэшированных ассетов.
+
+Безопасность:
+- Проверка заголовка Host (только 127.0.0.1:<port> и localhost:<port>).
+- Строгий белый список путей:
+  - `/`, `/index.html` → `ui/index.html` (Cache-Control: no-cache + Content-Security-Policy);
+  - `/ui/*` — статика модульного фронтенда (`.html`, `.css`, `.js`, `.mjs`, `.svg`, `.png`, `.ico`, Cache-Control: no-cache);
+  - `/app_icon.png`, `/app_icon.ico` (Cache-Control: public, max-age=86400);
+  - `/games/<slug>/assets/*` и `/games/<slug>/assets/achievements/*` (только изображения, Cache-Control: immutable).
+- Запрещена отдача `.json`, `.jsonl` и любых файлов вне allowlist; защита от Path Traversal через resolve().relative_to().
+- Явная карта Content-Type для .js/.css/.html (на Windows реестр может возвращать text/plain для .js и ломать ES-модули).
+"""
+
+from __future__ import annotations
+
+import http.server
+import mimetypes
+import threading
+import urllib.parse
+from pathlib import Path
+from typing import Dict, Optional, Set, Tuple
+
+from launcher.runtime import (
+    APP_ICON_ICO_PATH,
+    APP_ICON_PNG_PATH,
+    BUNDLE_DIR,
+    UI_DIR,
+    UI_HTML_PATH,
+    boot_log,
+)
+from library.models import validate_slug
+from library.network import INTEGRATION_HEALTH
+
+__all__ = [
+    "ALLOWED_GAME_ASSET_EXTS",
+    "ALLOWED_UI_ASSET_EXTS",
+    "STATIC_MIME_TYPES",
+    "UI_CONTENT_SECURITY_POLICY",
+    "_start_local_asset_server",
+    "start_local_asset_server",
+]
+
+ALLOWED_GAME_ASSET_EXTS: Set[str] = {".jpg", ".jpeg", ".png", ".webp", ".ico"}
+ALLOWED_UI_ASSET_EXTS: Set[str] = {".html", ".css", ".js", ".mjs", ".svg", ".png", ".ico"}
+
+STATIC_MIME_TYPES: Dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+}
+
+
+UI_CONTENT_SECURITY_POLICY: str = (
+    "default-src 'self'; script-src 'self'; img-src 'self' data:; "
+    "style-src 'self'; object-src 'none'; "
+    "base-uri 'none'; frame-ancestors 'none'"
+)
+
+
+def _guess_content_type(target: Path) -> str:
+    ext = target.suffix.lower()
+    if ext in STATIC_MIME_TYPES:
+        return STATIC_MIME_TYPES[ext]
+    ctype, _ = mimetypes.guess_type(str(target))
+    return ctype or "application/octet-stream"
+
+
+def _resolve_ui_root(base_root: Path, bundle_root: Path, ui_dir: Optional[Path]) -> Path:
+    """Определяет каталог статики UI с поддержкой source- и frozen-режима (PyInstaller)."""
+    if ui_dir is not None:
+        return ui_dir.resolve()
+    for cand in (
+        base_root / "src" / "ui",
+        base_root / "ui",
+        bundle_root / "src" / "ui",
+        bundle_root / "ui",
+        UI_DIR,
+    ):
+        if cand.is_dir():
+            return cand.resolve()
+    return (base_root / "src" / "ui").resolve()
+
+
+def _resolve_icon_asset(filename: str, base_root: Path, bundle_root: Path, fallback: Path) -> Path:
+    """Ищет иконку приложения в пользовательской папке, затем в ресурсах сборки."""
+    for cand in (
+        base_root / filename,
+        base_root / "assets" / filename,
+        bundle_root / filename,
+        bundle_root / "assets" / filename,
+    ):
+        if cand.is_file():
+            return cand
+    return fallback
+
+
+def start_local_asset_server(
+    base_dir: Path,
+    games_dir: Path,
+    *,
+    ui_dir: Optional[Path] = None,
+    bundle_dir: Optional[Path] = None,
+) -> Tuple[http.server.ThreadingHTTPServer, int]:
+    """Поднимает фоновый локальный HTTP-сервер на 127.0.0.1:0 и возвращает (server, port)."""
+    base_root = base_dir.resolve()
+    games_root = games_dir.resolve()
+    bundle_root = (bundle_dir if bundle_dir is not None else BUNDLE_DIR).resolve()
+    ui_root = _resolve_ui_root(base_root, bundle_root, ui_dir)
+
+    class LocalHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return  # без лишнего шума в консоли
+
+        def do_GET(self):
+            try:
+                self._handle_get()
+            except Exception as e:
+                INTEGRATION_HEALTH.record_error(
+                    "local_http",
+                    "runtime",
+                    f"Ошибка локального HTTP-сервера: {type(e).__name__}: {e}",
+                    context=str(getattr(self, "path", "")),
+                )
+                boot_log(f"[LocalHandler] GET error on {getattr(self, 'path', '')}: {e}")
+                try:
+                    self.send_error(500)
+                except OSError:
+                    pass
+
+        def _handle_get(self):
+            host = (self.headers.get("Host") or "").strip().lower()
+            port = self.server.server_address[1]
+            allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if not host or host not in allowed_hosts:
+                self.send_error(403)
+                return
+
+            parsed = urllib.parse.urlparse(self.path)
+            rel = urllib.parse.unquote(parsed.path).lstrip("/")
+            cache_control = "no-cache"
+
+            if rel in ("", "index.html"):
+                cand_ui_index = ui_root / "index.html"
+                target = cand_ui_index if cand_ui_index.is_file() else UI_HTML_PATH
+            elif rel == "app_icon.png":
+                target = _resolve_icon_asset("app_icon.png", base_root, bundle_root, APP_ICON_PNG_PATH)
+                cache_control = "public, max-age=86400"
+            elif rel == "app_icon.ico":
+                target = _resolve_icon_asset("app_icon.ico", base_root, bundle_root, APP_ICON_ICO_PATH)
+                cache_control = "public, max-age=86400"
+            elif rel.startswith("ui/"):
+                cand = (ui_root / rel[3:]).resolve()
+                try:
+                    cand.relative_to(ui_root)
+                except ValueError:
+                    self.send_error(403)
+                    return
+                if cand.suffix.lower() not in ALLOWED_UI_ASSET_EXTS:
+                    self.send_error(403)
+                    return
+                target = cand
+                cache_control = "no-cache"
+            elif rel.startswith("games/"):
+                cand = (games_root / rel[6:]).resolve()
+                try:
+                    rel_parts = cand.relative_to(games_root).parts
+                except ValueError:
+                    self.send_error(403)
+                    return
+                if not rel_parts:
+                    self.send_error(403)
+                    return
+                try:
+                    validate_slug(rel_parts[0])
+                except ValueError:
+                    self.send_error(403)
+                    return
+                is_game_asset = len(rel_parts) == 3 and rel_parts[1] == "assets"
+                is_ach_icon = len(rel_parts) == 4 and rel_parts[1] == "assets" and rel_parts[2] == "achievements"
+                if not (is_game_asset or is_ach_icon) or cand.suffix.lower() not in ALLOWED_GAME_ASSET_EXTS:
+                    self.send_error(403)
+                    return
+                target = cand
+                cache_control = "public, max-age=31536000, immutable"
+            else:
+                self.send_error(404)
+                return
+
+            if not target.exists() or not target.is_file():
+                self.send_error(404)
+                return
+
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", _guess_content_type(target))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            if target.suffix.lower() == ".html":
+                self.send_header("Content-Security-Policy", UI_CONTENT_SECURITY_POLICY)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return server, port
+
+
+_start_local_asset_server = start_local_asset_server

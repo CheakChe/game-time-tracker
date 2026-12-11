@@ -1,0 +1,38 @@
+# Пользовательские данные и секреты (app_config.json содержит ra_api_key)
+games/
+logs/
+app_config.json
+.launcher.lock
+backup_before_restore.zip
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+
+# Сборка PyInstaller
+build/
+dist/
+*.spec.bak
+
+# Кэши линтеров и тестов
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# IDE и ОС
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+desktop.ini
+.DS_Store

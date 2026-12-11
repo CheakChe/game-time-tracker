@@ -1,0 +1,122 @@
+name: Release Portable Windows
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия для сверки (оставьте пустым, чтобы взять из pyproject.toml)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tests & version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install linter (ruff)
+        run: python -m pip install --upgrade pip ruff
+
+      - name: Lint Python code
+        run: ruff check src tests launcher.pyw packaging
+
+      - name: Verify version matches tag
+        shell: pwsh
+        run: |
+          $expected = "${{ github.event_name == 'push' && github.ref_name || inputs.version }}"
+          if ($expected) {
+            python packaging/build_release.py --check-version-only --version $expected
+          } else {
+            python packaging/build_release.py --check-version-only
+          }
+
+      - name: Run full test suite
+        run: python -W error::SyntaxWarning -m unittest discover -s tests -v
+
+  build:
+    name: Build Windows portable (--onedir)
+    runs-on: windows-latest
+    needs: verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements-build.txt"
+
+      - name: Install pinned build & runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Build portable .exe archive and run --self-check
+        shell: pwsh
+        run: |
+          $expected = "${{ github.event_name == 'push' && github.ref_name || inputs.version }}"
+          if ($expected) {
+            python packaging/build_release.py --version $expected
+          } else {
+            python packaging/build_release.py
+          }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-time-tracker-win64-portable
+          path: |
+            dist/GameTimeTracker-v*-win64-portable.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: game-time-tracker-win64-portable
+          path: release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/GameTimeTracker-v*-win64-portable.zip
+            release-assets/SHA256SUMS.txt
