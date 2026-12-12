@@ -1,250 +1,67 @@
-"""Доменный миксин LauncherApi: библиотека игр, сканеры, профили, метаданные, обложки, запуск/закрытие."""
+"""Доменный миксин LauncherApi: библиотека игр, профили, метаданные, обложки, запуск/закрытие."""
 
 from __future__ import annotations
 
 import copy
 import json
-import threading
 import time
-import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from launcher.api_helpers import (
+    build_llm_profile_prompt,
+    copy_text_to_windows_clipboard,
     PROFILE_JSON_MAX_BYTES,
-    annotate_scanned_games,
     api_err,
+    api_from_result,
     api_ok,
-    apply_scanned_games,
-    effective_store_playtime_sec,
+    apply_meta_settings_update,
+    close_game_processes,
+    merge_local_scan_into_meta,
     open_file_dialog,
+    require_valid_slug,
     save_file_dialog,
+    validate_dialog_path,
 )
-from launcher.runtime import boot_log, open_path_in_os, send_win32_wm_close
+from launcher.runtime import boot_log, open_path_in_os
+from library.controls import detect_game_controls as _detect_game_controls
 from library.metadata import (
     _title_match_score,
     apply_hltb_only_candidate,
     apply_selected_candidate,
     fetch_and_cache_metadata,
     search_hltb_candidates,
+    search_media_candidates,
     search_metadata_candidates,
 )
-from library.models import is_safe_launch_uri, slugify
+from library.models import (
+    is_safe_launch_uri,
+    is_safe_local_dir_path,
+    is_safe_local_executable_path,
+    normalize_tags,
+    slugify,
+    sync_play_status_and_completed,
+)
 from library.scanners import (
-    _pick_newer_version,
     enrich_local_game_info,
+    get_store_scanner,
     normalize_title_key,
     resolve_game_install_dir,
     scan_all_stores,
-    scan_epic_games,
-    scan_gog_games,
-    scan_steam_games,
 )
-from tracker.capture import IS_WINDOWS
-from tracker.io_utils import atomic_write_json
-from tracker.models import parse_imported_profile_json
+from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
+from tracker.io_utils import atomic_write_json, has_symlink_in_path, read_text_bounded
+from tracker.models import parse_imported_profile_json, sanitize_profile_dict
+from tracker.ocr_sandbox import run_ocr_sandbox
 
 __all__ = ["LibraryApiMixin"]
 
 
 class LibraryApiMixin:
-    def _set_scan_progress(
-        self,
-        *,
-        active: bool,
-        phase: str,
-        current: int = 0,
-        total: int = 0,
-        percent: Optional[int] = None,
-        message: str = "",
-        detail: str = "",
-        result: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        if percent is None:
-            pct = int(round((current / total) * 100)) if total > 0 else 0
-        else:
-            pct = int(percent)
-        with self._lock:
-            self._scan_job = {
-                "active": bool(active),
-                "phase": phase,
-                "current": int(current),
-                "total": int(total),
-                "percent": max(0, min(100, pct)),
-                "message": message,
-                "detail": detail,
-                "result": result,
-            }
-
-    def scan_installed_games(self) -> Dict[str, Any]:
-        diag: List[str] = []
-        scanned = scan_all_stores(debug_log=diag)
-        for line in diag:
-            boot_log(f"[SCAN] {line}")
-        return api_ok(games=annotate_scanned_games(self._lib, scanned))
-
-    def add_scanned_games(self, selected: List[Dict[str, Any]], fetch_covers: bool = True) -> Dict[str, Any]:
-        _added, _updated, msg = apply_scanned_games(self._lib, list(selected or []), fetch_covers=fetch_covers)
-        self._games_dirty = True
-        self._reload_history_totals()
-        return api_ok(message=msg)
-
-    def get_scan_progress(self) -> Dict[str, Any]:
-        with self._lock:
-            return api_ok(**dict(self._scan_job))
-
-    def start_scan_installed_games(self) -> Dict[str, Any]:
-        with self._lock:
-            if self._scan_job.get("active"):
-                return api_err("Сканирование или импорт уже выполняется.")
-        self._set_scan_progress(
-            active=True,
-            phase="scanning",
-            current=0,
-            total=4,
-            percent=8,
-            message="Сканирую Steam...",
-            detail="Поиск библиотек и манифестов appmanifest_*.acf",
-        )
-
-        def _worker() -> None:
-            try:
-                diag: List[str] = []
-                steam_games = scan_steam_games()
-                self._set_scan_progress(
-                    active=True,
-                    phase="scanning",
-                    current=1,
-                    total=4,
-                    percent=32,
-                    message="Сканирую Epic Games...",
-                    detail=f"Steam: найдено {len(steam_games)}. Читаю манифесты и размеры Epic...",
-                )
-                epic_games = scan_epic_games(debug_log=diag)
-                self._set_scan_progress(
-                    active=True,
-                    phase="scanning",
-                    current=2,
-                    total=4,
-                    percent=68,
-                    message="Сканирую GOG...",
-                    detail=f"Steam: {len(steam_games)}, Epic: {len(epic_games)}",
-                )
-                gog_games = scan_gog_games()
-                for line in diag:
-                    boot_log(f"[SCAN] {line}")
-
-                scanned = list(steam_games) + list(epic_games) + list(gog_games)
-                scanned.sort(key=lambda g: g.title.lower())
-
-                self._set_scan_progress(
-                    active=True,
-                    phase="scanning",
-                    current=3,
-                    total=4,
-                    percent=88,
-                    message="Сопоставляю с библиотекой...",
-                    detail=f"Найдено игр: {len(scanned)}",
-                )
-                out = annotate_scanned_games(self._lib, scanned)
-                self._set_scan_progress(
-                    active=False,
-                    phase="scan_done",
-                    current=4,
-                    total=4,
-                    percent=100,
-                    message=f"Сканирование завершено: найдено {len(out)}",
-                    detail="",
-                    result={"games": out},
-                )
-            except Exception as e:
-                boot_log(f"[SCAN] ERROR: {traceback.format_exc()}")
-                self._set_scan_progress(
-                    active=False,
-                    phase="error",
-                    percent=0,
-                    message=f"Ошибка сканирования: {e}",
-                )
-
-        threading.Thread(target=_worker, daemon=True).start()
-        return api_ok()
-
-    def start_add_scanned_games(self, selected: List[Dict[str, Any]], fetch_covers: bool = True) -> Dict[str, Any]:
-        items = list(selected or [])
-        if not items:
-            return api_ok(message="Ничего не выбрано.")
-        with self._lock:
-            if self._scan_job.get("active"):
-                return api_err("Операция уже выполняется.")
-        total = len(items)
-        self._set_scan_progress(
-            active=True,
-            phase="importing",
-            current=0,
-            total=total,
-            percent=2,
-            message=f"Подготовка ({total} игр)...",
-            detail="",
-        )
-
-        def _worker() -> None:
-            try:
-                def _on_item(idx: int, tot: int, title_lbl: str) -> None:
-                    base_pct = int(((idx - 1) / tot) * 100)
-                    self._set_scan_progress(
-                        active=True,
-                        phase="importing",
-                        current=idx,
-                        total=tot,
-                        percent=max(3, base_pct),
-                        message=f"Обработка ({idx}/{tot}): {title_lbl}",
-                        detail="Сохраняю профиль и привязку к магазину...",
-                    )
-
-                def _on_cover(idx: int, tot: int, title_lbl: str) -> None:
-                    mid_pct = int(((idx - 0.5) / tot) * 100)
-                    self._set_scan_progress(
-                        active=True,
-                        phase="importing",
-                        current=idx,
-                        total=tot,
-                        percent=max(5, mid_pct),
-                        message=f"Загружаю метаданные ({idx}/{tot}): {title_lbl}",
-                        detail="Запросы: Steam, Epic, GOG, Wikipedia, HLTB и HD-обложки...",
-                    )
-
-                _added, _updated, msg = apply_scanned_games(
-                    self._lib,
-                    items,
-                    fetch_covers=fetch_covers,
-                    on_item_start=_on_item,
-                    on_cover_start=_on_cover,
-                )
-                self._games_dirty = True
-                self._reload_history_totals()
-                self._set_scan_progress(
-                    active=False,
-                    phase="import_done",
-                    current=total,
-                    total=total,
-                    percent=100,
-                    message=msg,
-                    detail="",
-                    result=api_ok(message=msg),
-                )
-            except Exception as e:
-                boot_log(f"[IMPORT] ERROR: {traceback.format_exc()}")
-                self._set_scan_progress(
-                    active=False,
-                    phase="error",
-                    percent=0,
-                    message=f"Ошибка импорта: {e}",
-                )
-
-        threading.Thread(target=_worker, daemon=True).start()
-        return api_ok()
-
     def pick_exe_file(self) -> Dict[str, Any]:
+        win_err = self._require_window()
+        if win_err:
+            return win_err
         p = open_file_dialog(
             self._window,
             self._webview,
@@ -275,7 +92,11 @@ class LibraryApiMixin:
         fetch_cover: bool = True,
         selected_candidate: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
         clean_exe = str(exe_path or "").strip().strip('"').strip("'").strip()
+        if clean_exe and not is_safe_local_executable_path(clean_exe):
+            return api_err("Недопустимый путь к .exe (сетевые UNC-пути и скрипты .bat/.ps1/.cmd/.vbs/.lnk запрещены).")
         proc = (process_name or (Path(clean_exe).name if clean_exe else "") or f"{slugify(title)}.exe").strip()
 
         matched_store_game = None
@@ -303,12 +124,19 @@ class LibraryApiMixin:
                         break
             except (ImportError, OSError):
                 pass
+        if clean_exe and not is_safe_local_executable_path(clean_exe):
+            clean_exe = ""
 
         smart_dir = ""
         if matched_store_game and matched_store_game.install_dir:
             smart_dir = matched_store_game.install_dir
         elif clean_exe:
             smart_dir = resolve_game_install_dir(clean_exe)
+        if smart_dir and not is_safe_local_dir_path(smart_dir):
+            smart_dir = ""
+
+        raw_launch_uri = matched_store_game.launch_uri if matched_store_game else ""
+        safe_launch_uri = raw_launch_uri if (raw_launch_uri and is_safe_launch_uri(raw_launch_uri)) else ""
 
         meta, prof = self._lib.add_game(
             title=title or Path(proc).stem,
@@ -317,7 +145,7 @@ class LibraryApiMixin:
             app_id=matched_store_game.app_id if matched_store_game else "",
             executable_path=clean_exe,
             install_dir=smart_dir,
-            launch_uri=matched_store_game.launch_uri if matched_store_game else "",
+            launch_uri=safe_launch_uri,
             launch_args=launch_args.strip(),
             size_bytes=matched_store_game.size_bytes if matched_store_game else 0,
             version=matched_store_game.version if matched_store_game else "",
@@ -334,62 +162,37 @@ class LibraryApiMixin:
         elif local_changed:
             self._lib.save_game(meta, prof)
         self._games_dirty = True
+        self._invalidate_game_caches(meta.slug)
         self._reload_history_totals(meta.slug)
         return api_ok(slug=meta.slug, message=f"Игра «{meta.title}» добавлена.")
 
+    @require_valid_slug("payload", payload_key="slug")
     def save_game_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        slug = payload.get("slug", "")
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        slug = str(payload.get("slug") or "")
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, prof = pair
 
         m_in = payload.get("meta") or {}
-        if "launch_uri" in m_in:
-            new_uri = str(m_in["launch_uri"] or "").strip()
-            if new_uri and not is_safe_launch_uri(new_uri):
-                return api_err("Недопустимый launch_uri (разрешены только игровые схемы: steam://, com.epicgames.launcher://, goggalaxy:// и т. п.).")
-            meta.launch_uri = new_uri
-        if m_in.get("title"):
-            meta.title = str(m_in["title"]).strip()
-        exe_changed = False
-        if "executable_path" in m_in:
-            new_exe = str(m_in["executable_path"]).strip().strip('"').strip("'").strip()
-            if new_exe != meta.executable_path:
-                meta.executable_path = new_exe
-                exe_changed = True
-                if new_exe:
-                    meta.install_dir = resolve_game_install_dir(new_exe, "")
-        if "developer" in m_in:
-            meta.developer = str(m_in["developer"] or "").strip()
-        if "publisher" in m_in:
-            meta.publisher = str(m_in["publisher"] or "").strip()
-        if "release_date" in m_in:
-            meta.release_date = str(m_in["release_date"] or "").strip()[:32]
-        if "version" in m_in:
-            meta.version = str(m_in["version"] or "").strip()[:48]
-        if "description" in m_in:
-            meta.description = str(m_in["description"] or "").strip()[:1200]
-        if "genres" in m_in:
-            raw_g = m_in["genres"]
-            if isinstance(raw_g, list):
-                meta.genres = [str(x).strip() for x in raw_g if str(x).strip()][:8]
-            elif isinstance(raw_g, str):
-                meta.genres = [x.strip() for x in raw_g.split(",") if x.strip()][:8]
-        for hk in ("hltb_main_hours", "hltb_extra_hours", "hltb_complete_hours"):
-            if hk in m_in:
-                try:
-                    setattr(meta, hk, round(max(0.0, float(m_in[hk] or 0)), 1))
-                except (TypeError, ValueError):
-                    pass
+        exe_changed, meta_err = apply_meta_settings_update(meta, m_in)
+        if meta_err is not None:
+            return meta_err
 
         p_in = payload.get("profile") or {}
         merged_json = json.dumps(p_in, ensure_ascii=False)
-        new_prof, warns = parse_imported_profile_json(
-            merged_json,
-            process_override=p_in.get("process_name") or prof.process_name,
-            existing_profile=prof,
-        )
+        try:
+            new_prof, warns = parse_imported_profile_json(
+                merged_json,
+                process_override=p_in.get("process_name") or prof.process_name,
+                existing_profile=prof,
+            )
+        except ValueError as e:
+            msg = str(e)
+            code = "import_limit_exceeded" if ("лимит" in msg.lower() or "глубин" in msg.lower()) else "invalid_profile"
+            return api_err(msg, code=code)
         if meta.executable_path and (exe_changed or meta.size_bytes <= 0 or not meta.last_updated or not meta.version):
             enrich_local_game_info(meta, fill_dev_from_pe=False)
         self._lib.save_game(meta, new_prof)
@@ -397,6 +200,7 @@ class LibraryApiMixin:
             if slug in self._trackers:
                 self._trackers[slug].update_profile(copy.deepcopy(new_prof))
         self._games_dirty = True
+        self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
         msg = f"Профиль «{meta.title}» сохранён."
         if warns:
@@ -404,6 +208,9 @@ class LibraryApiMixin:
         return api_ok(message=msg)
 
     def read_json_file_dialog(self) -> Dict[str, Any]:
+        win_err = self._require_window()
+        if win_err:
+            return win_err
         src_path = open_file_dialog(
             self._window,
             self._webview,
@@ -411,16 +218,18 @@ class LibraryApiMixin:
         )
         if src_path is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(src_path)):
+            return path_err
         try:
-            size_b = src_path.stat().st_size
-            if size_b > PROFILE_JSON_MAX_BYTES:
-                msg = f"Файл «{src_path.name}» слишком большой (лимит — {PROFILE_JSON_MAX_BYTES // (1024 * 1024)} МБ)."
-                return api_err(msg, error=msg)
-            return api_ok(content=src_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError) as e:
-            return api_err(str(e), error=str(e))
+            content = read_text_bounded(src_path, PROFILE_JSON_MAX_BYTES, encodings=("utf-8-sig", "utf-8"))
+            return api_ok(content=content)
+        except (OSError, ValueError) as e:
+            return api_err(str(e))
 
+    @require_valid_slug("target_slug", allow_empty=True)
     def import_profile_json(self, raw_text: str, target_slug: str = "", merge_defaults: bool = False) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
         existing_pair = self._lib.get_game(target_slug) if target_slug else None
         existing_prof = existing_pair[1] if existing_pair else None
         override_proc = existing_prof.process_name if existing_prof else None
@@ -431,8 +240,10 @@ class LibraryApiMixin:
                 existing_profile=existing_prof,
                 merge_default_keywords=bool(merge_defaults),
             )
-        except Exception as e:
-            return api_err(str(e))
+        except ValueError as e:
+            msg = str(e)
+            code = "import_limit_exceeded" if ("лимит" in msg.lower() or "глубин" in msg.lower()) else "invalid_profile"
+            return api_err(msg, code=code)
 
         if existing_pair:
             meta, _ = existing_pair
@@ -465,16 +276,61 @@ class LibraryApiMixin:
             if slug in self._trackers:
                 self._trackers[slug].update_profile(copy.deepcopy(prof))
         self._games_dirty = True
+        self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
         msg = f"Профиль «{prof.process_name}» {action}."
         if warns:
             msg += " Замечания: " + "; ".join(warns[:2])
         return api_ok(slug=slug, message=msg)
 
+    @require_valid_slug()
+    def detect_game_controls(self, slug: str) -> Dict[str, Any]:
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        meta, prof = pair
+        detected = _detect_game_controls(meta)
+        cur_ip = dict(getattr(prof, "input_profile", None) or {})
+        input_profile = {
+            "enabled": True,
+            "source": detected.source,
+            "use_as_ocr_trigger": bool(cur_ip.get("use_as_ocr_trigger", True)),
+            "use_as_state_fallback": bool(cur_ip.get("use_as_state_fallback", True)),
+            "bindings": detected.bindings,
+        }
+        msg = f"Управление определено: {detected.source_label}."
+        return api_ok(
+            message=msg,
+            source=detected.source,
+            parser_id=detected.parser_id,
+            source_label=detected.source_label,
+            config_path=detected.config_path,
+            confidence=detected.confidence,
+            warnings=list(detected.warnings),
+            input_profile=input_profile,
+        )
+
+    @require_valid_slug()
+    def get_llm_profile_prompt(self, slug: str) -> Dict[str, Any]:
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        meta, prof = pair
+        try:
+            prompt = build_llm_profile_prompt(meta, prof)
+        except OSError as e:
+            return api_err(f"Не удалось подготовить промпт: {e}")
+        copied = copy_text_to_windows_clipboard(prompt)
+        return api_ok(prompt=prompt, title=meta.title, copied=copied)
+
+    @require_valid_slug()
     def export_profile_json(self, slug: str) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair or not self._window or self._webview is None:
-            return api_err("Игра не найдена.")
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        win_err = self._require_window()
+        if win_err:
+            return win_err
         _meta, prof = pair
         out_path = save_file_dialog(
             self._window,
@@ -484,37 +340,42 @@ class LibraryApiMixin:
         )
         if out_path is None:
             return api_err(cancelled=True)
-        payload = prof.to_dict()
-        payload["jsonl_log_file"] = ""
-        payload["output_file"] = ""
+        if (path_err := validate_dialog_path(
+            out_path,
+            message="Недопустимый путь сохранения (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
+        payload, _ = sanitize_profile_dict(
+            prof.to_dict(),
+            strip_log_watch_path=True,
+            strip_absolute_templates=True,
+        )
         try:
             atomic_write_json(out_path, payload, indent=2)
         except OSError as e:
             return api_err(f"Не удалось сохранить профиль: {e}")
         return api_ok(message=f"Профиль экспортирован в {out_path.name}")
 
+    @require_valid_slug()
     def fetch_game_metadata(
         self,
         slug: str,
         selected_candidate: Optional[Dict[str, Any]] = None,
         force_cover: bool = False,
+        force_icon: bool = False,
     ) -> Dict[str, Any]:
         """Обновляет локальный манифест магазина и онлайн-метаданные/обложки игры."""
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, prof = pair
         local_updated = False
 
         try:
-            if meta.store == "steam":
-                scanned = scan_steam_games()
-            elif meta.store == "epic":
-                scanned = scan_epic_games()
-            elif meta.store == "gog":
-                scanned = scan_gog_games()
-            else:
-                scanned = scan_all_stores()
+            scanner = get_store_scanner(meta.store)
+            scanned = scanner.scan() if scanner is not None else scan_all_stores()
 
             matched_sg = None
             for sg in scanned:
@@ -524,31 +385,8 @@ class LibraryApiMixin:
                     break
 
             if matched_sg is not None:
-                if matched_sg.version:
-                    meta.version = _pick_newer_version(
-                        meta.version, matched_sg.version, prefer_candidate_if_incomparable=True
-                    )
-                if matched_sg.size_bytes > 0:
-                    meta.size_bytes = matched_sg.size_bytes
-                if matched_sg.last_updated:
-                    meta.last_updated = matched_sg.last_updated
-                if matched_sg.install_dir:
-                    meta.install_dir = matched_sg.install_dir
-                if matched_sg.executable_path:
-                    meta.executable_path = matched_sg.executable_path
-                if matched_sg.launch_uri:
-                    meta.launch_uri = matched_sg.launch_uri
-                if matched_sg.store and meta.store == "manual":
-                    meta.store = matched_sg.store
-                if matched_sg.app_id and not meta.app_id:
-                    meta.app_id = matched_sg.app_id
-                if matched_sg.store_playtime_sec > 0:
-                    comb = self._combined_totals(slug)
-                    cur_eff = effective_store_playtime_sec(meta, comb.get("launched_sec", 0.0))
-                    if matched_sg.store_playtime_sec >= cur_eff:
-                        meta.store_playtime_sec = float(matched_sg.store_playtime_sec)
-                        meta.store_playtime_anchor_sec = float(comb.get("launched_sec", 0.0))
-                local_updated = True
+                launched_sec = float(self._combined_totals(slug).get("launched_sec", 0.0))
+                local_updated = merge_local_scan_into_meta(meta, matched_sg, launched_sec=launched_sec)
         except Exception as e:
             boot_log(f"[REFRESH] local scan error for {slug}: {e}")
 
@@ -556,30 +394,41 @@ class LibraryApiMixin:
             updated, ok, msg = apply_hltb_only_candidate(meta, selected_candidate)
             if ok:
                 self._lib.save_game(updated, prof)
+                self._invalidate_game_caches(slug)
                 self._games_dirty = True
-            return {"ok": ok, "message": msg}
+            return api_from_result(ok, msg)
 
         fc = bool(force_cover) or (isinstance(selected_candidate, dict) and bool(selected_candidate.get("force_cover")))
+        fi = bool(force_icon) or (isinstance(selected_candidate, dict) and bool(selected_candidate.get("force_icon")))
         if isinstance(selected_candidate, dict) and selected_candidate.get("source") == "__auto__":
             meta.metadata_source_ref = {}
-            updated, ok, msg = fetch_and_cache_metadata(meta, self._lib.game_dir(slug), force_cover=fc)
+            updated, ok, msg = fetch_and_cache_metadata(meta, self._lib.game_dir(slug), force_cover=fc, force_icon=fi)
         elif isinstance(selected_candidate, dict) and selected_candidate.get("source"):
-            updated, ok, msg = apply_selected_candidate(meta, self._lib.game_dir(slug), selected_candidate, force_cover=fc)
+            updated, ok, msg = apply_selected_candidate(meta, self._lib.game_dir(slug), selected_candidate, force_cover=fc, force_icon=fi)
         elif isinstance(meta.metadata_source_ref, dict) and meta.metadata_source_ref.get("source"):
-            updated, ok, msg = apply_selected_candidate(meta, self._lib.game_dir(slug), meta.metadata_source_ref, force_cover=fc)
+            updated, ok, msg = apply_selected_candidate(meta, self._lib.game_dir(slug), meta.metadata_source_ref, force_cover=fc, force_icon=fi)
         else:
-            updated, ok, msg = fetch_and_cache_metadata(meta, self._lib.game_dir(slug), force_cover=fc)
+            updated, ok, msg = fetch_and_cache_metadata(meta, self._lib.game_dir(slug), force_cover=fc, force_icon=fi)
 
         loc_changed, _ = enrich_local_game_info(updated, fill_dev_from_pe=True)
         if ok or local_updated or loc_changed:
             self._lib.save_game(updated, prof)
+            self._invalidate_game_caches(slug)
             self._games_dirty = True
             if not ok and (local_updated or loc_changed):
                 msg = f"«{updated.title}»: локальные данные (версия/размер/дата) обновлены."
                 ok = True
-        return {"ok": ok, "message": msg}
+        return api_from_result(ok, msg)
 
-    def pick_cover_image(self, slug: str) -> Dict[str, Any]:
+    def _pick_media_image(self, slug: str, kind: str) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        _, err = self._require_game(slug)
+        if err:
+            return err
+        win_err = self._require_window()
+        if win_err:
+            return win_err
         src = open_file_dialog(
             self._window,
             self._webview,
@@ -587,21 +436,85 @@ class LibraryApiMixin:
         )
         if src is None:
             return api_err(cancelled=True)
-        updated = self._lib.set_custom_cover(slug, str(src))
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        setter = self._lib.set_custom_icon if kind == "icon" else self._lib.set_custom_cover
+        updated = setter(slug, str(src))
         if not updated:
-            return api_err("Не удалось установить обложку.")
+            lbl = "иконку" if kind == "icon" else "обложку"
+            return api_err(f"Не удалось установить {lbl}.")
+        self._invalidate_game_caches(slug)
         self._games_dirty = True
-        return api_ok(message="Своя обложка установлена (защищена от перезаписи при обновлении данных).")
+        msg = (
+            "Своя иконка установлена (защищена от перезаписи при обновлении данных)."
+            if kind == "icon"
+            else "Своя обложка установлена (защищена от перезаписи при обновлении данных)."
+        )
+        return api_ok(message=msg)
 
-    def reset_custom_cover(self, slug: str) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair:
+    @require_valid_slug()
+    def pick_cover_image(self, slug: str) -> Dict[str, Any]:
+        return self._pick_media_image(slug, "cover")
+
+    @require_valid_slug()
+    def pick_icon_image(self, slug: str) -> Dict[str, Any]:
+        return self._pick_media_image(slug, "icon")
+
+    @require_valid_slug()
+    def search_game_media_candidates(
+        self,
+        slug: str,
+        query: str = "",
+        kind: str = "cover",
+        limit: int = 12,
+    ) -> Dict[str, Any]:
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        meta, _ = pair
+        q = str(query or "").strip() or str(meta.title or "").strip()
+        media_kind = "icon" if str(kind or "").strip().lower() == "icon" else "cover"
+        if not q:
+            return api_err("Введите название игры для поиска.", candidates=[])
+        return api_ok(candidates=search_media_candidates(q, kind=media_kind, limit=limit), kind=media_kind)
+
+    @require_valid_slug()
+    def apply_game_media_candidate(self, slug: str, kind: str, url: str) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        _, err = self._require_game(slug)
+        if err:
+            return err
+        media_kind = str(kind or "").strip().lower()
+        if media_kind not in ("cover", "icon"):
+            return api_err("Недопустимый тип медиа (ожидается cover или icon).")
+        updated, err_msg = self._lib.set_custom_media_from_url(slug, media_kind, url)
+        if not updated:
+            return api_err(err_msg or "Не удалось применить выбранное изображение.")
+        self._invalidate_game_caches(slug)
+        self._games_dirty = True
+        msg = "Иконка обновлена и защищена от перезаписи." if media_kind == "icon" else "Обложка обновлена и защищена от перезаписи."
+        return api_ok(message=msg)
+
+    @require_valid_slug()
+    def reset_custom_media(self, slug: str, kind: str = "cover") -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        media_kind = str(kind or "").strip().lower()
+        if media_kind not in ("cover", "icon"):
+            return api_err("Недопустимый тип медиа (ожидается cover или icon).")
+        updated = self._lib.reset_custom_media(slug, media_kind)
+        if not updated:
             return api_err("Игра не найдена.")
-        meta, prof = pair
-        meta.custom_cover = False
-        self._lib.save_game(meta, prof)
-        return self.fetch_game_metadata(slug, force_cover=True)
+        self._invalidate_game_caches(slug)
+        self._games_dirty = True
+        return self.fetch_game_metadata(slug, force_cover=(media_kind == "cover"), force_icon=(media_kind == "icon"))
 
+    @require_valid_slug()
+    def reset_custom_cover(self, slug: str) -> Dict[str, Any]:
+        return self.reset_custom_media(slug, "cover")
+
+    @require_valid_slug()
     def open_game_folder(self, slug: str) -> Dict[str, Any]:
         try:
             gdir = self._lib.game_dir(slug)
@@ -615,17 +528,41 @@ class LibraryApiMixin:
             return api_err(f"Не удалось открыть папку: {e}")
         return api_ok()
 
+    @require_valid_slug()
+    def open_session_debug_log(self, slug: str) -> Dict[str, Any]:
+        try:
+            gdir = self._lib.game_dir(slug)
+        except ValueError:
+            return api_err("Некорректный идентификатор игры.")
+        if not gdir.is_dir() or gdir.is_symlink():
+            return api_err("Папка игры не найдена.")
+        log_path = gdir / SESSION_DEBUG_LOG_FILENAME
+        if has_symlink_in_path(Path(SESSION_DEBUG_LOG_FILENAME), stop_at=gdir) or log_path.is_symlink():
+            return api_err("Символические ссылки не поддерживаются для лога сессии.")
+        try:
+            log_path.resolve().relative_to(gdir.resolve())
+        except (OSError, ValueError):
+            return api_err("Некорректный путь к логу сессии.")
+        if not log_path.is_file():
+            return api_err("Лог сессии ещё не создан — запустите игру с включённым трекингом.")
+        try:
+            open_path_in_os(log_path)
+        except OSError as e:
+            return api_err(f"Не удалось открыть лог сессии: {e}", path=str(log_path))
+        return api_ok(path=str(log_path))
+
+    @require_valid_slug()
     def open_install_folder(self, slug: str) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, _ = pair
         target_dir: Optional[Path] = None
-        if meta.install_dir:
+        if meta.install_dir and is_safe_local_dir_path(meta.install_dir):
             p = Path(meta.install_dir)
             if p.exists() and p.is_dir():
                 target_dir = p
-        if target_dir is None and meta.executable_path:
+        if target_dir is None and meta.executable_path and is_safe_local_dir_path(meta.executable_path):
             p = Path(meta.executable_path).parent
             if p.exists() and p.is_dir():
                 target_dir = p
@@ -637,31 +574,69 @@ class LibraryApiMixin:
             return api_err(f"Не удалось открыть папку: {e}")
         return api_ok()
 
+    @require_valid_slug()
     def toggle_favorite(self, slug: str) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, prof = pair
         meta.favorite = not meta.favorite
         self._lib.save_game(meta, prof)
+        self._games_dirty = True
+        self._invalidate_game_caches(slug)
         return api_ok(favorite=meta.favorite)
 
-    def toggle_completed(self, slug: str) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+    @require_valid_slug()
+    def set_game_hidden(self, slug: str, hidden: bool) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, prof = pair
-        meta.completed = not bool(meta.completed)
+        meta.hidden = bool(hidden)
         self._lib.save_game(meta, prof)
+        self._games_dirty = True
+        self._invalidate_game_caches(slug)
+        return api_ok(
+            hidden=meta.hidden,
+            message="Игра скрыта из списка." if meta.hidden else "Игра возвращена в список.",
+        )
+
+    @require_valid_slug()
+    def toggle_completed(self, slug: str) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        meta, prof = pair
+        sync_play_status_and_completed(meta, completed=not bool(meta.completed))
+        self._lib.save_game(meta, prof)
+        self._games_dirty = True
+        self._invalidate_game_caches(slug)
         return api_ok(
             completed=meta.completed,
+            play_status=meta.play_status,
             message="Отмечена как завершённая." if meta.completed else "Отметка о завершении снята.",
         )
 
-    def set_game_review(self, slug: str, rating: Any, review: str, completed: bool) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+    @require_valid_slug()
+    def set_game_review(
+        self,
+        slug: str,
+        rating: Any,
+        review: str,
+        completed: bool = False,
+        play_status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, prof = pair
         parsed_rating = None
         if rating is not None and str(rating).strip() != "":
@@ -674,19 +649,28 @@ class LibraryApiMixin:
                 return api_err("Некорректный формат оценки (ожидается число от 0.1 до 10.0).")
         meta.rating = parsed_rating
         meta.review = str(review or "").strip()
-        meta.completed = bool(completed)
+        if play_status is not None:
+            sync_play_status_and_completed(meta, play_status=str(play_status))
+        else:
+            sync_play_status_and_completed(meta, completed=bool(completed))
         self._lib.save_game(meta, prof)
+        self._games_dirty = True
+        self._invalidate_game_caches(slug)
         return api_ok(
             rating=meta.rating,
             review=meta.review,
             completed=meta.completed,
+            play_status=meta.play_status,
             message="Оценка и отзыв сохранены.",
         )
 
+    @require_valid_slug()
     def set_store_playtime(self, slug: str, seconds: float) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, prof = pair
         try:
             sec = max(0.0, float(seconds or 0.0))
@@ -696,79 +680,124 @@ class LibraryApiMixin:
         meta.store_playtime_sec = sec
         meta.store_playtime_anchor_sec = float(comb.get("launched_sec", 0.0)) if sec > 0 else 0.0
         self._lib.save_game(meta, prof)
+        self._games_dirty = True
+        self._invalidate_game_caches(slug)
         return api_ok(store_playtime_sec=sec, message="Время в магазине сохранено.")
 
+    @require_valid_slug()
     def delete_game(self, slug: str) -> Dict[str, Any]:
-        with self._lock:
-            tr = self._trackers.pop(slug, None)
-        if tr is not None:
-            try:
-                tr.finalize()
-            except Exception as e:
-                boot_log(f"[DELETE_GAME] finalize error for {slug}: {e}")
-        ok = self._lib.delete_game(slug)
+        with self._maintenance_guard(
+            reject_if_tracking=True,
+            tracking_msg="Остановите трекинг перед удалением игры.",
+            busy_msg="Нельзя удалить игру во время операции обслуживания или бэкапа.",
+            on_acquire=lambda: self._trackers.pop(slug, None),
+        ) as (acquired, guard_err, tr):
+            if not acquired:
+                return guard_err
+            self._games_dirty = True
+            if tr is not None:
+                try:
+                    tr.finalize()
+                except Exception as e:
+                    boot_log(f"[DELETE_GAME] finalize error for {slug}: {e}")
+            ok = self._lib.delete_game(slug)
         self._games_dirty = True
+        self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
-        return {"ok": ok, "message": "Игра удалена." if ok else "Не удалось удалить игру."}
+        return api_from_result(ok, "Игра удалена." if ok else "Не удалось удалить игру.")
 
+    @require_valid_slug()
     def launch_game(self, slug: str) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
         ok, msg = self._lib.launch_game(slug)
+        if ok:
+            self._games_dirty = True
         if ok and not self._tracking_running:
             res = self._start_tracking_internal(auto_started=True)
             if res.get("ok"):
                 msg += " Трекинг запущен автоматически (выключится после закрытия игр)."
         elif ok and self._tracking_running and self._tracking_auto_started:
             self._tracker_ctrl.auto_start_ts = time.monotonic()
-        return {"ok": ok, "message": msg}
+        return api_from_result(ok, msg)
 
+    @require_valid_slug()
     def close_game(self, slug: str, force: bool = False) -> Dict[str, Any]:
-        pair = self._lib.get_game(slug)
-        if not pair:
-            return api_err("Игра не найдена.")
+        pair, err = self._require_game(slug)
+        if err:
+            return err
         meta, prof = pair
-        target = prof.process_name.lower()
-        try:
-            import psutil
-            matched = [
-                p for p in psutil.process_iter(["pid", "name"])
-                if (p.info.get("name") or "").lower() == target
-            ]
-            if not matched:
-                self._tracker_ctrl.invalidate_procs_cache()
-                return api_err(f"Процесс {prof.process_name} уже не запущен.")
+        return close_game_processes(
+            meta,
+            prof,
+            force=force,
+            invalidate_procs_cb=self._tracker_ctrl.invalidate_procs_cache,
+        )
 
-            if not force:
-                if IS_WINDOWS:
-                    send_win32_wm_close({p.pid for p in matched})
-                else:
-                    for p in matched:
-                        try:
-                            p.terminate()
-                        except (psutil.Error, OSError):
-                            pass
-                _, alive = psutil.wait_procs(matched, timeout=5.0)
-                self._tracker_ctrl.invalidate_procs_cache()
-                if not alive:
-                    return api_ok(still_running=False, message=f"Игра «{meta.title}» корректно закрыта.")
-                return api_err(
-                    f"«{meta.title}» не закрылась за 5 сек (возможно, открыто окно подтверждения сохранения).",
-                    still_running=True,
-                )
 
-            for p in matched:
-                try:
-                    p.terminate()
-                except (psutil.Error, OSError):
-                    pass
-            _, alive = psutil.wait_procs(matched, timeout=3.0)
-            for p in alive:
-                try:
-                    p.kill()
-                except (psutil.Error, OSError):
-                    pass
-            self._tracker_ctrl.invalidate_procs_cache()
-            return api_ok(still_running=False, message=f"Игра «{meta.title}» принудительно завершена.")
-        except Exception as e:
-            self._tracker_ctrl.invalidate_procs_cache()
-            return api_err(f"Не удалось закрыть игру: {e}")
+    @require_valid_slug()
+    def set_game_status(self, slug: str, status: str) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        meta, prof = pair
+        sync_play_status_and_completed(meta, play_status=status)
+        self._lib.save_game(meta, prof)
+        self._games_dirty = True
+        self._invalidate_game_caches(slug)
+        return api_ok(
+            play_status=meta.play_status,
+            completed=meta.completed,
+            message="Статус прохождения обновлён.",
+        )
 
+    @require_valid_slug()
+    def set_game_tags(self, slug: str, tags: Any) -> Dict[str, Any]:
+        if (maint_err := self._reject_if_maintenance()):
+            return maint_err
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        meta, prof = pair
+        meta.tags = normalize_tags(tags)
+        self._lib.save_game(meta, prof)
+        self._games_dirty = True
+        self._invalidate_game_caches(slug)
+        return api_ok(tags=meta.tags, message="Теги игры обновлены.")
+
+    @require_valid_slug()
+    def test_ocr_profile(
+        self,
+        slug: str,
+        mode: str = "text",
+        sample_text: str = "",
+        image_path: str = "",
+    ) -> Dict[str, Any]:
+        pair, err = self._require_game(slug)
+        if err:
+            return err
+        _meta, prof = pair
+        res = run_ocr_sandbox(
+            prof,
+            mode=str(mode or "text"),
+            sample_text=str(sample_text or ""),
+            image_path=str(image_path or ""),
+        )
+        if not res.get("ok"):
+            return api_err(str(res.get("error") or "Ошибка песочницы OCR."))
+        return api_ok(**{k: v for k, v in res.items() if k != "ok"})
+
+    def pick_ocr_sample_image(self) -> Dict[str, Any]:
+        win_err = self._require_window()
+        if win_err:
+            return win_err
+        src_path = open_file_dialog(
+            self._window,
+            self._webview,
+            ("Изображения (*.png;*.jpg;*.jpeg;*.bmp;*.webp)", "Все файлы (*.*)"),
+        )
+        if src_path is None:
+            return api_err(cancelled=True)
+        return api_ok(path=str(src_path))

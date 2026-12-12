@@ -5,6 +5,16 @@
 
 import { fmtYmd } from "./utils.js";
 
+const PLAY_STATUS_LABELS = {
+  "": "Без статуса",
+  backlog: "Бэклог",
+  playing: "Играю",
+  completed: "Пройдено",
+  perfect: "100%",
+  paused: "На паузе",
+  dropped: "Брошено",
+};
+
 const LIB_STATE_LABELS = {
   running: "Запущена сейчас",
   installed: "Установлена",
@@ -40,18 +50,26 @@ const NET_SOURCE_META = [
   { key: "wikidata", label: "Wikidata" },
   { key: "pcgamingwiki", label: "PCGamingWiki" },
   { key: "hltb", label: "HowLongToBeat (HLTB)" },
+  { key: "retroachievements", label: "RetroAchievements" },
 ];
 
-const STATE = {
-  nav: "games",          // games | session | favorites | analytics | dev
-  libSort: "title",      // title | recent | playtime | store_time | size | rating | deaths | added
-  libSortDir: "asc",     // asc | desc
-  libFilterOpen: false,
-  libFilters: {
+function createDefaultLibFilters() {
+  return {
     stores: [],          // ["steam", "epic", "gog", "manual"]
     states: [],          // ["running", "played", "unplayed", "favorite", "tracked", "hltb", ...]
     genres: [],          // ["Action", "RPG", ...]
-  },
+    statuses: [],        // ["backlog", "playing", "completed", "perfect", "paused", "dropped"]
+    tags: [],            // пользовательские теги
+  };
+}
+
+const STATE = {
+  nav: "games",          // games | session | analytics | dev
+  hiddenSectionOpen: false,
+  libSort: "title",      // title | recent | playtime | store_time | size | rating | deaths | added
+  libSortDir: "asc",     // asc | desc
+  libFilterOpen: false,
+  libFilters: createDefaultLibFilters(),
   subtab: "overview",    // overview | achievements | timeline | settings | debug
   games: [],             // [{meta, profile, totals, live_state, hero_url, icon_url}]
   selectedSlug: null,
@@ -69,9 +87,12 @@ const STATE = {
       pcgamingwiki: true,
       hltb: true,
     },
+    has_ra_api_key: false,
+    ra_api_key_protected: false,
+    ra_api_key_unreadable: false,
+    dpapi_available: false,
   },
   availableOcr: [],
-  liveMark: null,
   activeLabels: [],
   liveSessions: [],
   editingAnnId: null,
@@ -109,6 +130,9 @@ const STATE = {
   devFilterStatus: "all",
   devFilterMethod: "all",
   devSelectedId: null,
+  periodSummaryPeriod: "month",
+  periodSummaryYear: 0,
+  periodSummaryMonth: 0,
 };
 
 // Клиентские кэши (с точечной инвалидацией)
@@ -120,6 +144,8 @@ const ACH_UI = {
   filter: "all",       // all | unlocked | locked
   typeFilter: "all",   // all | event | cumulative | constraint
   confFilter: "all",   // all | verified | ai_suggested | manual
+  sort: "default",     // default | name | rarity | unlocked_at | status | progress
+  sortDir: "asc",      // asc | desc
   query: "",
   showHidden: false,
   showAddForm: false,
@@ -144,6 +170,7 @@ const APP_HOOKS = {
   updateTopChrome: () => {},
   toggleDevSection: async () => {},
   refreshTimelineOnly: async () => {},
+  clearIntervalSelection: () => {},
   refreshGlobalAnalyticsOnly: async () => {},
   checkNewIntegrationErrors: async () => {},
   openSessionDetailModal: async () => {},
@@ -176,8 +203,14 @@ function invalidateAnalyticsCache(slug = "") {
   }
 }
 
+function gameBySlug(slug) {
+  const target = slug || STATE.selectedSlug;
+  if (!target) return null;
+  return STATE.games.find((g) => g.meta.slug === target) || null;
+}
+
 function currentGame() {
-  return STATE.games.find((g) => g.meta.slug === STATE.selectedSlug) || null;
+  return gameBySlug(STATE.selectedSlug);
 }
 
 function isGameLaunching(slug) {
@@ -246,10 +279,13 @@ export {
   APP_HOOKS,
   LAUNCHING_SLUGS,
   LIB_STATE_LABELS,
+  PLAY_STATUS_LABELS,
   NET_SOURCE_META,
   STATE,
   STATE_COLORS,
+  createDefaultLibFilters,
   currentGame,
+  gameBySlug,
   ensureDefaultCustomDates,
   gameTitleForProcess,
   getAnalyticsCacheVer,

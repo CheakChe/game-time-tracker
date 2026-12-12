@@ -31,8 +31,10 @@ from launcher.runtime import (
 )
 from library.models import validate_slug
 from library.network import INTEGRATION_HEALTH
+from tracker.io_utils import has_symlink_in_path
 
 __all__ = [
+    "MAX_STATIC_FILE_BYTES",
     "ALLOWED_GAME_ASSET_EXTS",
     "ALLOWED_UI_ASSET_EXTS",
     "STATIC_MIME_TYPES",
@@ -41,6 +43,7 @@ __all__ = [
     "start_local_asset_server",
 ]
 
+MAX_STATIC_FILE_BYTES: int = 32 * 1024 * 1024  # 32 МБ лимит на размер отдаваемого файла
 ALLOWED_GAME_ASSET_EXTS: Set[str] = {".jpg", ".jpeg", ".png", ".webp", ".ico"}
 ALLOWED_UI_ASSET_EXTS: Set[str] = {".html", ".css", ".js", ".mjs", ".svg", ".png", ".ico"}
 
@@ -61,7 +64,7 @@ STATIC_MIME_TYPES: Dict[str, str] = {
 UI_CONTENT_SECURITY_POLICY: str = (
     "default-src 'self'; script-src 'self'; img-src 'self' data:; "
     "style-src 'self'; object-src 'none'; "
-    "base-uri 'none'; frame-ancestors 'none'"
+    "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 )
 
 
@@ -119,9 +122,37 @@ def start_local_asset_server(
         def log_message(self, format, *args):
             return  # без лишнего шума в консоли
 
+        def _send_method_not_allowed(self):
+            self.send_response(405)
+            self.send_header("Allow", "GET, HEAD")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_POST = _send_method_not_allowed
+        do_PUT = _send_method_not_allowed
+        do_DELETE = _send_method_not_allowed
+        do_PATCH = _send_method_not_allowed
+        do_OPTIONS = _send_method_not_allowed
+
+        def do_HEAD(self):
+            try:
+                self._handle_get(head_only=True)
+            except Exception as e:
+                INTEGRATION_HEALTH.record_error(
+                    "local_http",
+                    "runtime",
+                    f"Ошибка локального HTTP-сервера (HEAD): {type(e).__name__}: {e}",
+                    context=str(getattr(self, "path", "")),
+                )
+                boot_log(f"[LocalHandler] HEAD error on {getattr(self, 'path', '')}: {e}")
+                try:
+                    self.send_error(500)
+                except OSError:
+                    pass
+
         def do_GET(self):
             try:
-                self._handle_get()
+                self._handle_get(head_only=False)
             except Exception as e:
                 INTEGRATION_HEALTH.record_error(
                     "local_http",
@@ -135,7 +166,7 @@ def start_local_asset_server(
                 except OSError:
                     pass
 
-        def _handle_get(self):
+        def _handle_get(self, *, head_only: bool = False):
             host = (self.headers.get("Host") or "").strip().lower()
             port = self.server.server_address[1]
             allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -147,17 +178,42 @@ def start_local_asset_server(
             rel = urllib.parse.unquote(parsed.path).lstrip("/")
             cache_control = "no-cache"
 
+            def _has_symlink_component(root_dir: Path, raw_rel: str) -> bool:
+                return has_symlink_in_path(Path(raw_rel), stop_at=root_dir)
+
+            def _icon_has_symlink(target_path: Path) -> bool:
+                for root in (base_root, bundle_root):
+                    try:
+                        rel_icon = target_path.relative_to(root)
+                    except ValueError:
+                        continue
+                    return has_symlink_in_path(rel_icon, stop_at=root)
+                return target_path.is_symlink()
+
             if rel in ("", "index.html"):
                 cand_ui_index = ui_root / "index.html"
                 target = cand_ui_index if cand_ui_index.is_file() else UI_HTML_PATH
+                if target.is_symlink() or _icon_has_symlink(target):
+                    self.send_error(403)
+                    return
             elif rel == "app_icon.png":
                 target = _resolve_icon_asset("app_icon.png", base_root, bundle_root, APP_ICON_PNG_PATH)
+                if _icon_has_symlink(target):
+                    self.send_error(403)
+                    return
                 cache_control = "public, max-age=86400"
             elif rel == "app_icon.ico":
                 target = _resolve_icon_asset("app_icon.ico", base_root, bundle_root, APP_ICON_ICO_PATH)
+                if _icon_has_symlink(target):
+                    self.send_error(403)
+                    return
                 cache_control = "public, max-age=86400"
             elif rel.startswith("ui/"):
-                cand = (ui_root / rel[3:]).resolve()
+                raw_sub = rel[3:]
+                if _has_symlink_component(ui_root, raw_sub):
+                    self.send_error(403)
+                    return
+                cand = (ui_root / raw_sub).resolve()
                 try:
                     cand.relative_to(ui_root)
                 except ValueError:
@@ -169,7 +225,11 @@ def start_local_asset_server(
                 target = cand
                 cache_control = "no-cache"
             elif rel.startswith("games/"):
-                cand = (games_root / rel[6:]).resolve()
+                raw_sub = rel[6:]
+                if _has_symlink_component(games_root, raw_sub):
+                    self.send_error(403)
+                    return
+                cand = (games_root / raw_sub).resolve()
                 try:
                     rel_parts = cand.relative_to(games_root).parts
                 except ValueError:
@@ -194,11 +254,22 @@ def start_local_asset_server(
                 self.send_error(404)
                 return
 
+            if target.is_symlink():
+                self.send_error(403)
+                return
             if not target.exists() or not target.is_file():
                 self.send_error(404)
                 return
 
-            data = target.read_bytes()
+            try:
+                file_size = target.stat().st_size
+            except OSError:
+                self.send_error(404)
+                return
+            if file_size > MAX_STATIC_FILE_BYTES:
+                self.send_error(413)
+                return
+
             self.send_response(200)
             self.send_header("Content-Type", _guess_content_type(target))
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -207,9 +278,17 @@ def start_local_asset_server(
             if target.suffix.lower() == ".html":
                 self.send_header("Content-Security-Policy", UI_CONTENT_SECURITY_POLICY)
             self.send_header("Cache-Control", cache_control)
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Length", str(file_size))
             self.end_headers()
-            self.wfile.write(data)
+            if not head_only:
+                sent = 0
+                with target.open("rb") as fh:
+                    while sent < file_size:
+                        chunk = fh.read(min(65536, file_size - sent))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        sent += len(chunk)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
     port = server.server_address[1]

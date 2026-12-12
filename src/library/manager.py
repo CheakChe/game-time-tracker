@@ -15,21 +15,28 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from tracker.io_utils import atomic_write_bytes, atomic_write_json
+from tracker.io_utils import (
+    BoundedStatCache,
+    atomic_write_bytes,
+    atomic_write_json,
+    file_stat_sig,
+    has_symlink_in_path,
+    is_unc_or_control_path,
+    read_bytes_bounded,
+    read_json_file_bounded,
+)
 from tracker.models import GameProfile
 
-from .achievements_import import parse_achievements_import
-from .achievements_sources import (
-    _parse_ra_game_id,
+from .achievements import (
+    add_custom_achievement_in_doc,
     cache_achievement_icons,
-    fetch_epic_web_achievements,
-    fetch_retroachievements_web,
-    fetch_steam_web_achievements,
-    load_gog_galaxy_achievements,
-    load_steam_local_achievements,
-    resolve_steam_app_id,
-    search_epic_achievement_games,
-    search_retroachievements_games,
+    default_achievements_doc,
+    delete_custom_achievement_in_doc,
+    import_achievements_into_doc,
+    merge_achievement_items,
+    sync_achievements_for_game,
+    toggle_achievement_in_doc,
+    update_achievement_meta_in_doc,
 )
 from .backup import (
     BACKUP_FORMAT,
@@ -57,14 +64,27 @@ from .models import (
     VALID_ACH_CONFIDENCES,
     VALID_ACH_TYPES,
     GameMeta,
-    _clamp_ach_progress,
     is_safe_launch_uri,
-    make_achievement_item,
+    is_safe_local_dir_path,
+    is_safe_local_executable_path,
     slugify,
     validate_slug,
 )
-from .network import INTEGRATION_HEALTH, _detect_image_ext
+from .network import (
+    HTTP_MAX_IMAGE_BYTES,
+    INTEGRATION_HEALTH,
+    _detect_image_ext,
+    _http_download_bytes,
+    _policy_source_for_url,
+    is_offline_mode,
+    is_safe_remote_image_url,
+    is_source_enabled,
+)
 from .scanners import normalize_title_key
+from .storage_maintenance import (
+    inspect_storage as _storage_inspect,
+    optimize_storage as _storage_optimize,
+)
 
 __all__ = [
     "CUSTOM_COVER_MAX_BYTES",
@@ -75,12 +95,12 @@ CUSTOM_COVER_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB
 
 
 def _read_json_file_safe(path: Path, *, backup_on_corrupt: bool = False) -> Any:
-    """Читает JSON с диска; при повреждении JSON опционально сохраняет копию .json.bak."""
-    if not path.is_file():
+    """Читает JSON с диска с лимитами размера/глубины; при повреждении опционально сохраняет .json.bak."""
+    if not path.is_file() or path.is_symlink():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        return read_json_file_bounded(path, max_bytes=16 * 1024 * 1024, max_depth=32)
+    except (json.JSONDecodeError, ValueError):
         if backup_on_corrupt:
             try:
                 path.replace(path.with_suffix(".json.bak"))
@@ -100,8 +120,16 @@ class GameLibraryManager:
         self.app_config_path = self.base_dir / "app_config.json"
         INTEGRATION_HEALTH.set_log_path(self.base_dir / "logs" / "integration_errors.log")
         self.games_dir.mkdir(parents=True, exist_ok=True)
-        # Кэш (meta_mtime_ns, prof_mtime_ns, meta_dict, prof_dict) по slug для быстрого list_games()/get_game()
-        self._game_cache: Dict[str, Tuple[int, int, Dict[str, Any], Dict[str, Any]]] = {}
+        # Потокобезопасный LRU-кэш (meta_dict, prof_dict) по slug с валидацией по (size, mtime_ns)
+        self._game_cache: BoundedStatCache[str, Tuple[Dict[str, Any], Dict[str, Any]]] = BoundedStatCache(
+            maxsize=512,
+            copy_fn=copy.deepcopy,
+        )
+        # Потокобезопасный LRU-кэш achievements.json по slug с валидацией по (size, mtime_ns)
+        self._achievements_cache: BoundedStatCache[str, Dict[str, Any]] = BoundedStatCache(
+            maxsize=256,
+            copy_fn=copy.deepcopy,
+        )
         self._migrate_legacy_if_needed()
 
     @staticmethod
@@ -120,11 +148,17 @@ class GameLibraryManager:
         s = slugify(base_name)
         if not (self.games_dir / s).exists():
             return s
+
+        def _with_suffix(suffix: str) -> str:
+            max_base = max(1, 64 - len(suffix))
+            prefix = s[:max_base].rstrip("_-") or "game"
+            return f"{prefix}{suffix}"
+
         for i in range(2, 999):
-            cand = f"{s}_{i}"
+            cand = _with_suffix(f"_{i}")
             if not (self.games_dir / cand).exists():
                 return cand
-        return f"{s}_{uuid.uuid4().hex[:4]}"
+        return _with_suffix(f"_{uuid.uuid4().hex[:4]}")
 
     def _migrate_legacy_if_needed(self) -> None:
         """
@@ -158,10 +192,10 @@ class GameLibraryManager:
             # Копируем существующий .jsonl в папку игры (оригинал остаётся нетронутым)
             new_jsonl = gdir / "timeline.jsonl"
             old_jsonl = Path(prof.jsonl_log_file) if prof.jsonl_log_file else None
-            if old_jsonl and old_jsonl.exists() and not new_jsonl.exists():
+            if old_jsonl and old_jsonl.is_file() and not old_jsonl.is_symlink() and not new_jsonl.exists():
                 try:
-                    shutil.copy2(old_jsonl, new_jsonl)
-                except OSError:
+                    atomic_write_bytes(new_jsonl, read_bytes_bounded(old_jsonl, max_bytes=128 * 1024 * 1024))
+                except (OSError, ValueError):
                     pass
             prof.jsonl_log_file = str(new_jsonl)
             prof.output_file = str(gdir / "session_last.json")
@@ -181,53 +215,49 @@ class GameLibraryManager:
                 self.save_annotations(slug, game_anns)
 
     def _invalidate_game_cache(self, slug: Optional[str] = None) -> None:
-        """Сбрасывает кэш meta.json/profile.json для одной игры или целиком."""
+        """Сбрасывает кэш meta.json/profile.json/achievements.json для одной игры или целиком."""
         if slug is None:
             self._game_cache.clear()
+            self._achievements_cache.clear()
         else:
-            self._game_cache.pop(slug, None)
+            self._game_cache.invalidate(slug)
+            self._achievements_cache.invalidate(slug)
 
     def _load_game_from_dir(self, slug: str, gdir: Path) -> Optional[Tuple[GameMeta, GameProfile]]:
-        """Единый загрузчик пары (GameMeta, GameProfile) из каталога игры с mtime_ns-кэшем."""
+        """Единый загрузчик пары (GameMeta, GameProfile) из каталога игры с BoundedStatCache."""
         meta_path = gdir / "meta.json"
         prof_path = gdir / "profile.json"
-        try:
-            meta_mtime = meta_path.stat().st_mtime_ns if meta_path.exists() else -1
-            prof_mtime = prof_path.stat().st_mtime_ns if prof_path.exists() else -1
-        except OSError:
-            return None
-        if meta_mtime < 0 and prof_mtime < 0:
-            self._game_cache.pop(slug, None)
+        meta_sig = file_stat_sig(meta_path)
+        prof_sig = file_stat_sig(prof_path)
+        if meta_sig[0] < 0 and prof_sig[0] < 0:
+            self._game_cache.invalidate(slug)
             return None
 
-        cached = self._game_cache.get(slug)
-        if cached is not None and cached[0] == meta_mtime and cached[1] == prof_mtime:
-            return (
-                GameMeta.from_dict(copy.deepcopy(cached[2])),
-                GameProfile.from_dict(copy.deepcopy(cached[3])),
-            )
+        stat_sig = (meta_sig, prof_sig)
+        hit, cached = self._game_cache.get(slug, stat_sig)
+        if hit and cached is not None:
+            return GameMeta.from_dict(cached[0]), GameProfile.from_dict(cached[1])
 
         try:
-            if meta_mtime >= 0:
-                meta_raw = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta_sig[0] >= 0:
+                meta_raw = read_json_file_bounded(meta_path, max_bytes=4 * 1024 * 1024, max_depth=24)
                 if not isinstance(meta_raw, dict):
                     return None
                 meta = GameMeta.from_dict(meta_raw)
             else:
                 meta = GameMeta(slug=slug, title=slug, process_name=f"{slug}.exe")
             meta.slug = slug
-            if prof_mtime >= 0:
+            if prof_sig[0] >= 0:
                 prof = GameProfile.from_json(prof_path)
             else:
                 prof = GameProfile(process_name=meta.process_name)
-            if not prof.jsonl_log_file:
-                prof.jsonl_log_file = str(gdir / "timeline.jsonl")
-            if not prof.output_file:
-                prof.output_file = str(gdir / "session_last.json")
-            self._game_cache[slug] = (meta_mtime, prof_mtime, meta.to_dict(), prof.to_dict())
+            # Всегда привязываем журналы к текущему каталогу игры (портативность и защита от подмены)
+            prof.jsonl_log_file = str(gdir / "timeline.jsonl")
+            prof.output_file = str(gdir / "session_last.json")
+            self._game_cache.set(slug, stat_sig, (meta.to_dict(), prof.to_dict()))
             return meta, prof
         except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError):
-            self._game_cache.pop(slug, None)
+            self._game_cache.invalidate(slug)
             return None
 
     def list_games(self) -> List[Tuple[GameMeta, GameProfile]]:
@@ -235,9 +265,13 @@ class GameLibraryManager:
         if not self.games_dir.exists():
             return items
         for sub in sorted(self.games_dir.iterdir()):
-            if not sub.is_dir():
+            if sub.is_symlink() or not sub.is_dir():
                 continue
-            pair = self._load_game_from_dir(sub.name, sub)
+            try:
+                safe_slug = validate_slug(sub.name)
+            except ValueError:
+                continue
+            pair = self._load_game_from_dir(safe_slug, sub)
             if pair is not None:
                 items.append(pair)
         items.sort(key=lambda pair: (not pair[0].favorite, pair[0].title.lower()))
@@ -254,8 +288,10 @@ class GameLibraryManager:
 
     def find_by_process(self, process_name: str) -> Optional[Tuple[GameMeta, GameProfile]]:
         target = (process_name or "").strip().lower()
+        if not target:
+            return None
         for meta, prof in self.list_games():
-            if prof.process_name.lower() == target or meta.process_name.lower() == target:
+            if prof.matches_process(target) or meta.process_name.lower() == target:
                 return meta, prof
         return None
 
@@ -280,17 +316,36 @@ class GameLibraryManager:
         title_key = normalize_title_key(title)
         dir_key = str(Path(install_dir)).lower().rstrip("\\/") if install_dir else ""
         games = self.list_games()
-        if app_id:
+        store_low = str(store or "").strip().lower()
+        app_id_low = str(app_id or "").strip().lower()
+        if app_id_low:
             for meta, prof in games:
-                if meta.store == store and meta.app_id and meta.app_id.lower() == app_id.lower():
+                if meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() == app_id_low:
                     return meta, prof
+        # Для ROM-игр эмуляторов один и тот же процесс (retroarch.exe/pcsx2/rpcs3) и каталог ROM
+        # используются разными играми, поэтому сопоставляем их только по (store, app_id) или точному названию.
+        if store_low == "emulator":
+            if title_key:
+                for meta, prof in games:
+                    if meta.store.lower() == "emulator" and normalize_title_key(meta.title) == title_key:
+                        if not app_id_low or not meta.app_id or meta.app_id.lower() == app_id_low:
+                            return meta, prof
+            return None
         if dir_key:
             for meta, prof in games:
+                if meta.store.lower() == "emulator":
+                    continue
+                if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
+                    continue
                 if meta.install_dir and str(Path(meta.install_dir)).lower().rstrip("\\/") == dir_key:
                     return meta, prof
         if proc_low and proc_low != "game.exe":
             for meta, prof in games:
-                if prof.process_name.lower() == proc_low or meta.process_name.lower() == proc_low:
+                if meta.store.lower() == "emulator":
+                    continue
+                if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
+                    continue
+                if prof.matches_process(proc_low) or meta.process_name.lower() == proc_low:
                     return meta, prof
         keys_to_match = {k for k in (title_key, proc_key) if k and len(k) >= 4}
         if keys_to_match:
@@ -309,6 +364,8 @@ class GameLibraryManager:
         self,
         slug: str,
         item: Dict,
+        *,
+        current_launched_sec: float = 0.0,
     ) -> Optional[Tuple[GameMeta, GameProfile]]:
         """Обновляет привязку к магазину/путям существующей игры, сохраняя её профиль OCR, логи и метки."""
         pair = self.get_game(slug)
@@ -321,20 +378,29 @@ class GameLibraryManager:
             meta.store = str(item["store"]).strip()
         if item.get("app_id"):
             meta.app_id = str(item["app_id"]).strip()
-        if item.get("install_dir"):
-            meta.install_dir = str(item["install_dir"]).strip()
-        if item.get("executable_path"):
-            meta.executable_path = str(item["executable_path"]).strip()
-        if item.get("launch_uri"):
-            meta.launch_uri = str(item["launch_uri"]).strip()
+        raw_idir = str(item.get("install_dir") or "").strip()
+        if raw_idir and is_safe_local_dir_path(raw_idir):
+            meta.install_dir = raw_idir
+        raw_exe = str(item.get("executable_path") or "").strip()
+        if raw_exe and is_safe_local_executable_path(raw_exe):
+            meta.executable_path = raw_exe
+        raw_uri = str(item.get("launch_uri") or "").strip()
+        if raw_uri and is_safe_launch_uri(raw_uri):
+            meta.launch_uri = raw_uri
         if int(item.get("size_bytes") or 0) > 0:
             meta.size_bytes = int(item["size_bytes"])
         if item.get("version"):
             meta.version = str(item["version"]).strip()
         if item.get("last_updated"):
             meta.last_updated = str(item["last_updated"]).strip()
-        if float(item.get("store_playtime_sec") or 0.0) > 0:
-            meta.store_playtime_sec = float(item["store_playtime_sec"])
+        new_sp = float(item.get("store_playtime_sec") or 0.0)
+        if new_sp > 0.0:
+            launched = max(0.0, float(current_launched_sec or 0.0))
+            cur_base = float(meta.store_playtime_sec or 0.0)
+            cur_eff = (cur_base + max(0.0, launched - float(meta.store_playtime_anchor_sec or 0.0))) if cur_base > 0.0 else 0.0
+            if new_sp >= cur_eff:
+                meta.store_playtime_sec = new_sp
+                meta.store_playtime_anchor_sec = launched
         if (not prof.process_name or prof.process_name.lower() == "game.exe") and item.get("process_name"):
             prof.process_name = str(item["process_name"]).strip()
         return self.save_game(meta, prof)
@@ -343,13 +409,15 @@ class GameLibraryManager:
         gdir = self.game_dir(meta.slug)
         gdir.mkdir(parents=True, exist_ok=True)
         meta.process_name = profile.process_name
-        if not profile.jsonl_log_file:
-            profile.jsonl_log_file = str(gdir / "timeline.jsonl")
-        if not profile.output_file:
-            profile.output_file = str(gdir / "session_last.json")
+        profile.jsonl_log_file = str(gdir / "timeline.jsonl")
+        profile.output_file = str(gdir / "session_last.json")
 
         atomic_write_json(gdir / "meta.json", meta.to_dict())
-        atomic_write_json(gdir / "profile.json", profile.to_dict())
+        prof_dict = profile.to_dict()
+        # На диске не фиксируем машинно-специфичные абсолютные пути ради портативности и бэкапов
+        prof_dict["jsonl_log_file"] = ""
+        prof_dict["output_file"] = ""
+        atomic_write_json(gdir / "profile.json", prof_dict)
         self._invalidate_game_cache(meta.slug)
         return meta, profile
 
@@ -403,43 +471,99 @@ class GameLibraryManager:
         root = self.games_dir.resolve()
         if gdir.resolve() == root or gdir.resolve().parent != root:
             return False
-        if not gdir.exists() or not gdir.is_dir():
+        if gdir.is_symlink() or not gdir.exists() or not gdir.is_dir():
             return False
         shutil.rmtree(gdir, ignore_errors=True)
         self._invalidate_game_cache(slug)
-        return True
+        return not gdir.exists()
 
-    def set_custom_cover(self, slug: str, image_path: str) -> Optional[GameMeta]:
+    @staticmethod
+    def _media_kind_spec(kind: str) -> Optional[Tuple[str, str, str]]:
+        k = str(kind or "").strip().lower()
+        if k == "cover":
+            return ("hero", "hero_image", "custom_cover")
+        if k == "icon":
+            return ("icon", "icon_image", "custom_icon")
+        return None
+
+    def _write_custom_media_bytes(self, slug: str, kind: str, raw: bytes) -> Optional[GameMeta]:
+        spec = self._media_kind_spec(kind)
+        if spec is None or not raw:
+            return None
         pair = self.get_game(slug)
         if not pair:
-            return None
-        meta, prof = pair
-        src = Path(image_path)
-        if not src.is_file():
-            return None
-        try:
-            if src.stat().st_size > CUSTOM_COVER_MAX_BYTES:
-                return None
-            raw = src.read_bytes()
-        except OSError:
             return None
         ext = _detect_image_ext(raw, strict=True)
         if not ext:
             return None
+        meta, prof = pair
+        stem, field_name, flag_name = spec
         assets_dir = self.game_dir(slug) / "assets"
-        dest = assets_dir / f"hero{ext}"
+        dest = assets_dir / f"{stem}{ext}"
         atomic_write_bytes(dest, raw)
-        for old_ext in (".jpg", ".jpeg", ".png", ".webp"):
+        for old_ext in (".jpg", ".jpeg", ".png", ".webp", ".ico"):
             if old_ext != ext:
-                old_file = assets_dir / f"hero{old_ext}"
-                if old_file.is_file():
+                old_file = assets_dir / f"{stem}{old_ext}"
+                if old_file.is_file() and not old_file.is_symlink():
                     try:
                         old_file.unlink()
                     except OSError:
                         pass
-        meta.hero_image = f"assets/hero{ext}"
-        meta.icon_image = meta.hero_image
-        meta.custom_cover = True
+        setattr(meta, field_name, f"assets/{stem}{ext}")
+        setattr(meta, flag_name, True)
+        self.save_game(meta, prof)
+        return meta
+
+    def _set_custom_media(self, slug: str, kind: str, image_path: str) -> Optional[GameMeta]:
+        if self._media_kind_spec(kind) is None:
+            return None
+        raw_path = str(image_path or "").strip()
+        if is_unc_or_control_path(raw_path):
+            return None
+        src = Path(raw_path)
+        if has_symlink_in_path(src) or not src.is_file():
+            return None
+        try:
+            raw = read_bytes_bounded(src, CUSTOM_COVER_MAX_BYTES)
+        except (OSError, ValueError):
+            return None
+        return self._write_custom_media_bytes(slug, kind, raw)
+
+    def set_custom_cover(self, slug: str, image_path: str) -> Optional[GameMeta]:
+        return self._set_custom_media(slug, "cover", image_path)
+
+    def set_custom_icon(self, slug: str, image_path: str) -> Optional[GameMeta]:
+        return self._set_custom_media(slug, "icon", image_path)
+
+    def set_custom_media_from_url(self, slug: str, kind: str, url: str) -> Tuple[Optional[GameMeta], str]:
+        if self._media_kind_spec(kind) is None:
+            return None, "Недопустимый тип медиа (ожидается cover или icon)."
+        if is_offline_mode():
+            return None, "Офлайн-режим: загрузка изображений из сети отключена."
+        clean_url = str(url or "").strip()
+        if not is_safe_remote_image_url(clean_url):
+            return None, "Недопустимый URL изображения."
+        policy_src = _policy_source_for_url(clean_url)
+        if policy_src and not is_source_enabled(policy_src):
+            return None, f"Источник «{policy_src.upper()}» отключён в настройках сети."
+        raw = _http_download_bytes(clean_url, timeout=10.0, min_bytes=64, max_bytes=HTTP_MAX_IMAGE_BYTES)
+        if not raw:
+            return None, "Не удалось скачать выбранное изображение."
+        updated = self._write_custom_media_bytes(slug, kind, raw)
+        if not updated:
+            return None, "Файл не является поддерживаемым изображением (PNG/JPEG/WebP)."
+        return updated, ""
+
+    def reset_custom_media(self, slug: str, kind: str = "cover") -> Optional[GameMeta]:
+        spec = self._media_kind_spec(kind)
+        if spec is None:
+            return None
+        pair = self.get_game(slug)
+        if not pair:
+            return None
+        meta, prof = pair
+        _, _, flag_name = spec
+        setattr(meta, flag_name, False)
         self.save_game(meta, prof)
         return meta
 
@@ -456,31 +580,32 @@ class GameLibraryManager:
         ann_path = self.game_dir(slug) / "annotations.json"
         atomic_write_json(ann_path, annotations)
 
-    # --- Ачивки (achievements.json внутри папки каждой игры) ---
+    # --- Ачивки (achievements.json внутри папки каждой игры — сервис в library/achievements/service.py) ---
     @staticmethod
     def _default_achievements_doc() -> Dict:
-        return {
-            "version": 1,
-            "source_mode": "auto",
-            "source_ref": None,
-            "active_source": "",
-            "active_source_label": "",
-            "auto_progress": False,
-            "synced_at": "",
-            "note": "",
-            "items": [],
-        }
+        return default_achievements_doc()
 
-    def load_achievements(self, slug: str) -> Dict:
+    def _load_achievements_internal(self, slug: str, *, copy_result: bool = True) -> Dict:
         path = self.game_dir(slug) / "achievements.json"
+        sig = file_stat_sig(path)
+        if sig[0] < 0:
+            self._achievements_cache.invalidate(slug)
+            return self._default_achievements_doc()
+        hit, cached = self._achievements_cache.get(slug, sig, copy_result=copy_result)
+        if hit and isinstance(cached, dict):
+            return cached
         base = self._default_achievements_doc()
         raw = _read_json_file_safe(path, backup_on_corrupt=True)
         if isinstance(raw, dict):
             base.update(raw)
             if not isinstance(base.get("items"), list):
                 base["items"] = []
-            return base
+            return self._achievements_cache.set(slug, sig, base, copy_result=copy_result)
+        self._achievements_cache.invalidate(slug)
         return base
+
+    def load_achievements(self, slug: str) -> Dict:
+        return self._load_achievements_internal(slug, copy_result=True)
 
     def save_achievements(self, slug: str, doc: Dict) -> Dict:
         path = self.game_dir(slug) / "achievements.json"
@@ -488,13 +613,14 @@ class GameLibraryManager:
         out.update(doc or {})
         out["items"] = list(out.get("items") or [])
         atomic_write_json(path, out)
+        self._achievements_cache.invalidate(slug)
         return out
 
     def get_achievements_summary(self, slug: str) -> Dict:
         path = self.game_dir(slug) / "achievements.json"
         if not path.is_file():
             return {"unlocked": 0, "total": 0, "auto_progress": False, "active_source_label": ""}
-        doc = self.load_achievements(slug)
+        doc = self._load_achievements_internal(slug, copy_result=False)
         items = doc.get("items") or []
         unlocked = sum(1 for it in items if it.get("unlocked"))
         return {
@@ -505,69 +631,15 @@ class GameLibraryManager:
         }
 
     @staticmethod
-    def _merge_achievement_items(existing_items: List[Dict], fetched_items: List[Dict]) -> List[Dict]:
-        """
-        Объединяет существующие ачивки с обновлённым каталогом:
-        - сохраняет ручной прогресс, заметки, тип/уверенность/счётчик и кэш иконки;
-        - сохраняет пользовательские (custom: True) ачивки;
-        - сохраняет уникальные импортированные (imported: True) ачивки, не дублируя совпавшие.
-        """
-        prev_by_id: Dict[str, Tuple[int, Dict]] = {}
-        prev_by_name: Dict[str, Tuple[int, Dict]] = {}
-        custom_items: List[Dict] = []
-        imported_entries: List[Tuple[int, Dict]] = []
-
-        for idx, it in enumerate(existing_items or []):
-            if not isinstance(it, dict):
-                continue
-            if it.get("custom"):
-                custom_items.append(dict(it))
-                continue
-            iid = str(it.get("id") or "").strip().lower()
-            nm = str(it.get("name") or "").strip().lower()
-            if iid and iid not in prev_by_id:
-                prev_by_id[iid] = (idx, it)
-            if nm and nm not in prev_by_name:
-                prev_by_name[nm] = (idx, it)
-            if it.get("imported"):
-                imported_entries.append((idx, it))
-
-        matched_existing_indices = set()
-        merged: List[Dict] = []
-        for raw in fetched_items or []:
-            it = dict(raw)
-            match = (
-                prev_by_id.get(str(it.get("id") or "").strip().lower())
-                or prev_by_name.get(str(it.get("name") or "").strip().lower())
-            )
-            prev = None
-            if match is not None:
-                prev_idx, prev = match
-                matched_existing_indices.add(prev_idx)
-            manual_u = bool(prev.get("manual_unlocked")) if prev else False
-            auto_u = bool(it.get("auto_unlocked"))
-            it["manual_unlocked"] = manual_u
-            it["unlocked"] = bool(auto_u or manual_u)
-            if not it.get("unlocked_at") and prev and prev.get("unlocked_at") and it["unlocked"]:
-                it["unlocked_at"] = prev.get("unlocked_at", "")
-            if not it.get("icon_local") and prev and prev.get("icon_local"):
-                it["icon_local"] = prev.get("icon_local", "")
-            if prev:
-                if prev.get("imported") and not it.get("imported"):
-                    it["imported"] = True
-                for meta_key in ("ach_type", "confidence", "progress_current", "progress_target", "user_note"):
-                    if meta_key in prev and meta_key not in it:
-                        it[meta_key] = prev[meta_key]
-            merged.append(it)
-
-        for idx, imp_item in imported_entries:
-            if idx not in matched_existing_indices:
-                merged.append(dict(imp_item))
-        merged.extend(custom_items)
-        return merged
+    def _merge_achievement_items(old_items: List[Dict], new_items: List[Dict]) -> List[Dict]:
+        """Сливает новый список ачивок со старым, сохраняя ручной статус и пользовательские/импортированные ачивки."""
+        return merge_achievement_items(old_items, new_items)
 
     def _cache_achievement_icons(self, slug: str, items: List[Dict]) -> int:
         return cache_achievement_icons(self.game_dir(slug), items)
+
+    _VALID_ACH_TYPES = VALID_ACH_TYPES
+    _VALID_ACH_CONFIDENCES = VALID_ACH_CONFIDENCES
 
     def sync_game_achievements(
         self,
@@ -580,166 +652,23 @@ class GameLibraryManager:
             return {"ok": False, "message": "Игра не найдена"}
         meta, _ = pair
         doc = self.load_achievements(slug)
-
-        if source_mode is not None:
-            doc["source_mode"] = str(source_mode or "auto").strip().lower()
-        if source_ref is not None:
-            doc["source_ref"] = source_ref if source_ref else None
-        elif source_mode == "auto":
-            doc["source_ref"] = None
-
-        mode = doc.get("source_mode") or "auto"
-        ref = doc.get("source_ref") if isinstance(doc.get("source_ref"), dict) else {}
-
-        fetched: List[Dict] = []
-        auto_prog = False
-        active_src = ""
-        active_lbl = ""
-        note = ""
-
-        if mode == "manual":
-            active_src = "manual"
-            active_lbl = "Ручной список"
-            auto_prog = False
-            note = "Ручной режим — добавляйте и отмечайте ачивки самостоятельно."
-            doc["active_source"] = active_src
-            doc["active_source_label"] = active_lbl
-            doc["auto_progress"] = False
-            doc["synced_at"] = datetime.now().isoformat(timespec="seconds")
-            doc["note"] = note
-            saved = self.save_achievements(slug, doc)
-            return {"ok": True, "data": saved, "message": note}
-
-        if mode == "steam_local":
-            aid = resolve_steam_app_id(meta, ref=ref, allow_search=False)
-            fetched, auto_prog, note = load_steam_local_achievements(aid)
-            active_src = "steam_local"
-            active_lbl = "Steam (локальный кэш)"
-        elif mode == "steam_web":
-            aid = resolve_steam_app_id(meta, ref=ref, allow_search=True)
-            fetched, note = fetch_steam_web_achievements(aid)
-            auto_prog = False
-            active_src = "steam_web"
-            active_lbl = "Steam Community"
-            if aid and not ref.get("app_id"):
-                doc["source_ref"] = {"source": "steam_web", "app_id": aid, "title": meta.title}
-        elif mode == "gog_local":
-            fetched, auto_prog, note = load_gog_galaxy_achievements(meta)
-            active_src = "gog_local"
-            active_lbl = "GOG Galaxy (локальная БД)"
-        elif mode == "epic_web":
-            ep_id = str(ref.get("app_id") or "").strip()
-            ep_slug = str(ref.get("slug") or "").strip()
-            if not ep_id and not ep_slug and meta.title:
-                ep_cands = search_epic_achievement_games(meta.title)
-                if ep_cands:
-                    ep_id = str(ep_cands[0].get("app_id") or "")
-                    ep_slug = str(ep_cands[0].get("slug") or "")
-            fetched, note = fetch_epic_web_achievements(ep_id or ep_slug, slug_hint=ep_slug)
-            auto_prog = False
-            active_src = "epic_web"
-            active_lbl = "Epic Games Store"
-            if (ep_id or ep_slug) and not ref.get("app_id"):
-                doc["source_ref"] = {"source": "epic_web", "app_id": ep_id or ep_slug, "slug": ep_slug, "title": meta.title}
-        elif mode == "retroachievements":
-            ra_id = _parse_ra_game_id(str(ref.get("app_id") or ""))
-            if not ra_id and meta.title:
-                ra_cands = search_retroachievements_games(meta.title)
-                if ra_cands:
-                    ra_id = str(ra_cands[0].get("app_id") or "")
-            fetched, note = fetch_retroachievements_web(ra_id)
-            auto_prog = False
-            active_src = "retroachievements"
-            active_lbl = "RetroAchievements"
-            if ra_id and not ref.get("app_id"):
-                doc["source_ref"] = {"source": "retroachievements", "app_id": ra_id, "title": meta.title}
-        else:
-            if meta.store == "steam":
-                aid = resolve_steam_app_id(meta, ref=ref, allow_search=False)
-                if aid:
-                    fetched, auto_prog, note = load_steam_local_achievements(aid)
-                    if fetched:
-                        active_src = "steam_local"
-                        active_lbl = "Steam (локальный кэш)"
-                    else:
-                        fetched, note = fetch_steam_web_achievements(aid)
-                        if fetched:
-                            active_src = "steam_web"
-                            active_lbl = "Steam Community"
-                            auto_prog = False
-            elif meta.store == "gog":
-                fetched, auto_prog, note = load_gog_galaxy_achievements(meta)
-                if fetched:
-                    active_src = "gog_local"
-                    active_lbl = "GOG Galaxy (локальная БД)"
-                else:
-                    aid = resolve_steam_app_id(meta, ref=ref, allow_search=True)
-                    if aid:
-                        fetched, note = fetch_steam_web_achievements(aid)
-                        if fetched:
-                            active_src = "steam_web"
-                            active_lbl = "Steam Community"
-                            auto_prog = False
-            else:
-                if meta.store == "epic" and meta.title:
-                    ep_cands = search_epic_achievement_games(meta.title)
-                    if ep_cands:
-                        ep_id = str(ep_cands[0].get("app_id") or "")
-                        ep_slug = str(ep_cands[0].get("slug") or "")
-                        fetched, note = fetch_epic_web_achievements(ep_id or ep_slug, slug_hint=ep_slug)
-                        if fetched:
-                            active_src = "epic_web"
-                            active_lbl = "Epic Games Store"
-                            auto_prog = False
-                if not fetched:
-                    aid = resolve_steam_app_id(meta, ref=ref, allow_search=True)
-                    if aid:
-                        fetched, note = fetch_steam_web_achievements(aid)
-                        if fetched:
-                            active_src = "steam_web"
-                            active_lbl = "Steam Community"
-                            auto_prog = False
-
-            if not fetched:
-                active_src = "manual"
-                active_lbl = "Ручной список"
-                auto_prog = False
-                if not note:
-                    note = "Ачивки не найдены автоматически — выберите источник вручную или добавьте свои."
-
-        if fetched:
-            doc["items"] = self._merge_achievement_items(doc.get("items") or [], fetched)
-        if doc.get("items"):
-            self._cache_achievement_icons(slug, doc["items"])
-        doc["active_source"] = active_src
-        doc["active_source_label"] = active_lbl
-        doc["auto_progress"] = auto_prog
-        doc["synced_at"] = datetime.now().isoformat(timespec="seconds")
-        doc["note"] = note
-        saved = self.save_achievements(slug, doc)
-        msg = f"Загружено ачивок: {len(saved['items'])} ({active_lbl})" if fetched else note
-        return {"ok": True, "data": saved, "message": msg}
+        return sync_achievements_for_game(
+            meta,
+            doc,
+            source_mode=source_mode,
+            source_ref=source_ref,
+            cache_icons_cb=lambda items: self._cache_achievement_icons(slug, items),
+            save_cb=lambda updated: self.save_achievements(slug, updated),
+        )
 
     def toggle_achievement(self, slug: str, ach_id: str, unlocked: Optional[bool] = None) -> Dict:
         doc = self.load_achievements(slug)
-        found = False
-        for it in doc.get("items") or []:
-            if str(it.get("id") or "") == str(ach_id):
-                new_val = (not bool(it.get("unlocked"))) if unlocked is None else bool(unlocked)
-                it["manual_unlocked"] = new_val
-                if not new_val:
-                    it["auto_unlocked"] = False
-                it["unlocked"] = new_val
-                it["unlocked_at"] = datetime.now().isoformat(timespec="seconds") if new_val else ""
-                found = True
-                break
-        if not found:
-            return {"ok": False, "message": "Ачивка не найдена"}
-        saved = self.save_achievements(slug, doc)
-        return {"ok": True, "data": saved}
-
-    _VALID_ACH_TYPES = VALID_ACH_TYPES
-    _VALID_ACH_CONFIDENCES = VALID_ACH_CONFIDENCES
+        return toggle_achievement_in_doc(
+            doc,
+            ach_id,
+            unlocked,
+            save_cb=lambda updated: self.save_achievements(slug, updated),
+        )
 
     def update_achievement_meta(
         self,
@@ -753,40 +682,17 @@ class GameLibraryManager:
         auto_unlock_on_target: bool = False,
     ) -> Dict:
         doc = self.load_achievements(slug)
-        found = False
-        for it in doc.get("items") or []:
-            if str(it.get("id") or "") == str(ach_id):
-                if ach_type is not None:
-                    t_val = str(ach_type).strip().lower()
-                    if t_val not in self._VALID_ACH_TYPES:
-                        return {"ok": False, "message": f"Недопустимый тип ачивки: {ach_type}"}
-                    it["ach_type"] = t_val
-                if confidence is not None:
-                    c_val = str(confidence).strip().lower()
-                    if c_val not in self._VALID_ACH_CONFIDENCES:
-                        return {"ok": False, "message": f"Недопустимая уверенность: {confidence}"}
-                    it["confidence"] = c_val
-                if progress_target is not None:
-                    it["progress_target"] = _clamp_ach_progress(progress_target)
-                if progress_current is not None:
-                    it["progress_current"] = _clamp_ach_progress(progress_current)
-                if user_note is not None:
-                    it["user_note"] = str(user_note).strip()[:300]
-                if auto_unlock_on_target:
-                    tgt_now = int(it.get("progress_target") or 0)
-                    cur_now = int(it.get("progress_current") or 0)
-                    if tgt_now > 0 and cur_now >= tgt_now and not it.get("unlocked"):
-                        it["manual_unlocked"] = True
-                        it["unlocked"] = True
-                        it["unlocked_at"] = datetime.now().isoformat(timespec="seconds")
-                        if not it.get("confidence"):
-                            it["confidence"] = "certain"
-                found = True
-                break
-        if not found:
-            return {"ok": False, "message": "Ачивка не найдена"}
-        saved = self.save_achievements(slug, doc)
-        return {"ok": True, "data": saved}
+        return update_achievement_meta_in_doc(
+            doc,
+            ach_id,
+            ach_type=ach_type,
+            confidence=confidence,
+            progress_current=progress_current,
+            progress_target=progress_target,
+            user_note=user_note,
+            auto_unlock_on_target=auto_unlock_on_target,
+            save_cb=lambda updated: self.save_achievements(slug, updated),
+        )
 
     def add_custom_achievement(
         self,
@@ -796,42 +702,23 @@ class GameLibraryManager:
         ach_type: str = "",
         progress_target: int = 0,
     ) -> Dict:
-        clean_name = str(name or "").strip()
-        if not clean_name:
-            return {"ok": False, "message": "Введите название ачивки"}
-        t_val = str(ach_type or "").strip().lower()
-        if t_val not in self._VALID_ACH_TYPES:
-            t_val = ""
-        tgt = _clamp_ach_progress(progress_target)
         doc = self.load_achievements(slug)
-        items = list(doc.get("items") or [])
-        item = make_achievement_item(
-            ach_id=f"custom_{uuid.uuid4().hex[:8]}",
-            name=clean_name,
-            description=str(description or "").strip(),
-            custom=True,
-            ach_type=t_val,
-            confidence="",
-            progress_current=0,
-            progress_target=tgt,
-            user_note="",
+        return add_custom_achievement_in_doc(
+            doc,
+            name,
+            description=description,
+            ach_type=ach_type,
+            progress_target=progress_target,
+            save_cb=lambda updated: self.save_achievements(slug, updated),
         )
-        items.append(item)
-        doc["items"] = items
-        if not doc.get("active_source"):
-            doc["active_source"] = "manual"
-            doc["active_source_label"] = "Ручной список"
-        saved = self.save_achievements(slug, doc)
-        return {"ok": True, "data": saved, "item": item}
 
     def delete_custom_achievement(self, slug: str, ach_id: str) -> Dict:
         doc = self.load_achievements(slug)
-        before = len(doc.get("items") or [])
-        doc["items"] = [it for it in (doc.get("items") or []) if not (str(it.get("id") or "") == str(ach_id) and it.get("custom"))]
-        if len(doc["items"]) == before:
-            return {"ok": False, "message": "Пользовательская ачивка не найдена"}
-        saved = self.save_achievements(slug, doc)
-        return {"ok": True, "data": saved}
+        return delete_custom_achievement_in_doc(
+            doc,
+            ach_id,
+            save_cb=lambda updated: self.save_achievements(slug, updated),
+        )
 
     def import_achievements_data(
         self,
@@ -842,48 +729,15 @@ class GameLibraryManager:
     ) -> Dict:
         if not self.get_game(slug):
             return {"ok": False, "message": "Игра не найдена в библиотеке.", "warnings": []}
-        parsed = parse_achievements_import(raw_text, filename=filename)
-        if not parsed.get("ok"):
-            return {
-                "ok": False,
-                "message": parsed.get("error") or "Не удалось распознать файл ачивок.",
-                "warnings": parsed.get("warnings") or [],
-                "format": parsed.get("format") or "",
-            }
-        imported_items = parsed["items"]
-        warnings = list(parsed.get("warnings") or [])
-        fmt = str(parsed.get("format") or "Импорт")
-
         doc = self.load_achievements(slug)
-        if str(mode or "merge").lower() == "replace":
-            doc["items"] = imported_items
-        else:
-            doc["items"] = self._merge_achievement_items(doc.get("items") or [], imported_items)
-
-        if doc.get("items"):
-            self._cache_achievement_icons(slug, doc["items"])
-
-        doc["active_source"] = "import_ta" if "trueachievements" in fmt.lower() else "import_file"
-        doc["active_source_label"] = f"Импорт ({fmt})"
-        doc["auto_progress"] = False
-        doc["synced_at"] = datetime.now().isoformat(timespec="seconds")
-        note_parts = [f"Импортировано ачивок: {len(imported_items)} ({fmt})"]
-        if warnings:
-            note_parts.append("Предупреждения: " + "; ".join(warnings[:2]))
-        doc["note"] = " · ".join(note_parts)
-        saved = self.save_achievements(slug, doc)
-
-        msg = f"Импортировано ачивок: {len(imported_items)} ({fmt})."
-        if warnings:
-            msg += " " + " ".join(warnings[:2])
-        return {
-            "ok": True,
-            "data": saved,
-            "imported_count": len(imported_items),
-            "warnings": warnings,
-            "format": fmt,
-            "message": msg,
-        }
+        return import_achievements_into_doc(
+            doc,
+            raw_text,
+            filename=filename,
+            mode=mode,
+            cache_icons_cb=lambda items: self._cache_achievement_icons(slug, items),
+            save_cb=lambda updated: self.save_achievements(slug, updated),
+        )
 
     def load_all_annotations(self) -> List[Dict]:
         all_anns: List[Dict] = []
@@ -910,8 +764,15 @@ class GameLibraryManager:
                     os.startfile(meta.launch_uri)  # type: ignore[attr-defined]
                 else:
                     return False, f"URI-запуск ({meta.launch_uri}) поддерживается только на Windows."
-            elif meta.executable_path and Path(meta.executable_path).exists():
-                cmd = [meta.executable_path]
+            elif meta.executable_path:
+                if not is_safe_local_executable_path(meta.executable_path):
+                    return False, f"Небезопасный путь к исполняемому файлу (UNC и скрипты запрещены): {meta.executable_path}"
+                exe_p = Path(meta.executable_path)
+                if has_symlink_in_path(exe_p):
+                    return False, f"Символическая ссылка в пути к исполняемому файлу запрещена: {meta.executable_path}"
+                if not exe_p.is_file():
+                    return False, f"Исполняемый файл не найден: {meta.executable_path}"
+                cmd = [str(exe_p)]
                 if meta.launch_args.strip():
                     try:
                         parsed_args = [
@@ -921,7 +782,17 @@ class GameLibraryManager:
                     except ValueError:
                         parsed_args = meta.launch_args.strip().split()
                     cmd.extend(parsed_args)
-                cwd = meta.install_dir if (meta.install_dir and Path(meta.install_dir).exists()) else str(Path(meta.executable_path).parent)
+                safe_idir = (
+                    meta.install_dir
+                    if (
+                        meta.install_dir
+                        and is_safe_local_dir_path(meta.install_dir)
+                        and not has_symlink_in_path(Path(meta.install_dir))
+                        and Path(meta.install_dir).is_dir()
+                    )
+                    else ""
+                )
+                cwd = safe_idir or str(Path(meta.executable_path).parent)
                 subprocess.Popen(cmd, cwd=cwd)
             else:
                 return False, "Не указан путь к .exe или URI запуска. Укажите .exe в настройках игры."
@@ -989,7 +860,7 @@ class GameLibraryManager:
     def _merge_achievements_bytes(cls, local_path: Path, incoming_bytes: bytes) -> int:
         return _backup_merge_achievements_bytes(local_path, incoming_bytes)
 
-    def import_backup_zip(self, src_path: Path, mode: str = "merge") -> Dict:
+    def import_backup_zip(self, src_path: Path, mode: str = "merge", apply_app_config: bool = False) -> Dict:
         try:
             return _backup_import_zip(
                 self.base_dir,
@@ -997,6 +868,7 @@ class GameLibraryManager:
                 self.app_config_path,
                 src_path,
                 mode=mode,
+                apply_app_config=bool(apply_app_config),
                 export_fn=self.export_backup_zip,
                 max_archive_bytes=self.BACKUP_MAX_ARCHIVE_BYTES,
                 max_entry_bytes=self.BACKUP_MAX_ENTRY_BYTES,
@@ -1005,3 +877,24 @@ class GameLibraryManager:
             )
         finally:
             self._invalidate_game_cache()
+
+    def inspect_storage(self, *, exclude_session_ids: Optional[set[str]] = None) -> Dict[str, Any]:
+        return _storage_inspect(self.games_dir, exclude_session_ids=exclude_session_ids)
+
+    def optimize_storage(
+        self,
+        *,
+        clean_orphaned_icons: bool = True,
+        clean_unused_covers: bool = True,
+        clean_temp_files: bool = True,
+        compact_timelines: bool = False,
+        exclude_session_ids: Optional[set[str]] = None,
+    ) -> Dict[str, Any]:
+        return _storage_optimize(
+            self.games_dir,
+            clean_orphaned_icons=clean_orphaned_icons,
+            clean_unused_covers=clean_unused_covers,
+            clean_temp_files=clean_temp_files,
+            compact_timelines=compact_timelines,
+            exclude_session_ids=exclude_session_ids,
+        )

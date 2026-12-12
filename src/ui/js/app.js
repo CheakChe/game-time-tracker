@@ -7,21 +7,32 @@
 import { callApi, isApiReady } from "./api.js";
 import { esc, fmtDur, storeLabel } from "./utils.js";
 import {
+  ACH_UI,
   LAUNCHING_SLUGS,
   STATE,
+  createDefaultLibFilters,
   currentGame,
+  gameBySlug,
   invalidateAnalyticsCache,
   isGameLaunching,
   registerAppHooks,
 } from "./state.js";
 import {
+  closeCustomDatePicker,
+  closeCustomSelect,
+  closeGameContextMenu,
   closeModal,
   closeTopModal,
+  isGameContextMenuOpen,
+  openGameContextMenu,
   createActionRegistry,
   getLastUserScrollTs,
   initDynamicStylesObserver,
   initEventDelegation,
   resolveAppConfirm,
+  renderEmptyState,
+  setElStyle,
+  setHidden,
   withPreservedScroll,
 } from "./ui_primitives.js";
 import {
@@ -38,16 +49,20 @@ import {
   syncPlayStopButton,
 } from "./session.js";
 import {
+  clearIntervalSelection,
   initTimelineKeyboardNav,
-  openDeathModal,
-  openSessionDetailModal,
-  prefillChildLabelInSession,
   refreshTimelineOnly,
   registerTimelineActions,
   renderTimelineSubtab,
+} from "./timeline.js";
+import {
+  openDeathModal,
+  openSessionDetailModal,
+  prefillChildLabelInSession,
+  registerTimelineModalActions,
   startLiveAnnotationFromSession,
   stopLiveAnnotation,
-} from "./timeline.js";
+} from "./timeline_modals.js";
 import {
   onAchImgError,
   registerAchievementsActions,
@@ -62,8 +77,12 @@ import {
 import {
   registerSettingsActions,
   renderSettingsSubtab,
-  updateNetPolicyButton,
 } from "./settings.js";
+import {
+  registerLibraryModalActions,
+  updateNetPolicyButton,
+} from "./library_modals.js";
+import { registerStorageModalActions } from "./storage_modal.js";
 import {
   appendDebugLogs,
   checkNewIntegrationErrors,
@@ -88,10 +107,6 @@ function updateTopChrome() {
       btn.classList.remove("btn-track-on");
     }
   }
-  const ocrEl = document.getElementById("ocrStatusLabel");
-  if (ocrEl) {
-    ocrEl.textContent = "OCR: " + (STATE.availableOcr.length ? STATE.availableOcr.join(", ") : "нет");
-  }
   const countEl = document.getElementById("gamesCountLabel");
   if (countEl) {
     countEl.textContent = `${STATE.games.length} игр`;
@@ -100,19 +115,19 @@ function updateTopChrome() {
   const dot = document.getElementById("navSessionDot");
   if (dot) {
     const anyRun = (STATE.liveSessions || []).some((s) => s.is_running);
-    dot.style.display = anyRun ? "inline-block" : "none";
+    setHidden(dot, !anyRun);
   }
   const marksBar = document.getElementById("sidebarActiveMarksBar");
   if (marksBar) {
     const cnt = (STATE.activeLabels || []).length;
     if (cnt > 0) {
       const first = STATE.activeLabels[0];
-      marksBar.style.display = "block";
+      setHidden(marksBar, false);
       marksBar.textContent = cnt === 1
         ? `Активная метка: ${first.label} (${fmtDur(first.elapsed_sec)}${first.is_running ? "" : " · пауза"})`
-        : `Активных меток: ${cnt} · ${first.label}`;
+        : `Активных меток: ${cnt}`;
     } else {
-      marksBar.style.display = "none";
+      setHidden(marksBar, true);
     }
   }
 }
@@ -121,18 +136,12 @@ function setNav(nav) {
   if (STATE.nav === nav) return;
   STATE.nav = nav;
   document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.nav === nav));
-  if (nav === "favorites") {
-    const sel = STATE.games.find((g) => g.meta.slug === STATE.selectedSlug);
-    if (!sel || !sel.meta || !sel.meta.favorite) {
-      STATE.selectedSlug = null;
-    }
-  }
   renderSidebar();
   renderMain();
 }
 
 function selectGame(slug) {
-  if (STATE.selectedSlug === slug && (STATE.nav === "games" || STATE.nav === "favorites")) return;
+  if (STATE.selectedSlug === slug && STATE.nav === "games") return;
   STATE.selectedSlug = slug;
   STATE._userClearedSelection = false;
   STATE.selectedIntervals.clear();
@@ -154,7 +163,7 @@ async function setSubtab(st) {
   if (
     g
     && body
-    && (STATE.nav === "games" || STATE.nav === "favorites")
+    && STATE.nav === "games"
     && body.getAttribute("data-game-slug") === g.meta.slug
   ) {
     document.querySelectorAll(".subtabs .subtab[data-subtab]").forEach((b) => {
@@ -185,30 +194,19 @@ async function renderMain() {
     await renderGlobalAnalytics(main, false);
     return;
   }
-  if (STATE.nav === "favorites") {
-    const favGames = STATE.games.filter((x) => x.meta && x.meta.favorite);
-    if (!favGames.length) {
-      main.innerHTML = `<div class="empty-state">
-        <p class="csp-u192">В избранном пока нет игр. Нажмите ♡ на карточке любой игры, чтобы добавить её сюда.</p>
-      </div>`;
-      return;
-    }
-  }
   const g = currentGame();
-  if (!g || (STATE.nav === "favorites" && (!g.meta || !g.meta.favorite))) {
+  if (!g) {
     if (STATE.games.length === 0) {
-      main.innerHTML = `<div class="empty-state">
-        <h2>Добро пожаловать в Game Time Tracker</h2>
-        <p class="csp-u31">Просканируйте установленные игры из Steam, Epic Games и GOG или добавьте .exe вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.</p>
-        <div class="csp-u193">
-          <button class="btn btn-primary" data-action="scan-open">Сканировать Steam / Epic / GOG</button>
-          <button class="btn" data-action="manual-open">+ Добавить .exe вручную</button>
-        </div>
-      </div>`;
+      main.innerHTML = renderEmptyState({
+        title: "Добро пожаловать в Game Time Tracker",
+        subtitle: "Просканируйте установленные игры из Steam, Epic Games и GOG или добавьте .exe вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.",
+        actionHtml: `<button class="btn btn-primary" data-action="scan-open">Сканировать Steam / Epic / GOG</button>
+          <button class="btn" data-action="manual-open">+ Добавить .exe вручную</button>`,
+      });
     } else {
-      main.innerHTML = `<div class="empty-state">
-        <p class="csp-u192">${STATE.nav === "favorites" ? "Выберите игру из избранного слева" : "Выберите игру в списке слева"}</p>
-      </div>`;
+      main.innerHTML = renderEmptyState({
+        title: "Выберите игру в списке слева",
+      });
     }
     return;
   }
@@ -245,25 +243,12 @@ async function renderMain() {
     <div class="action-bar">
       <div class="action-left">
         ${playStopHtml}
-        <button class="btn btn-icon${m.favorite ? " is-favorite" : ""}" title="В избранное" data-action="game-favorite" data-slug="${esc(m.slug)}">${m.favorite ? "♥" : "♡"}</button>
+        <button class="btn btn-icon${m.favorite ? " is-favorite" : ""}" title="В избранное" aria-label="В избранное" data-action="game-favorite" data-slug="${esc(m.slug)}"><svg width="15" height="15" viewBox="0 0 24 24" fill="${m.favorite ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></button>
         <button class="btn btn-completed-toggle${m.completed ? " is-completed" : ""}" title="${m.completed ? "Снять отметку о завершении" : "Отметить игру как завершённую"}" data-action="game-completed" data-slug="${esc(m.slug)}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
           <span>${m.completed ? "Пройдена" : "Завершить"}</span>
         </button>
-        <button class="btn btn-icon" title="Ещё действия" data-action="more-menu-toggle" data-stop-prop="1">•••</button>
-        <div id="moreDropdown" class="dropdown">
-          <button class="dd-item" data-action="import-open">Импорт профиля JSON</button>
-          <button class="dd-item" data-action="game-export-profile">Экспорт профиля JSON</button>
-          <div class="dd-sep"></div>
-          <button class="dd-item" data-action="game-refresh-meta">Обновить данные</button>
-          <button class="dd-item" data-action="refresh-cand-open">Выбрать источник / версию...</button>
-          <button class="dd-item" data-action="game-pick-cover">Выбрать обложку с ПК...</button>
-          ${m.custom_cover ? `<button class="dd-item" data-action="game-reset-cover">Сбросить свою обложку</button>` : ""}
-          <button class="dd-item" data-action="game-open-folder">Открыть папку профиля</button>
-          <button class="dd-item" data-action="game-open-install">Открыть папку игры</button>
-          <div class="dd-sep"></div>
-          <button class="dd-item danger" data-action="game-delete">Удалить игру</button>
-        </div>
+        <button type="button" class="btn btn-icon" title="Ещё действия" aria-label="Ещё действия" data-action="more-menu-toggle" data-slug="${esc(m.slug)}" data-stop-prop="1"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></button>
       </div>
       <div class="meta-strip">
         <div class="meta-kv"><span class="meta-k">Размер на диске</span><span class="meta-v">${esc(g.size_label || "—")}</span></div>
@@ -274,7 +259,7 @@ async function renderMain() {
 
     <div class="subtabs">
       <button class="subtab ${STATE.subtab === "overview" ? "active" : ""}" data-action="subtab-set" data-subtab="overview">Обзор</button>
-      <button class="subtab ${STATE.subtab === "achievements" ? "active" : ""}" data-action="subtab-set" data-subtab="achievements">Ачивки${(g.achievements_summary && g.achievements_summary.total > 0) ? ` <span class="csp-u194" id="achSubtabCount">${g.achievements_summary.unlocked}/${g.achievements_summary.total}</span>` : ""}</button>
+      <button class="subtab ${STATE.subtab === "achievements" ? "active" : ""}" data-action="subtab-set" data-subtab="achievements">Ачивки${(g.achievements_summary && g.achievements_summary.total > 0) ? ` <span class="u-fs-11d5px u-c-text-muted u-fw-600 u-ml-4px" id="achSubtabCount">${g.achievements_summary.unlocked}/${g.achievements_summary.total}</span>` : ""}</button>
       <button class="subtab ${STATE.subtab === "timeline" ? "active" : ""}" data-action="subtab-set" data-subtab="timeline">Хронология и метки</button>
       <button class="subtab ${STATE.subtab === "settings" ? "active" : ""}" data-action="subtab-set" data-subtab="settings">Настройки OCR и словари</button>
       <button class="subtab ${STATE.subtab === "debug" ? "active" : ""}" data-action="subtab-set" data-subtab="debug">Debug-лог</button>
@@ -305,28 +290,39 @@ async function bootstrap() {
   if (data.network_policy) STATE.networkPolicy = data.network_policy;
   updateNetPolicyButton();
   STATE.availableOcr = data.available_ocr || [];
-  STATE.liveMark = data.live_mark || null;
   if (data.ui_prefs) {
+    const sb = document.querySelector(".sidebar");
     if (data.ui_prefs.sidebar_width) {
-      const sb = document.querySelector(".sidebar");
       const w = Math.max(220, Math.min(460, parseInt(data.ui_prefs.sidebar_width, 10) || 268));
-      if (sb) sb.style.width = w + "px";
+      setElStyle(sb, "width", w + "px");
+    } else if (!STATE._uiPrefsLoaded && sb) {
+      setElStyle(sb, "width", "268px");
     }
     if (!STATE._uiPrefsLoaded) {
+      STATE.libFilters = createDefaultLibFilters();
       if (data.ui_prefs.lib_filters && typeof data.ui_prefs.lib_filters === "object") {
         const lf = data.ui_prefs.lib_filters;
         STATE.libFilters = {
           stores: Array.isArray(lf.stores) ? lf.stores.slice() : [],
           states: Array.isArray(lf.states) ? lf.states.slice() : [],
           genres: Array.isArray(lf.genres) ? lf.genres.slice() : [],
+          statuses: Array.isArray(lf.statuses) ? lf.statuses.slice() : [],
+          tags: Array.isArray(lf.tags) ? lf.tags.slice() : [],
         };
       }
-      if (typeof data.ui_prefs.lib_sort === "string" && data.ui_prefs.lib_sort) {
-        STATE.libSort = data.ui_prefs.lib_sort;
-      }
-      if (data.ui_prefs.lib_sort_dir === "asc" || data.ui_prefs.lib_sort_dir === "desc") {
-        STATE.libSortDir = data.ui_prefs.lib_sort_dir;
-      }
+      STATE.libSort = (typeof data.ui_prefs.lib_sort === "string" && data.ui_prefs.lib_sort)
+        ? data.ui_prefs.lib_sort
+        : "title";
+      STATE.libSortDir = (data.ui_prefs.lib_sort_dir === "asc" || data.ui_prefs.lib_sort_dir === "desc")
+        ? data.ui_prefs.lib_sort_dir
+        : "asc";
+      const allowedAchSorts = new Set(["default", "name", "rarity", "unlocked_at", "status", "progress"]);
+      ACH_UI.sort = (typeof data.ui_prefs.ach_sort === "string" && allowedAchSorts.has(data.ui_prefs.ach_sort))
+        ? data.ui_prefs.ach_sort
+        : "default";
+      ACH_UI.sortDir = (data.ui_prefs.ach_sort_dir === "asc" || data.ui_prefs.ach_sort_dir === "desc")
+        ? data.ui_prefs.ach_sort_dir
+        : "asc";
       STATE._uiPrefsLoaded = true;
     }
   }
@@ -353,7 +349,6 @@ async function syncLiveState(force = false) {
     if (!live) return;
     STATE.trackingRunning = !!live.tracking_running;
     STATE.trackingAutoStarted = !!live.tracking_auto_started;
-    STATE.liveMark = live.live_mark || null;
     STATE.activeLabels = live.active_labels || [];
     STATE.liveSessions = live.live_sessions || [];
     updateHealthBadge(live.health_error_count, live.health_overall);
@@ -454,12 +449,12 @@ async function syncLiveState(force = false) {
   } catch (_) { /* ignore polling hiccup */ }
 }
 
+
 function initGlobalListeners() {
   document.addEventListener("click", (e) => {
     const insideStopProp = e.target instanceof Element && e.target.closest("[data-stop-prop='1']");
     if (!insideStopProp) {
-      const dd = document.getElementById("moreDropdown");
-      if (dd) dd.classList.remove("open");
+      closeGameContextMenu();
       if (STATE.analyticsPickerOpen) {
         closeAnalyticsGamePicker();
       }
@@ -471,13 +466,23 @@ function initGlobalListeners() {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.altKey && e.shiftKey && (e.key === "K" || e.key === "k" || e.code === "KeyK")) {
+      const g = currentGame();
+      if (g) { e.preventDefault(); openDeathModal(null); return; }
+    }
     if ((e.altKey && e.key === "F9") || (e.ctrlKey && e.shiftKey && (e.key === "D" || e.key === "d" || e.code === "KeyD"))) {
       e.preventDefault();
       toggleDevSection();
       return;
     }
     if (e.key !== "Escape") return;
+    if (closeCustomDatePicker({ returnFocus: true })) return;
+    if (closeCustomSelect({ returnFocus: true })) return;
     if (closeTopModal()) return;
+    if (isGameContextMenuOpen()) {
+      closeGameContextMenu();
+      return;
+    }
     if (STATE.libFilterOpen) {
       closeLibFilterPopover();
       return;
@@ -489,7 +494,7 @@ function initGlobalListeners() {
     const tag = ((document.activeElement && document.activeElement.tagName) || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (STATE.subtab === "timeline" && STATE.selectedIntervals.size > 0) return;
-    if ((STATE.nav === "games" || STATE.nav === "favorites") && STATE.selectedSlug) {
+    if (STATE.nav === "games" && STATE.selectedSlug) {
       e.preventDefault();
       STATE.selectedSlug = null;
       STATE._userClearedSelection = true;
@@ -510,6 +515,7 @@ function initApp() {
     updateTopChrome,
     toggleDevSection,
     refreshTimelineOnly,
+    clearIntervalSelection,
     refreshGlobalAnalyticsOnly,
     checkNewIntegrationErrors,
     openSessionDetailModal,
@@ -527,18 +533,21 @@ function initApp() {
   reg.onClick("confirm-resolve", (el) => resolveAppConfirm(el.dataset.val === "1"));
   reg.onClick("nav-set", (el) => setNav(el.dataset.nav));
   reg.onClick("subtab-set", (el) => setSubtab(el.dataset.subtab));
-  reg.onClick("more-menu-toggle", (_el, e) => {
+  reg.onClick("more-menu-toggle", (el, e) => {
     if (e) e.stopPropagation();
-    const dd = document.getElementById("moreDropdown");
-    if (dd) dd.classList.toggle("open");
+    const g = gameBySlug(el.dataset.slug || "");
+    if (g) openGameContextMenu(g, { anchorEl: el });
   });
 
   registerSidebarActions(reg);
   registerSessionActions(reg);
   registerTimelineActions(reg);
+  registerTimelineModalActions(reg);
   registerAchievementsActions(reg);
   registerAnalyticsActions(reg);
   registerSettingsActions(reg);
+  registerLibraryModalActions(reg);
+  registerStorageModalActions(reg);
   registerDevHealthActions(reg);
 
   initDynamicStylesObserver();

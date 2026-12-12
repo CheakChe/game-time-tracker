@@ -9,16 +9,49 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .input_patterns import (
+    PROFILE_MAX_INPUT_ROLES,
+    PROFILE_MAX_KEYS_PER_ROLE,
+    default_input_profile,
+    normalize_input_profile,
+)
+from .io_utils import is_unc_or_control_path, loads_json_bounded, read_json_file_bounded
+from .signals import PROFILE_MAX_LOG_RULES, is_safe_game_log_path, normalize_log_watch_config
 from .state import GameState, _BUILTIN_STATE_VALUES
 
 __all__ = [
+    "PROFILE_JSON_MAX_BYTES",
+    "PROFILE_JSON_MAX_DEPTH",
+    "PROFILE_MAX_KEYWORDS_PER_LIST",
+    "PROFILE_MAX_KEYWORD_LEN",
+    "PROFILE_MAX_CUSTOM_STATES",
+    "PROFILE_MAX_TEMPLATES",
+    "PROFILE_MAX_OCR_LANGS",
+    "PROFILE_MAX_INPUT_ROLES",
+    "PROFILE_MAX_KEYS_PER_ROLE",
+    "PROFILE_MAX_LOG_RULES",
+    "PROFILE_MAX_PROCESS_NAMES",
+    "PROFILE_MAX_WINDOW_FILTER_LEN",
     "GameProfile",
+    "normalize_process_names",
+    "normalize_window_title_filter",
     "default_keywords",
     "normalize_custom_states",
     "parse_imported_profile_json",
+    "sanitize_profile_dict",
     "_extract_json_object_text",
     "_is_safe_template_path",
 ]
+
+PROFILE_JSON_MAX_BYTES: int = 5 * 1024 * 1024  # 5 МиБ
+PROFILE_JSON_MAX_DEPTH: int = 16
+PROFILE_MAX_KEYWORDS_PER_LIST: int = 250
+PROFILE_MAX_KEYWORD_LEN: int = 120
+PROFILE_MAX_CUSTOM_STATES: int = 32
+PROFILE_MAX_TEMPLATES: int = 64
+PROFILE_MAX_OCR_LANGS: int = 16
+PROFILE_MAX_PROCESS_NAMES: int = 16
+PROFILE_MAX_WINDOW_FILTER_LEN: int = 120
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _ALLOWED_TEMPLATE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
@@ -27,13 +60,162 @@ _ALLOWED_TEMPLATE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 def _is_safe_template_path(path_str: str) -> bool:
     """Проверяет, что путь к шаблону не является UNC-путём и имеет допустимое расширение изображения."""
     raw = str(path_str or "").strip()
-    if not raw or "\x00" in raw:
-        return False
-    # Защита от UNC-путей (\\host\share или //host/share), способных инициировать NTLM-запрос на Windows
-    if raw.startswith("\\\\") or raw.startswith("//"):
+    if is_unc_or_control_path(raw):
         return False
     ext = Path(raw).suffix.lower()
     return ext in _ALLOWED_TEMPLATE_EXTS
+
+
+def _is_absolute_any_os_path(path_str: str) -> bool:
+    r"""Возвращает True для абсолютных путей Windows (C:\...) и POSIX (/...)."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False
+    if raw.startswith(("/", "\\")) or Path(raw).is_absolute():
+        return True
+    return len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":"
+
+
+def sanitize_profile_dict(
+    data: Dict,
+    *,
+    strip_log_watch_path: bool = False,
+    strip_absolute_templates: bool = False,
+) -> Tuple[Dict, bool]:
+    """
+    Единая санитизация словаря profile.json для портативного экспорта и импорта из бэкапа.
+    Очищает пути логов (jsonl_log_file/output_file), небезопасные template_paths (поддерживая
+    канонический str и legacy list[str]) и небезопасный или машинно-специфичный log_watch.path.
+    Возвращает `(cleaned_dict, changed)`.
+    """
+    if not isinstance(data, dict):
+        return {}, False
+    out = dict(data)
+    changed = False
+
+    for pf in ("jsonl_log_file", "output_file"):
+        if out.get(pf):
+            out[pf] = ""
+            changed = True
+
+    tp = out.get("template_paths")
+    if isinstance(tp, dict):
+        clean_tp: Dict = {}
+        tp_changed = False
+        for st_key, paths_val in tp.items():
+            key_str = str(st_key).strip()
+            if not key_str:
+                tp_changed = True
+                continue
+            if isinstance(paths_val, str):
+                p_clean = paths_val.strip()
+                if p_clean and _is_safe_template_path(p_clean) and not (
+                    strip_absolute_templates and _is_absolute_any_os_path(p_clean)
+                ):
+                    clean_tp[key_str] = p_clean
+                    if p_clean != paths_val:
+                        tp_changed = True
+                else:
+                    tp_changed = True
+            elif isinstance(paths_val, list):
+                kept = [
+                    str(p).strip()
+                    for p in paths_val
+                    if isinstance(p, str)
+                    and _is_safe_template_path(p)
+                    and not (strip_absolute_templates and _is_absolute_any_os_path(p))
+                ]
+                if len(kept) != len(paths_val):
+                    tp_changed = True
+                if kept:
+                    clean_tp[key_str] = kept
+            else:
+                tp_changed = True
+        if tp_changed:
+            out["template_paths"] = clean_tp
+            changed = True
+
+    lw = out.get("log_watch")
+    if isinstance(lw, dict):
+        lw_path = str(lw.get("path") or "").strip()
+        should_clear_lw = (strip_log_watch_path and bool(lw_path)) or (
+            bool(lw_path) and not is_safe_game_log_path(lw_path)
+        )
+        if should_clear_lw:
+            lw_copy = dict(lw)
+            lw_copy["path"] = ""
+            lw_copy["enabled"] = False
+            rules = lw_copy.get("rules") if isinstance(lw_copy.get("rules"), dict) else lw_copy.get("patterns")
+            out["log_watch"] = lw_copy if (isinstance(rules, dict) and bool(rules)) else {}
+            changed = True
+        elif not lw_path and lw.get("enabled"):
+            lw_copy = dict(lw)
+            lw_copy["enabled"] = False
+            out["log_watch"] = lw_copy
+            changed = True
+
+    return out, changed
+
+
+
+def normalize_process_names(
+    raw_list,
+    *,
+    primary: str = "",
+    warnings_out: Optional[List[str]] = None,
+) -> List[str]:
+    """Нормализует список дополнительных имён процессов игры (мульти-процессный трекинг)."""
+    out: List[str] = []
+    primary_low = str(primary or "").strip().lower()
+    seen: set[str] = {primary_low} if primary_low else set()
+    if raw_list is None:
+        return out
+    if isinstance(raw_list, str):
+        items = [p.strip() for p in re.split(r"[,;\n]+", raw_list) if p.strip()]
+    elif isinstance(raw_list, list):
+        items = raw_list
+    else:
+        if warnings_out is not None:
+            warnings_out.append("Поле 'process_names' должно быть списком строк — проигнорировано.")
+        return out
+
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        cleaned = os.path.basename(item.strip())
+        if not cleaned or "\x00" in cleaned or any(ch in cleaned for ch in ("/", "\\", ":", "*", "?", '"', "<", ">", "|")):
+            if warnings_out is not None:
+                warnings_out.append(f"Недопустимое имя процесса '{item}' в 'process_names' отброшено.")
+            continue
+        low = cleaned.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(cleaned)
+        if len(out) >= PROFILE_MAX_PROCESS_NAMES:
+            if warnings_out is not None and len(items) > PROFILE_MAX_PROCESS_NAMES:
+                warnings_out.append(f"Список 'process_names' ограничен {PROFILE_MAX_PROCESS_NAMES} элементами.")
+            break
+    return out
+
+
+def normalize_window_title_filter(
+    raw_val,
+    warnings_out: Optional[List[str]] = None,
+) -> str:
+    """Нормализует необязательный фильтр подстроки заголовка окна."""
+    if raw_val is None:
+        return ""
+    if not isinstance(raw_val, str):
+        if warnings_out is not None:
+            warnings_out.append("Поле 'window_title_filter' должно быть строкой — проигнорировано.")
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_val).strip()
+    if len(cleaned) > PROFILE_MAX_WINDOW_FILTER_LEN:
+        cleaned = cleaned[:PROFILE_MAX_WINDOW_FILTER_LEN].strip()
+        if warnings_out is not None:
+            warnings_out.append(f"Поле 'window_title_filter' обрезано до {PROFILE_MAX_WINDOW_FILTER_LEN} символов.")
+    return cleaned
 
 
 def normalize_custom_states(raw_list, warnings_out: Optional[List[str]] = None) -> List[Dict]:
@@ -156,6 +338,8 @@ def default_keywords() -> Dict[str, Dict[str, List[str]]]:
 @dataclass
 class GameProfile:
     process_name: str
+    process_names: List[str] = field(default_factory=list)
+    window_title_filter: str = ""
     enabled: bool = True
     output_file: str = ""
     jsonl_log_file: str = ""
@@ -199,8 +383,42 @@ class GameProfile:
     template_paths: Dict[str, str] = field(default_factory=dict)
     template_threshold: float = 0.82
 
+    # Умные неинвазивные сигналы Tier 0–2 (оптимизация OCR и детекция активности)
+    phash_skip_ocr_enabled: bool = True
+    audio_signal_enabled: bool = True
+    io_loading_signal_enabled: bool = True
+    input_profile: Dict = field(default_factory=default_input_profile)
+    log_watch: Dict = field(default_factory=dict)
+
     keywords: Dict[str, Dict[str, List[str]]] = field(default_factory=default_keywords)
     custom_states: List[Dict] = field(default_factory=list)
+
+    def all_process_names(self) -> List[str]:
+        """Возвращает полный нормализованный список процессов игры (основной + дополнительные, lower)."""
+        out: List[str] = []
+        seen: set[str] = set()
+        for raw in [self.process_name, *(self.process_names or [])]:
+            low = str(raw or "").strip().lower()
+            if low and low not in seen:
+                seen.add(low)
+                out.append(low)
+        return out
+
+    def matches_process(self, proc_name: Optional[str]) -> bool:
+        """Проверяет, принадлежит ли имя процесса профилю (основной или один из process_names)."""
+        low = str(proc_name or "").strip().lower()
+        if not low:
+            return False
+        return low in self.all_process_names()
+
+    def matches_window(self, proc_name: Optional[str], window_title: str = "") -> bool:
+        """Проверяет совпадение процесса и (если задан) фильтра заголовка окна."""
+        if not self.matches_process(proc_name):
+            return False
+        flt = str(self.window_title_filter or "").strip().lower()
+        if not flt:
+            return True
+        return flt in str(window_title or "").lower()
 
     def to_dict(self) -> Dict:
         return asdict(self)
@@ -216,12 +434,16 @@ class GameProfile:
         for st_key, st_rules in defaults.items():
             if st_key not in prof.keywords:
                 prof.keywords[st_key] = st_rules
+        prof.process_names = normalize_process_names(prof.process_names, primary=prof.process_name)
+        prof.window_title_filter = normalize_window_title_filter(prof.window_title_filter)
         prof.custom_states = normalize_custom_states(prof.custom_states)
+        prof.input_profile = normalize_input_profile(prof.input_profile)
+        prof.log_watch = normalize_log_watch_config(prof.log_watch)
         return prof
 
     @classmethod
     def from_json(cls, path: Path, process_override: Optional[str] = None) -> "GameProfile":
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_json_file_bounded(path, max_bytes=PROFILE_JSON_MAX_BYTES, max_depth=PROFILE_JSON_MAX_DEPTH)
         return cls.from_dict(data, process_override=process_override)
 
 
@@ -264,6 +486,52 @@ def _extract_json_object_text(raw_text: str) -> str:
     raise ValueError("Незакрытая фигурная скобка в JSON-объекте.")
 
 
+def _validate_keyword_list_limit(raw_list: object, label: str) -> None:
+    if not isinstance(raw_list, list):
+        return
+    if len(raw_list) > PROFILE_MAX_KEYWORDS_PER_LIST:
+        raise ValueError(
+            f"Слишком много ключевых слов в '{label}' ({len(raw_list)}). "
+            f"Лимит — {PROFILE_MAX_KEYWORDS_PER_LIST}."
+        )
+    for item in raw_list:
+        if isinstance(item, str) and len(item.strip()) > PROFILE_MAX_KEYWORD_LEN:
+            raise ValueError(
+                f"Ключевое слово в '{label}' слишком длинное (лимит — {PROFILE_MAX_KEYWORD_LEN} символов)."
+            )
+
+
+def _validate_profile_import_limits(data: Dict) -> None:
+    """Проверяет жёсткие лимиты импорта профиля (число элементов и длину фраз)."""
+    langs = data.get("ocr_languages")
+    if isinstance(langs, list) and len(langs) > PROFILE_MAX_OCR_LANGS:
+        raise ValueError(f"Слишком много языков OCR ({len(langs)}). Лимит — {PROFILE_MAX_OCR_LANGS}.")
+
+    tpls = data.get("template_paths")
+    if isinstance(tpls, dict) and len(tpls) > PROFILE_MAX_TEMPLATES:
+        raise ValueError(f"Слишком много шаблонов в 'template_paths' ({len(tpls)}). Лимит — {PROFILE_MAX_TEMPLATES}.")
+
+    cstates = data.get("custom_states")
+    if isinstance(cstates, list):
+        if len(cstates) > PROFILE_MAX_CUSTOM_STATES:
+            raise ValueError(
+                f"Слишком много пользовательских состояний ({len(cstates)}). "
+                f"Лимит — {PROFILE_MAX_CUSTOM_STATES}."
+            )
+        for idx, cs in enumerate(cstates):
+            if isinstance(cs, dict):
+                cs_label = str(cs.get("name") or cs.get("label") or f"custom_states[{idx}]")
+                _validate_keyword_list_limit(cs.get("strong"), f"{cs_label}.strong")
+                _validate_keyword_list_limit(cs.get("weak"), f"{cs_label}.weak")
+
+    kw = data.get("keywords")
+    if isinstance(kw, dict):
+        for st_key, raw_rules in kw.items():
+            if isinstance(raw_rules, dict):
+                _validate_keyword_list_limit(raw_rules.get("strong"), f"keywords.{st_key}.strong")
+                _validate_keyword_list_limit(raw_rules.get("weak"), f"keywords.{st_key}.weak")
+
+
 def parse_imported_profile_json(
     raw_text: str,
     process_override: Optional[str] = None,
@@ -277,9 +545,19 @@ def parse_imported_profile_json(
     Возвращает (GameProfile, список предупреждений).
     """
     warnings_list: List[str] = []
+    if not isinstance(raw_text, str):
+        raise ValueError("Пустой текст JSON.")
+    if len(raw_text) > PROFILE_JSON_MAX_BYTES or len(raw_text.encode("utf-8", errors="ignore")) > PROFILE_JSON_MAX_BYTES:
+        raise ValueError(
+            f"Размер JSON-профиля превышает допустимый лимит ({PROFILE_JSON_MAX_BYTES // (1024 * 1024)} МБ)."
+        )
     json_str = _extract_json_object_text(raw_text)
     try:
-        data = json.loads(json_str)
+        data = loads_json_bounded(
+            json_str,
+            max_bytes=PROFILE_JSON_MAX_BYTES,
+            max_depth=PROFILE_JSON_MAX_DEPTH,
+        )
     except json.JSONDecodeError as e:
         raise ValueError(f"Ошибка синтаксиса JSON (строка {e.lineno}, столбец {e.colno}): {e.msg}") from e
 
@@ -292,6 +570,8 @@ def parse_imported_profile_json(
             data = data["profile"]
         elif isinstance(data.get("profiles"), list) and len(data["profiles"]) == 1 and isinstance(data["profiles"][0], dict):
             data = data["profiles"][0]
+
+    _validate_profile_import_limits(data)
 
     proc = (process_override or data.get("process_name") or "").strip()
     if not proc:
@@ -319,6 +599,7 @@ def parse_imported_profile_json(
         "enabled", "count_inventory_as_play", "count_cutscenes_as_play",
         "death_tracking_enabled", "death_visual_trigger",
         "ocr_enabled", "ocr_only_when_cursor_visible", "use_cursor_trigger",
+        "phash_skip_ocr_enabled", "audio_signal_enabled", "io_loading_signal_enabled",
     )
     for bf in bool_fields:
         if bf in data and isinstance(data[bf], bool):
@@ -406,10 +687,38 @@ def parse_imported_profile_json(
             safe_tpls[k_clean] = v_clean
         cleaned["template_paths"] = safe_tpls
 
+    if "process_names" in data and data.get("process_names") is not None:
+        cleaned["process_names"] = normalize_process_names(
+            data["process_names"], primary=proc, warnings_out=warnings_list
+        )
+    elif existing_profile is not None:
+        cleaned["process_names"] = normalize_process_names(
+            getattr(existing_profile, "process_names", []), primary=proc
+        )
+
+    if "window_title_filter" in data and data.get("window_title_filter") is not None:
+        cleaned["window_title_filter"] = normalize_window_title_filter(
+            data["window_title_filter"], warnings_out=warnings_list
+        )
+    elif existing_profile is not None:
+        cleaned["window_title_filter"] = normalize_window_title_filter(
+            getattr(existing_profile, "window_title_filter", "")
+        )
+
     if "custom_states" in data and data.get("custom_states") is not None:
         cleaned["custom_states"] = normalize_custom_states(data["custom_states"], warnings_out=warnings_list)
     elif existing_profile is not None:
         cleaned["custom_states"] = normalize_custom_states(getattr(existing_profile, "custom_states", []))
+
+    if "input_profile" in data and data.get("input_profile") is not None:
+        cleaned["input_profile"] = normalize_input_profile(data["input_profile"], warnings_out=warnings_list)
+    elif existing_profile is not None:
+        cleaned["input_profile"] = normalize_input_profile(getattr(existing_profile, "input_profile", None))
+
+    if "log_watch" in data and data.get("log_watch") is not None:
+        cleaned["log_watch"] = normalize_log_watch_config(data["log_watch"], warnings_out=warnings_list)
+    elif existing_profile is not None:
+        cleaned["log_watch"] = normalize_log_watch_config(getattr(existing_profile, "log_watch", None))
 
     # Ключевые слова: валидация, нормализация и дедупликация
     defaults = default_keywords()

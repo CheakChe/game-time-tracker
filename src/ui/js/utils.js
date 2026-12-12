@@ -27,16 +27,11 @@ function fmtBytes(n) {
   const num = Number(n || 0);
   if (num < 1024) return `${num} Б`;
   if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} КБ`;
-  return `${(num / (1024 * 1024)).toFixed(2)} МБ`;
+  if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(2)} МБ`;
+  return `${(num / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
 }
 
-function formatBackupBytes(bytes) {
-  const b = Number(bytes || 0);
-  if (b < 1024) return `${b} Б`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} КБ`;
-  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} МБ`;
-  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
-}
+const formatBackupBytes = fmtBytes;
 
 function fmtYmd(d) {
   const y = d.getFullYear();
@@ -45,13 +40,107 @@ function fmtYmd(d) {
   return `${y}-${m}-${day}`;
 }
 
+
+const _MONTH_NAME_MAP = {
+  // Russian (short, genitive, nominative)
+  "янв": 1, "января": 1, "январь": 1,
+  "фев": 2, "февр": 2, "февраля": 2, "февраль": 2,
+  "мар": 3, "март": 3, "марта": 3,
+  "апр": 4, "апреля": 4, "апрель": 4,
+  "май": 5, "мая": 5,
+  "июн": 6, "июня": 6, "июнь": 6,
+  "июл": 7, "июля": 7, "июль": 7,
+  "авг": 8, "августа": 8, "август": 8,
+  "сен": 9, "сент": 9, "сентября": 9, "сентябрь": 9,
+  "окт": 10, "октября": 10, "октябрь": 10,
+  "ноя": 11, "нояб": 11, "ноября": 11, "ноябрь": 11,
+  "дек": 12, "декабря": 12, "декабрь": 12,
+  // English (short & full)
+  "jan": 1, "january": 1,
+  "feb": 2, "february": 2,
+  "mar": 3, "march": 3,
+  "apr": 4, "april": 4,
+  "may": 5,
+  "jun": 6, "june": 6,
+  "jul": 7, "july": 7,
+  "aug": 8, "august": 8,
+  "sep": 9, "sept": 9, "september": 9,
+  "oct": 10, "october": 10,
+  "nov": 11, "november": 11,
+  "dec": 12, "december": 12,
+};
+
+function _pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function fmtReleaseDate(raw) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return "—";
+  // ISO: YYYY-MM-DD (optional T...)
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/);
+  if (m) {
+    const [, y, mo, d] = m;
+    if (+mo >= 1 && +mo <= 12 && +d >= 1 && +d <= 31) {
+      return `${_pad2(d)}.${_pad2(mo)}.${y}`;
+    }
+  }
+  // DD.MM.YYYY or D.M.YYYY
+  m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+  if (m) {
+    const [, d, mo, y] = m;
+    if (+mo >= 1 && +mo <= 12 && +d >= 1 && +d <= 31) {
+      return `${_pad2(d)}.${_pad2(mo)}.${y}`;
+    }
+  }
+  // ISO month: YYYY-MM
+  m = s.match(/^(\d{4})-(\d{1,2})$/);
+  if (m) {
+    const [, y, mo] = m;
+    if (+mo >= 1 && +mo <= 12) return `${_pad2(mo)}.${y}`;
+  }
+  // Year only: YYYY
+  if (/^\d{4}$/.test(s)) return s;
+  // Day Month Year (Russian/English): "1 апр. 2015 г.", "25 Sep, 2001", "13-Nov-2026"
+  m = s.match(/^(\d{1,2})[\s\-.,]+([A-Za-zА-Яа-яЁё]+)\.?[\s\-.,]+(\d{4})(?:\s*г\.?)?$/i);
+  if (m) {
+    const mo = _MONTH_NAME_MAP[m[2].toLowerCase()];
+    const d = Number(m[1]);
+    if (mo && d >= 1 && d <= 31) return `${_pad2(d)}.${_pad2(mo)}.${m[3]}`;
+  }
+  // Month Day, Year (English): "Apr 1, 2015", "September 25, 2001"
+  m = s.match(/^([A-Za-zА-Яа-яЁё]+)\.?\s+(\d{1,2}),?\s+(\d{4})(?:\s*г\.?)?$/i);
+  if (m) {
+    const mo = _MONTH_NAME_MAP[m[1].toLowerCase()];
+    const d = Number(m[2]);
+    if (mo && d >= 1 && d <= 31) return `${_pad2(d)}.${_pad2(mo)}.${m[3]}`;
+  }
+  // Month Year: "Apr 2015", "апр. 2015 г."
+  m = s.match(/^([A-Za-zА-Яа-яЁё]+)\.?\s+(\d{4})(?:\s*г\.?)?$/i);
+  if (m) {
+    const mo = _MONTH_NAME_MAP[m[1].toLowerCase()];
+    if (mo) return `${_pad2(mo)}.${m[2]}`;
+  }
+  return s;
+}
+
 function toLocalIsoNoTz(d) {
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function storeLabel(st) {
-  return { steam: "Steam", epic: "Epic Games", gog: "GOG", manual: "Вручную" }[st] || st;
+  return {
+    steam: "Steam",
+    epic: "Epic Games",
+    gog: "GOG",
+    xbox: "Xbox / Game Pass",
+    ubisoft: "Ubisoft Connect",
+    ea: "EA App",
+    itch: "Itch.io",
+    emulator: "Эмулятор",
+    manual: "Вручную",
+  }[st] || st;
 }
 
 function ratingColorClass(r) {
@@ -80,8 +169,8 @@ function isSafeUiUrl(url) {
   const s = String(url || "").trim();
   if (!s) return false;
   if (s.startsWith("/") && !s.startsWith("//")) return true;
-  if (s.startsWith("data:image/svg+xml")) return true;
-  return /^https?:\/\//i.test(s);
+  if (/^data:image\/(?:svg\+xml|png|jpeg|webp)[;,]/i.test(s)) return true;
+  return /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(s);
 }
 
 function orderAnnotationsTree(list) {
@@ -124,6 +213,7 @@ export {
   esc,
   fmtBytes,
   fmtDur,
+  fmtReleaseDate,
   fmtYmd,
   formatBackupBytes,
   isSafeUiUrl,

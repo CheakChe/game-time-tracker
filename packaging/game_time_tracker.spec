@@ -9,12 +9,15 @@ PyInstaller спецификация для портативной сборки 
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent  # noqa: F821
 SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 UI_DIR = SRC_DIR / "ui"
 ENTRY_SCRIPT = ROOT / "packaging" / "pyinstaller_entry.py"
 
@@ -63,6 +66,8 @@ if ico_path is not None:
     datas.append((str(ico_path), "."))
 if png_path is not None:
     datas.append((str(png_path), "."))
+if (ROOT / "master_prompt.md").is_file():
+    datas.append((str(ROOT / "master_prompt.md"), "."))
 
 for pkg in ("webview", "pythonnet", "clr_loader", "dxcam", "winrt"):
     p_datas, p_bins, p_hidden = _safe_collect_all(pkg)

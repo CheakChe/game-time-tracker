@@ -11,15 +11,28 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from tracker.analytics_reports import PLAY_STATUS_LABELS_RU as _PLAY_STATUS_LABELS_RU
+from tracker.io_utils import is_unc_or_control_path
+
 __all__ = [
     "IS_WINDOWS",
     "VALID_ACH_TYPES",
     "VALID_ACH_CONFIDENCES",
+    "VALID_PLAY_STATUSES",
+    "MAX_GAME_TAGS",
+    "MAX_GAME_TAG_LEN",
+    "normalize_play_status",
+    "sync_play_status_and_completed",
+    "normalize_tags",
     "ALLOWED_LAUNCH_URI_SCHEMES",
     "slugify",
     "validate_slug",
     "format_size_bytes",
+    "ALLOWED_EXECUTABLE_EXTS",
+    "FORBIDDEN_WINDOWS_EXECUTABLES",
     "is_safe_launch_uri",
+    "is_safe_local_executable_path",
+    "is_safe_local_dir_path",
     "_clamp_ach_progress",
     "make_achievement_item",
     "GameMeta",
@@ -30,8 +43,17 @@ IS_WINDOWS = sys.platform == "win32"
 
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
+_WINDOWS_RESERVED_SLUGS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
 VALID_ACH_TYPES = ("", "event", "cumulative", "constraint")
 VALID_ACH_CONFIDENCES = ("", "certain", "likely", "unsure")
+VALID_PLAY_STATUSES = tuple(_PLAY_STATUS_LABELS_RU.keys())
+MAX_GAME_TAGS = 20
+MAX_GAME_TAG_LEN = 32
 
 ALLOWED_LAUNCH_URI_SCHEMES = frozenset({
     "steam",
@@ -55,6 +77,60 @@ ALLOWED_LAUNCH_URI_SCHEMES = frozenset({
 })
 
 
+
+def normalize_play_status(raw_status: Any, *, completed_fallback: bool = False) -> str:
+    """Нормализует статус прохождения игры (обратная совместимость с completed)."""
+    val = str(raw_status or "").strip().lower()
+    if val in VALID_PLAY_STATUSES and val:
+        return val
+    return "completed" if completed_fallback else ""
+
+
+def sync_play_status_and_completed(
+    meta: "GameMeta",
+    *,
+    play_status: Optional[str] = None,
+    completed: Optional[bool] = None,
+) -> None:
+    """Единообразно синхронизирует `meta.play_status` и legacy-флаг `meta.completed`."""
+    if play_status is not None:
+        meta.play_status = normalize_play_status(play_status)
+        meta.completed = meta.play_status in ("completed", "perfect")
+    elif completed is not None:
+        meta.completed = bool(completed)
+        if meta.completed and meta.play_status not in ("completed", "perfect"):
+            meta.play_status = "completed"
+        elif not meta.completed and meta.play_status in ("completed", "perfect"):
+            meta.play_status = ""
+
+
+def normalize_tags(raw_tags: Any) -> List[str]:
+    """Нормализует пользовательские теги игры (дедупликация, до MAX_GAME_TAGS, длина до MAX_GAME_TAG_LEN)."""
+    if raw_tags is None:
+        return []
+    if isinstance(raw_tags, str):
+        items = [t.strip() for t in re.split(r"[,;\n]+", raw_tags) if t.strip()]
+    elif isinstance(raw_tags, list):
+        items = [str(t or "").strip() for t in raw_tags]
+    else:
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", item).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)[:MAX_GAME_TAG_LEN].strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(cleaned)
+        if len(out) >= MAX_GAME_TAGS:
+            break
+    return out
+
+
 def slugify(name: str) -> str:
     """Преобразует название игры в безопасное имя папки."""
     s = (name or "").strip().lower()
@@ -66,13 +142,17 @@ def slugify(name: str) -> str:
         "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
     }
     out = "".join(trans.get(ch, ch) for ch in s)
-    out = re.sub(r"[^a-z0-9]+", "_", out).strip("_")
-    return out[:64] or f"game_{uuid.uuid4().hex[:6]}"
+    out = re.sub(r"[^a-z0-9]+", "_", out).strip("_")[:64]
+    if not out:
+        return f"game_{uuid.uuid4().hex[:6]}"
+    if out in _WINDOWS_RESERVED_SLUGS:
+        return f"{out}_game"
+    return out
 
 
 def validate_slug(slug: str) -> str:
-    """Проверяет безопасность slug (защита от Path Traversal)."""
-    if not isinstance(slug, str) or not _SLUG_RE.fullmatch(slug):
+    """Проверяет безопасность slug (защита от Path Traversal и зарезервированных имён Windows)."""
+    if not isinstance(slug, str) or not _SLUG_RE.fullmatch(slug) or slug in _WINDOWS_RESERVED_SLUGS:
         raise ValueError(f"Некорректный slug игры: {slug!r}")
     return slug
 
@@ -98,6 +178,43 @@ def is_safe_launch_uri(uri: str) -> bool:
     parsed = urllib.parse.urlsplit(s)
     scheme = (parsed.scheme or "").strip().lower()
     return scheme in ALLOWED_LAUNCH_URI_SCHEMES
+
+
+ALLOWED_EXECUTABLE_EXTS = {".exe", ".com", ".appimage", ".sh", ".bin"}
+FORBIDDEN_WINDOWS_EXECUTABLES = frozenset({
+    "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+    "msiexec.exe", "conhost.exe", "bash.exe", "wsl.exe", "control.exe",
+    "reg.exe", "regedit.exe", "sc.exe", "net.exe", "net1.exe",
+    "schtasks.exe", "taskkill.exe", "wmic.exe", "forfiles.exe", "pcalua.exe", "hh.exe",
+})
+
+
+def _is_unc_or_control_path(raw_path: str) -> bool:
+    return is_unc_or_control_path(raw_path)
+
+
+def is_safe_local_executable_path(exe_path: str) -> bool:
+    """Проверяет, что путь к исполняемому файлу игры локальный (не UNC), не системный LOLBin и с безопасным расширением."""
+    s = str(exe_path or "").strip()
+    if _is_unc_or_control_path(s):
+        return False
+    basename = re.split(r"[/\\]+", s)[-1].strip().lower()
+    if not basename or basename in FORBIDDEN_WINDOWS_EXECUTABLES:
+        return False
+    # На Windows разрешаем только .exe (блокируем .bat/.cmd/.ps1/.vbs/.js/.hta/.lnk и системные интерпретаторы)
+    if IS_WINDOWS:
+        return basename.endswith(".exe")
+    # На POSIX разрешаем .exe (для тестов/Wine) или файлы без опасных скриптов Windows
+    ext = Path(basename).suffix.lower()
+    if ext in (".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".pif", ".lnk"):
+        return False
+    return True
+
+
+def is_safe_local_dir_path(dir_path: str) -> bool:
+    """Проверяет, что путь к каталогу игры локальный (не UNC и без управляющих символов)."""
+    return not _is_unc_or_control_path(dir_path)
 
 
 def _clamp_ach_progress(val: Any) -> int:
@@ -191,11 +308,16 @@ class GameMeta:
     store_playtime_anchor_sec: float = 0.0  # Значение launched_sec трекера в момент установки store_playtime_sec
     rating: Optional[float] = None    # Личная оценка от 0.1 до 10.0
     review: str = ""                  # Личный отзыв / заметка об игре
-    completed: bool = False           # Отметка «игра пройдена / завершена»
+    completed: bool = False           # Отметка «игра пройдена / завершена» (синк с play_status)
+    play_status: str = ""             # '' | backlog | playing | completed | perfect | paused | dropped
+    tags: List[str] = field(default_factory=list)
     metadata_sources: List[str] = field(default_factory=list)
+    metadata_checked_at: str = ""                            # ISO-время последней попытки загрузки онлайн-метаданных
     metadata_source_ref: Dict = field(default_factory=dict)  # Выбранный пользователем вариант {source, id, title, year}
     hltb_source_ref: Dict = field(default_factory=dict)      # Отдельно закреплённый источник HLTB {id, title, year}
-    custom_cover: bool = False                               # Обложка выбрана вручную с ПК (защита от перезаписи)
+    custom_cover: bool = False                               # Обложка выбрана вручную (защита от перезаписи)
+    custom_icon: bool = False                                # Иконка выбрана вручную (защита от перезаписи)
+    hidden: bool = False                                     # Скрыта из основного списка сайдбара
 
     def to_dict(self) -> Dict:
         return asdict(self)
@@ -220,10 +342,23 @@ class GameMeta:
                     filtered["rating"] = max(0.1, min(10.0, rv)) if rv > 0 else None
                 except (TypeError, ValueError):
                     filtered["rating"] = None
-        if "completed" in filtered:
-            filtered["completed"] = bool(filtered.get("completed"))
+        raw_completed = bool(filtered.get("completed", False))
+        raw_status = filtered.get("play_status")
+        norm_status = normalize_play_status(raw_status, completed_fallback=raw_completed)
+        filtered["play_status"] = norm_status
+        filtered["completed"] = norm_status in ("completed", "perfect") or (raw_completed and not norm_status)
+        if "tags" in filtered:
+            filtered["tags"] = normalize_tags(filtered.get("tags"))
         if "review" in filtered and filtered["review"] is None:
             filtered["review"] = ""
+        if "custom_cover" in filtered:
+            filtered["custom_cover"] = bool(filtered.get("custom_cover", False))
+        if "custom_icon" in filtered:
+            filtered["custom_icon"] = bool(filtered.get("custom_icon", False))
+        if "hidden" in filtered:
+            filtered["hidden"] = bool(filtered.get("hidden", False))
+        if "metadata_checked_at" in filtered and filtered["metadata_checked_at"] is None:
+            filtered["metadata_checked_at"] = ""
         return cls(**filtered)
 
 

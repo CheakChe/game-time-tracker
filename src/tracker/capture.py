@@ -1,21 +1,12 @@
-"""Системные адаптеры Windows (Win32/XInput), захват экрана DXGI и WinRT OCR (слой tracker)."""
+"""Захват экрана DXGI и WinRT OCR + ре-экспорт системных адаптеров (слой tracker)."""
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes as wintypes
-import os
-import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-
-try:
-    import psutil
-except ImportError:
-    psutil = None
 
 try:
     import cv2
@@ -28,7 +19,22 @@ except ImportError:
     dxcam = None
 
 from .models import _is_safe_template_path
+from .signals import (
+    compute_frame_phash,
+    compute_laplacian_sharpness,
+    detect_loading_spinner,
+    hamming_distance_64,
+)
 from .state import GameState, _BUILTIN_STATE_VALUES
+from .system_probe import (
+    IS_WINDOWS,
+    WindowsSystemProbe,
+    clamp_region,
+    extract_gamepad_roles,
+    find_monitor_for_bounds,
+    is_gamepad_active_sample,
+    psutil,
+)
 
 if TYPE_CHECKING:
     from .classifier import TextStateClassifier
@@ -42,304 +48,13 @@ __all__ = [
     "clamp_region",
     "find_monitor_for_bounds",
     "is_gamepad_active_sample",
+    "extract_gamepad_roles",
     "WindowsSystemProbe",
     "set_health_reporter",
     "get_health_reporter",
     "_report_dxgi_ocr_health",
     "ScreenAnalyzer",
 ]
-
-IS_WINDOWS = sys.platform == "win32"
-
-
-def clamp_region(
-    bounds: Optional[Tuple[int, int, int, int]],
-    monitor_rect: Tuple[int, int, int, int],
-) -> Optional[Tuple[int, int, int, int]]:
-    """
-    Пересчитывает глобальные координаты окна в локальные координаты монитора
-    monitor_rect = (mon_l, mon_t, mon_r, mon_b).
-    Возвращает None, если окно занимает весь монитор целиком ИЛИ вообще не пересекается с ним.
-    """
-    if not bounds:
-        return None
-    mon_l, mon_t, mon_r, mon_b = monitor_rect
-    mon_w = mon_r - mon_l
-    mon_h = mon_b - mon_t
-    if mon_w <= 0 or mon_h <= 0:
-        return None
-
-    left, top, right, bottom = bounds
-    # Если окно вообще не пересекается с этим монитором — не зажимаем в полосу 1px
-    if right <= mon_l or left >= mon_r or bottom <= mon_t or top >= mon_b:
-        return None
-
-    local_l = max(0, left - mon_l)
-    local_t = max(0, top - mon_t)
-    local_r = min(mon_w, right - mon_l)
-    local_b = min(mon_h, bottom - mon_t)
-    if local_r <= local_l or local_b <= local_t:
-        return None
-    if local_l == 0 and local_t == 0 and local_r == mon_w and local_b == mon_h:
-        return None
-    return (local_l, local_t, local_r, local_b)
-
-
-def find_monitor_for_bounds(
-    bounds: Optional[Tuple[int, int, int, int]],
-    monitors: List[Tuple[int, int, int, int]],
-) -> Tuple[int, Tuple[int, int, int, int]]:
-    """Выбирает индекс монитора с максимальной площадью пересечения с окном игры."""
-    if not monitors:
-        return 0, (0, 0, 0, 0)
-    if not bounds:
-        return 0, monitors[0]
-
-    wl, wt, wr, wb = bounds
-    best_idx = 0
-    best_area = -1
-    for idx, (ml, mt, mr, mb) in enumerate(monitors):
-        ix = max(0, min(wr, mr) - max(wl, ml))
-        iy = max(0, min(wb, mb) - max(wt, mt))
-        area = ix * iy
-        if area > best_area:
-            best_area = area
-            best_idx = idx
-    return best_idx, monitors[best_idx]
-
-
-if IS_WINDOWS:
-    class _LASTINPUTINFO(ctypes.Structure):
-        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
-
-    class _CURSORINFO(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", wintypes.DWORD),
-            ("flags", wintypes.DWORD),
-            ("hCursor", wintypes.HANDLE),
-            ("ptScreenPos", wintypes.POINT),
-        ]
-
-    class _XINPUT_GAMEPAD(ctypes.Structure):
-        _fields_ = [
-            ("wButtons", wintypes.WORD),
-            ("bLeftTrigger", ctypes.c_ubyte),
-            ("bRightTrigger", ctypes.c_ubyte),
-            ("sThumbLX", ctypes.c_short),
-            ("sThumbLY", ctypes.c_short),
-            ("sThumbRX", ctypes.c_short),
-            ("sThumbRY", ctypes.c_short),
-        ]
-
-    class _XINPUT_STATE(ctypes.Structure):
-        _fields_ = [
-            ("dwPacketNumber", wintypes.DWORD),
-            ("Gamepad", _XINPUT_GAMEPAD),
-        ]
-
-
-def is_gamepad_active_sample(
-    buttons: int,
-    lt: int,
-    rt: int,
-    lx: int,
-    ly: int,
-    rx: int,
-    ry: int,
-    stick_deadzone: int,
-    trigger_deadzone: int,
-) -> bool:
-    if buttons != 0:
-        return True
-    if lt > trigger_deadzone or rt > trigger_deadzone:
-        return True
-    if (
-        abs(lx) > stick_deadzone
-        or abs(ly) > stick_deadzone
-        or abs(rx) > stick_deadzone
-        or abs(ry) > stick_deadzone
-    ):
-        return True
-    return False
-
-
-class WindowsSystemProbe:
-    """Лёгкий сборщик сигналов Windows без глобальных хуков (0% CPU)."""
-
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    CURSOR_SHOWING = 0x00000001
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
-
-    def __init__(self, stick_deadzone: int = 7849, trigger_deadzone: int = 30):
-        if not IS_WINDOWS:
-            raise RuntimeError("WindowsSystemProbe работает только под Windows.")
-        self._user32 = ctypes.windll.user32
-        self._kernel32 = ctypes.windll.kernel32
-        self._enable_dpi_awareness()
-
-        self._stick_deadzone = stick_deadzone
-        self._trigger_deadzone = trigger_deadzone
-        self._xinput = self._load_xinput()
-        self._last_gamepad_input_ts: float = 0.0
-
-    def set_deadzones(self, stick_deadzone: int, trigger_deadzone: int) -> None:
-        self._stick_deadzone = stick_deadzone
-        self._trigger_deadzone = trigger_deadzone
-
-    def _enable_dpi_awareness(self) -> None:
-        try:
-            self._user32.SetProcessDpiAwarenessContext(self.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-        except (AttributeError, OSError):
-            try:
-                self._user32.SetProcessDPIAware()
-            except (AttributeError, OSError):
-                pass
-
-    @staticmethod
-    def _load_xinput():
-        for dll_name in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
-            try:
-                return ctypes.windll.LoadLibrary(dll_name)
-            except OSError:
-                continue
-        return None
-
-    def get_monitors_with_names(self) -> List[Tuple[str, Tuple[int, int, int, int]]]:
-        """Возвращает [(DeviceName, (left, top, right, bottom)), ...] для точного сопоставления с DXGI."""
-        result: List[Tuple[str, Tuple[int, int, int, int]]] = []
-
-        class _MONITORINFOEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("rcMonitor", wintypes.RECT),
-                ("rcWork", wintypes.RECT),
-                ("dwFlags", wintypes.DWORD),
-                ("szDevice", wintypes.WCHAR * 32),
-            ]
-
-        MONITORENUMPROC = ctypes.WINFUNCTYPE(
-            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
-        )
-
-        def _cb(hmon, _hdc, lprc, _data):
-            r = lprc.contents
-            dev_name = ""
-            mi = _MONITORINFOEXW()
-            mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
-            try:
-                if self._user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                    dev_name = mi.szDevice
-            except (OSError, ctypes.ArgumentError):
-                pass
-            result.append((dev_name, (r.left, r.top, r.right, r.bottom)))
-            return True
-
-        try:
-            self._user32.EnumDisplayMonitors(0, 0, MONITORENUMPROC(_cb), 0)
-        except (OSError, ctypes.ArgumentError):
-            pass
-        return result
-
-    def get_monitor_rects(self) -> List[Tuple[int, int, int, int]]:
-        return [rect for _, rect in self.get_monitors_with_names()]
-
-    def get_running_process_names(self) -> set[str]:
-        if psutil is None:
-            return set()
-        names = set()
-        for proc in psutil.process_iter(["name"]):
-            try:
-                name = proc.info.get("name")
-                if name:
-                    names.add(name.lower())
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        return names
-
-    def is_process_running(self, process_name: str) -> bool:
-        return process_name.lower() in self.get_running_process_names()
-
-    def get_foreground_info(self) -> Tuple[Optional[str], Optional[Tuple[int, int, int, int]]]:
-        hwnd = self._user32.GetForegroundWindow()
-        if not hwnd:
-            return None, None
-
-        pid = wintypes.DWORD()
-        self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if not pid.value:
-            return None, None
-
-        proc_name = self._get_process_name_by_pid(pid.value)
-        rect = wintypes.RECT()
-        bounds = None
-        if self._user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            if rect.right > rect.left and rect.bottom > rect.top:
-                bounds = (rect.left, rect.top, rect.right, rect.bottom)
-
-        return proc_name, bounds
-
-    def _get_process_name_by_pid(self, pid: int) -> Optional[str]:
-        handle = self._kernel32.OpenProcess(self.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return None
-        try:
-            buf_len = wintypes.DWORD(1024)
-            buf = ctypes.create_unicode_buffer(buf_len.value)
-            if self._kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
-                return os.path.basename(buf.value)
-            return None
-        finally:
-            self._kernel32.CloseHandle(handle)
-
-    def get_idle_seconds(self) -> float:
-        kb_mouse_idle = self._get_kb_mouse_idle_seconds()
-        self._poll_gamepads()
-        if self._last_gamepad_input_ts > 0:
-            gp_idle = max(0.0, time.monotonic() - self._last_gamepad_input_ts)
-            return min(kb_mouse_idle, gp_idle)
-        return kb_mouse_idle
-
-    def _get_kb_mouse_idle_seconds(self) -> float:
-        lii = _LASTINPUTINFO()
-        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
-        if not self._user32.GetLastInputInfo(ctypes.byref(lii)):
-            return 0.0
-        now_ms = self._kernel32.GetTickCount() & 0xFFFFFFFF
-        elapsed_ms = (now_ms - lii.dwTime) & 0xFFFFFFFF
-        return elapsed_ms / 1000.0
-
-    def _poll_gamepads(self) -> None:
-        """
-        Опрашивает все XInput-геймпады без пропуска по dwPacketNumber:
-        зажатая кнопка или отклонённый стик не меняют dwPacketNumber, но это всё равно активный ввод.
-        """
-        if self._xinput is None:
-            return
-        state = _XINPUT_STATE()
-        for idx in range(4):
-            res = self._xinput.XInputGetState(idx, ctypes.byref(state))
-            if res != 0:
-                continue
-            gp = state.Gamepad
-            if is_gamepad_active_sample(
-                gp.wButtons,
-                gp.bLeftTrigger,
-                gp.bRightTrigger,
-                gp.sThumbLX,
-                gp.sThumbLY,
-                gp.sThumbRX,
-                gp.sThumbRY,
-                self._stick_deadzone,
-                self._trigger_deadzone,
-            ):
-                self._last_gamepad_input_ts = time.monotonic()
-
-    def is_cursor_visible(self) -> bool:
-        ci = _CURSORINFO()
-        ci.cbSize = ctypes.sizeof(_CURSORINFO)
-        if not self._user32.GetCursorInfo(ctypes.byref(ci)):
-            return False
-        return bool(ci.flags & self.CURSOR_SHOWING)
 
 
 _HEALTH_REPORTER: Optional[Callable[[bool, str, str], None]] = None
@@ -370,7 +85,12 @@ def _report_dxgi_ocr_health(ok: bool, message: str = "", context: str = "") -> N
 class ScreenAnalyzer:
     """Общий захватчик экрана DXGI (с поддержкой нескольких мониторов) + пул WinRT OCR."""
 
-    def __init__(self, debug: bool = False, log_callback: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self,
+        debug: bool = False,
+        log_callback: Optional[Callable[[str], None]] = None,
+        init_camera: bool = True,
+    ):
         self.debug = debug
         self._log_cb = log_callback
         self._cameras: Dict[Tuple[int, int], object] = {}
@@ -384,12 +104,18 @@ class ScreenAnalyzer:
         self._prev_mean_luma: Optional[float] = None
         self._prev_red_tint: bool = False
         self._last_letterbox: bool = False
+        self._last_phash: Optional[int] = None
+        self._last_phash_changed: bool = True
+        self._last_loading_spinner: bool = False
+        self._prev_sharpness: Optional[float] = None
+        self._last_blur_drop: bool = False
         self._ocr_pool: Dict[str, object] = {}
         self._ocr_error: Optional[str] = None
         self._templates_cache: Dict[str, np.ndarray] = {}
 
-        self._discover_dxgi_outputs()
-        self._get_camera(0, 0)
+        if init_camera:
+            self._discover_dxgi_outputs()
+            self._get_camera(0, 0)
         self._init_winrt_ocr_pool()
 
     def _log(self, msg: str) -> None:
@@ -644,6 +370,21 @@ class ScreenAnalyzer:
                 )
         self._last_letterbox = is_letterbox
 
+        # Tier 2: быстрый 64-битный dHash (пропуск лишнего OCR), спиннер загрузки и детектор blur-паузы
+        cur_phash = compute_frame_phash(gray)
+        prev_phash = getattr(self, "_last_phash", None)
+        self._last_phash_changed = hamming_distance_64(cur_phash, prev_phash) > 2
+        self._last_phash = cur_phash
+        self._last_loading_spinner = detect_loading_spinner(gray, getattr(self, "_prev_thumb", None))
+        sharpness = compute_laplacian_sharpness(gray)
+        prev_sharpness = getattr(self, "_prev_sharpness", None)
+        self._last_blur_drop = bool(
+            prev_sharpness is not None
+            and prev_sharpness >= 35.0
+            and sharpness < (prev_sharpness * 0.45)
+        )
+        self._prev_sharpness = sharpness
+
         self._prev_thumb = gray
         self._prev_mean_luma = mean_luma
         self._prev_red_tint = red_tint_now
@@ -689,17 +430,13 @@ class ScreenAnalyzer:
                 return resolved_state
         return None
 
-    async def recognize_and_classify(
+    def _prepare_ocr_bitmap(
         self,
         frame_bgr: np.ndarray,
         profile: GameProfile,
-        classifier: TextStateClassifier,
         enhance_dark: bool = False,
-    ) -> Tuple[Optional[GameState], Optional[str], str]:
-        engines = self._select_engines(profile.ocr_languages)
-        if not engines:
-            return None, None, ""
-
+    ):
+        """Готовит SoftwareBitmap (BGRA8) из BGR-кадра для WinRT OcrEngine."""
         from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
         from winrt.windows.storage.streams import DataWriter
 
@@ -725,7 +462,48 @@ class ScreenAnalyzer:
         writer = DataWriter()
         writer.write_bytes(bgra.tobytes())
         ibuffer = writer.detach_buffer()
-        bitmap = SoftwareBitmap.create_copy_from_buffer(ibuffer, BitmapPixelFormat.BGRA8, rw, rh)
+        return SoftwareBitmap.create_copy_from_buffer(ibuffer, BitmapPixelFormat.BGRA8, rw, rh)
+
+    async def recognize_text(
+        self,
+        frame_bgr: np.ndarray,
+        profile: GameProfile,
+        enhance_dark: bool = False,
+    ) -> str:
+        """Распознаёт текст на кадре через выбранные WinRT OcrEngine (без классификации)."""
+        engines = self._select_engines(profile.ocr_languages)
+        if not engines:
+            return ""
+
+        bitmap = self._prepare_ocr_bitmap(frame_bgr, profile, enhance_dark=enhance_dark)
+
+        texts: List[str] = []
+        seen: set[str] = set()
+        for tag, engine in engines:
+            try:
+                result = await engine.recognize_async(bitmap)
+                text = (result.text or "").strip() if result else ""
+                if text and text not in seen:
+                    seen.add(text)
+                    texts.append(text)
+            except Exception as e:
+                if self.debug:
+                    self._log(f"[{time.strftime('%H:%M:%S')}] [DEBUG] OCR ({tag}) ошибка: {e}")
+
+        return "\n".join(texts)
+
+    async def recognize_and_classify(
+        self,
+        frame_bgr: np.ndarray,
+        profile: GameProfile,
+        classifier: TextStateClassifier,
+        enhance_dark: bool = False,
+    ) -> Tuple[Optional[GameState], Optional[str], str]:
+        engines = self._select_engines(profile.ocr_languages)
+        if not engines:
+            return None, None, ""
+
+        bitmap = self._prepare_ocr_bitmap(frame_bgr, profile, enhance_dark=enhance_dark)
 
         texts: List[str] = []
         for tag, engine in engines:

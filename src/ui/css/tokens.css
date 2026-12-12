@@ -1,0 +1,89 @@
+/* Слой 1: Дизайн-токены (единственный блок :root с цветами и z-index) */
+
+:root {
+  /* Поверхности и фоны */
+  --bg: #0f0f13;
+  --bg-deep: #0b0b0f;
+  --bg-subtle: rgba(255, 255, 255, 0.04);
+  --bg-sidebar: #111116;
+  --bg-input: #121218;
+  --surface: #17171d;
+  --bg-elev: var(--surface);
+  --bg-card: #1b1b22;
+  --bg-hover: #25252f;
+  --bg-active: #2c2c38;
+  --hero-glow: #1d3247;
+  --border: rgba(255, 255, 255, 0.07);
+
+  /* Текст */
+  --text-strong: #ffffff;
+  --text: #e3e6ef;
+  --text-soft: #cfd5e3;
+  --text-dim: #9a9da8;
+  --text-muted: #686b78;
+  --text-on-accent: #09131a;
+
+  /* Акценты и статусы */
+  --accent: #26bbff;
+  --accent-hover: #49c7ff;
+  --accent-gradient: linear-gradient(90deg, var(--accent), var(--green));
+  --accent-gradient-hover: linear-gradient(90deg, var(--accent-hover), var(--green-bright));
+  --accent-soft: rgba(38, 187, 255, 0.12);
+  --accent-border: rgba(38, 187, 255, 0.4);
+  --green: #38d39f;
+  --green-dark: #1b9b71;
+  --green-bright: #4ade80;
+  --amber: #f5b942;
+  --amber-warm: #f59e0b;
+  --amber-soft: #fcd34d;
+  --amber-code: #f6b95b;
+  --red: #f25f5c;
+  --red-bright: #ff4d4f;
+  --red-strong: #ef4444;
+  --red-light: #ff8c89;
+  --red-soft: #fca5a5;
+  --red-code: #ff7b7b;
+  --purple: #9b87f5;
+  --purple-light: #c4a5ff;
+  --blue-light: #79b8ff;
+
+  /* Тепловая карта активности */
+  --heat-1: #143d32;
+  --heat-2: #1f6f58;
+  --heat-3: #2aa37e;
+
+  /* Полупрозрачные поверхности и бордеры */
+  --surface-subtle: rgba(255, 255, 255, 0.04);
+  --surface-faint: rgba(255, 255, 255, 0.05);
+  --surface-hover: rgba(255, 255, 255, 0.06);
+  --border-medium: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --green-bg: rgba(56, 211, 159, 0.16);
+  --green-border: rgba(56, 211, 159, 0.4);
+  --green-border-45: rgba(56, 211, 159, 0.45);
+  --accent-border-soft: rgba(38, 187, 255, 0.35);
+  --amber-bg-10: rgba(245, 158, 11, 0.10);
+  --amber-bg-16: rgba(245, 185, 66, 0.16);
+  --amber-border-45: rgba(245, 158, 11, 0.45);
+  --red-bg-12: rgba(242, 95, 92, 0.12);
+  --red-border-30: rgba(242, 95, 92, 0.30);
+  --red-border: rgba(242, 95, 92, 0.45);
+  --muted-bg-16: rgba(154, 160, 174, 0.16);
+  --muted-border-40: rgba(154, 160, 174, 0.4);
+
+  /* Радиусы и слои (z-index) */
+  --radius: 12px;
+  --radius-sm: 8px;
+  --z-base: 1;
+  --z-raised: 2;
+  --z-overlay: 3;
+  --z-sticky: 15;
+  --z-popover: 50;
+  --z-dropdown: 90;
+  --z-modal: 100;
+  --z-floating: 120;
+  --z-modal-nested: 130;
+  --z-confirm: 150;
+  --z-tooltip: 190;
+  --z-toast: 200;
+}

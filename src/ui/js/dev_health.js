@@ -6,10 +6,11 @@
 import { callApi, hasApiMethod, uiLog } from "./api.js";
 import { esc, fmtBytes } from "./utils.js";
 import { APP_HOOKS, STATE } from "./state.js";
-import { openModal, showToast } from "./ui_primitives.js";
+import { openModal, renderEmptyState, renderErrorBanner, showToast } from "./ui_primitives.js";
 
 let _lastHealthErrCount = 0;
 let _lastNotifiedHealthId = 0;
+let _healthModalReqId = 0;
 
 function updateHealthBadge(errCount, overall) {
   const cnt = Number(errCount || 0);
@@ -58,7 +59,7 @@ function _renderHealthCard(it) {
   const st = it.status || "idle";
   const badgeCls = st === "ok" ? "ok" : (st === "error" ? "error" : (st === "warning" ? "warning" : ""));
   const errHtml = it.last_error
-    ? `<div class="health-err-box"><strong>${esc(_healthCatLabel(it.last_category))}:</strong> ${esc(it.last_error)}${it.last_error_ts ? ` <span class="csp-u55">(${esc(it.last_error_ts)})</span>` : ""}</div>`
+    ? `<div class="health-err-box"><strong>${esc(_healthCatLabel(it.last_category))}:</strong> ${esc(it.last_error)}${it.last_error_ts ? ` <span class="u-op-d7">(${esc(it.last_error_ts)})</span>` : ""}</div>`
     : "";
   return `<div class="health-card st-${esc(st)}">
     <div class="health-card-top">
@@ -71,7 +72,7 @@ function _renderHealthCard(it) {
     <div class="health-meta">
       <span>Успешно: <strong>${it.ok_count || 0}</strong></span>
       <span>·</span>
-      <span>Ошибок: <strong class="${(it.error_count || 0) > 0 ? "u-text-red-soft" : ""}">${it.error_count || 0}</strong></span>
+      <span>Ошибок: <strong class="${(it.error_count || 0) > 0 ? "u-c-red-soft" : ""}">${it.error_count || 0}</strong></span>
       ${it.last_ok_ts ? `<span>· ОК в ${esc(it.last_ok_ts)}</span>` : ""}
     </div>
     ${errHtml}
@@ -84,8 +85,9 @@ async function refreshHealthModal() {
     if (sum) sum.textContent = "Метод get_integration_health() недоступен. Перезапустите приложение.";
     return;
   }
+  const reqId = ++_healthModalReqId;
   const res = await callApi("get_integration_health", [], { silent: true });
-  if (!res.ok) return;
+  if (!res.ok || reqId !== _healthModalReqId) return;
   updateHealthBadge(res.total_errors, res.overall);
   const ov = document.getElementById("healthModalOverall");
   if (ov) {
@@ -94,7 +96,7 @@ async function refreshHealthModal() {
   }
   const sum = document.getElementById("healthModalSummary");
   if (sum) {
-    sum.innerHTML = `<span>Всего ошибок за сессию: <strong class="${(res.total_errors || 0) > 0 ? "u-text-red-soft" : "u-text-base"}">${res.total_errors || 0}</strong></span><span class="health-log-path" title="${esc(res.log_path || "integration_errors.log")}">Лог: ${esc(res.log_path || "integration_errors.log")}</span>`;
+    sum.innerHTML = `<span>Всего ошибок за сессию: <strong class="${(res.total_errors || 0) > 0 ? "u-c-red-soft" : "u-c-text"}">${res.total_errors || 0}</strong></span><span class="health-log-path" title="${esc(res.log_path || "integration_errors.log")}">Лог: ${esc(res.log_path || "integration_errors.log")}</span>`;
   }
   const list = Array.isArray(res.integrations) ? res.integrations : [];
   const netGrid = document.getElementById("healthNetGrid");
@@ -108,17 +110,17 @@ async function refreshHealthModal() {
   const logBox = document.getElementById("healthLogList");
   if (logBox) {
     if (!errs.length) {
-      logBox.innerHTML = `<div class="health-log-empty">За текущую сессию ошибок интеграций не зафиксировано.</div>`;
+      logBox.innerHTML = renderEmptyState({ title: "Ошибок интеграций не зафиксировано", subtitle: "За текущую сессию все источники отвечали штатно.", compact: true });
     } else {
       logBox.innerHTML = errs.map((e) => `
         <div class="health-log-row">
           <div class="health-log-head">
-            <span class="csp-u195">${esc(e.ts)}</span>
+            <span class="u-c-text-dim u-ff-consolas-monospace">${esc(e.ts)}</span>
             <strong>${esc(e.label)}</strong>
             <span class="health-cat">${esc(_healthCatLabel(e.category))}</span>
           </div>
-          <div class="csp-u196">${esc(e.message)}</div>
-          ${e.context ? `<div class="csp-u197">${esc(e.context)}</div>` : ""}
+          <div class="u-c-text">${esc(e.message)}</div>
+          ${e.context ? `<div class="u-fs-11px u-c-text-dim u-mt-2px u-wb-break-all">${esc(e.context)}</div>` : ""}
         </div>
       `).join("");
     }
@@ -131,7 +133,7 @@ async function openHealthModal() {
     await refreshHealthModal();
   } catch (e) {
     const sum = document.getElementById("healthModalSummary");
-    if (sum) sum.textContent = "Ошибка загрузки диагностики: " + (e && e.message ? e.message : e);
+    if (sum) sum.innerHTML = renderErrorBanner("Ошибка загрузки диагностики", { detail: e && e.message ? e.message : String(e) });
   }
 }
 
@@ -144,8 +146,10 @@ async function clearHealthErrors() {
 }
 
 async function openHealthLogFile() {
-  const res = await callApi("open_integration_log", [], { silent: true });
-  if (!res.ok) showToast(res.message || res.error || "Не удалось открыть лог");
+  await callApi("open_integration_log", [], {
+    onError: showToast,
+    fallbackError: "Не удалось открыть лог",
+  });
 }
 
 /* ---------- Debug OCR Subtab ---------- */
@@ -172,15 +176,23 @@ function clearDebugConsole() {
   if (box) box.textContent = "";
 }
 
+async function openSessionDebugLog() {
+  if (!STATE.selectedSlug) return;
+  await callApi("open_session_debug_log", [STATE.selectedSlug], { onError: showToast });
+}
+
 function renderDebugSubtab(container) {
   container.innerHTML = `
     <div class="card">
-      <div class="csp-u198">
+      <div class="u-d-flex u-justify-space-between u-items-center u-mb-12px">
         <label class="check-row">
           <input type="checkbox" ${STATE.debugEnabled ? "checked" : ""} data-change="debug-toggle" />
-          Включить подробный Debug-лог OCR
+          Включить подробный лог трекера (Tier 0–3)
         </label>
-        <button class="btn" data-action="debug-clear">Очистить</button>
+        <div class="u-d-flex u-gap-8px">
+          <button class="btn" data-action="debug-open-session-log">Открыть лог сессии</button>
+          <button class="btn" data-action="debug-clear">Очистить</button>
+        </div>
       </div>
       <div id="debugConsole" class="console-box">${esc(STATE.debugLines.join("\n"))}</div>
     </div>
@@ -316,15 +328,15 @@ async function renderDevView(container) {
   container.innerHTML = `
     <div class="dev-header">
       <div>
-        <h2 class="csp-u199">
+        <h2 class="u-fs-20px u-d-flex u-items-center u-gap-8px">
           Dev — Сетевой монитор
-          <span class="csp-u181">Alt + F9 / Ctrl + Shift + D</span>
+          <span class="u-fs-11d5px u-c-text-muted u-fw-500">Alt + F9 / Ctrl + Shift + D</span>
         </h2>
-        <div class="csp-u200">
+        <div class="u-fs-12px u-c-text-dim u-mt-2px">
           Фиксирует внешние HTTP-запросы приложения (Steam, Epic, GOG, Wikipedia, HLTB, обложки) в памяти до перезапуска или отключения тоггла.
         </div>
       </div>
-      <div class="csp-u201">
+      <div class="u-d-flex u-gap-8px u-items-center u-flex-wrap">
         <button id="devRecToggleBtn" class="btn dev-rec-btn ${STATE.devNetEnabled ? "on" : "off"}" data-action="dev-rec-toggle">${STATE.devNetEnabled ? "● Запись активна" : "○ Запись на паузе"}</button>
         <button class="btn" data-action="dev-refresh">Обновить</button>
         <button class="btn btn-danger" data-action="dev-clear">Очистить</button>
@@ -333,7 +345,7 @@ async function renderDevView(container) {
     </div>
 
     <div class="dev-filters">
-      <input class="csp-u202" id="devSearchInput" type="text"
+      <input class="u-flex-1 u-minw-220px" id="devSearchInput" type="text"
         placeholder="Фильтр по URL, хосту, ошибке, телу ответа..."
         value="${esc(STATE.devFilterQuery)}"
         data-input="dev-filter-query" />
@@ -353,7 +365,7 @@ async function renderDevView(container) {
       </select>
     </div>
 
-    ${devApiError ? `<div class="card csp-u203"><b>Требуется обновление backend:</b> ${esc(devApiError)}</div>` : ""}
+    ${devApiError ? `<div class="card u-mb-14px u-bdc-rgba-242-95-92-0d5 u-bg-rgba-242-95-92-0d1 u-c-red-light"><b>Требуется обновление backend:</b> ${esc(devApiError)}</div>` : ""}
     <div id="devBody"></div>
   `;
   renderDevBody();
@@ -399,20 +411,20 @@ function renderDevBody() {
   const selected = filtered.find((e) => e.id === STATE.devSelectedId) || null;
 
   body.innerHTML = `
-    <div class="kpi-grid-6 csp-u204">
+    <div class="kpi-grid-6 u-mb-14px">
       <div class="kpi-card">
         <div class="kpi-lbl">Запросов (фильтр / всего)</div>
-        <div class="kpi-val">${total} <span class="csp-u205">/ ${allEntries.length}</span></div>
-        <div class="kpi-sub">OK: <b class="csp-u160">${okCount}</b> · Ошибки: <b class="csp-u162">${errCount}</b></div>
+        <div class="kpi-val">${total} <span class="u-fs-14px u-c-text-muted u-fw-500">/ ${allEntries.length}</span></div>
+        <div class="kpi-sub">OK: <b class="u-c-green">${okCount}</b> · Ошибки: <b class="u-c-red">${errCount}</b></div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">Успешность</div>
-        <div class="kpi-val ${errCount ? (okPct >= 80 ? "u-text-amber" : "u-text-red") : "u-text-green"}">${total ? okPct + "%" : "—"}</div>
+        <div class="kpi-val ${errCount ? (okPct >= 80 ? "u-c-amber" : "u-c-red") : "u-c-green"}">${total ? okPct + "%" : "—"}</div>
         <div class="kpi-sub">${STATE.devNetEnabled ? "Запись идёт в фоне" : "Запись приостановлена"}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">Средняя задержка</div>
-        <div class="kpi-val csp-u161">${total ? avgMs + " мс" : "—"}</div>
+        <div class="kpi-val u-c-accent">${total ? avgMs + " мс" : "—"}</div>
         <div class="kpi-sub">Макс: ${total ? maxMs + " мс" : "—"}</div>
       </div>
       <div class="kpi-card">
@@ -427,43 +439,43 @@ function renderDevBody() {
         ${srcRows.map(([src, st]) => `
           <div class="dev-src-pill ${STATE.devFilterSource === src ? "active" : ""}" data-action="dev-source-pill" data-src="${esc(src)}" title="Клик для фильтрации по ${esc(src)}">
             <b>${esc(src)}</b>
-            <span class="csp-u173">${st.count}</span>
-            ${st.err ? `<span class="csp-u206">✕${st.err}</span>` : ""}
-            <span class="csp-u207">${Math.round(st.msSum / st.count)} мс</span>
+            <span class="u-c-text-dim">${st.count}</span>
+            ${st.err ? `<span class="u-c-red-light u-fw-600">✕${st.err}</span>` : ""}
+            <span class="u-c-text-muted u-fs-11px">${Math.round(st.msSum / st.count)} мс</span>
           </div>`).join("")}
       </div>` : ""}
 
-    <div class="card csp-u204">
-      <div class="card-title csp-u50">
+    <div class="card u-mb-14px">
+      <div class="card-title u-d-flex u-justify-space-between u-items-center">
         <span>Журнал исходящих запросов (${total})</span>
-        <span class="csp-u208">Клик по строке — инспектор заголовков и тела</span>
+        <span class="u-fs-11d5px u-c-text-muted u-fw-400">Клик по строке — инспектор заголовков и тела</span>
       </div>
-      <div class="csp-u191">
+      <div class="u-maxh-360px u-ovy-auto">
         <table>
           <thead>
             <tr>
-              <th class="csp-u209">Время</th>
-              <th class="csp-u210">Источник</th>
-              <th class="csp-u211">Метод</th>
-              <th class="csp-u212">Статус</th>
+              <th class="u-w-90px">Время</th>
+              <th class="u-w-105px">Источник</th>
+              <th class="u-w-60px">Метод</th>
+              <th class="u-w-74px">Статус</th>
               <th>URL</th>
-              <th class="csp-u213">Время</th>
-              <th class="csp-u214">Размер</th>
+              <th class="u-w-76px u-ta-right">Время</th>
+              <th class="u-w-82px u-ta-right">Размер</th>
             </tr>
           </thead>
           <tbody>
             ${filtered.length ? filtered.map((e) => `
               <tr class="selectable ${STATE.devSelectedId === e.id ? "selected" : ""}" data-action="dev-select-entry" data-id="${e.id}">
-                <td class="csp-u215">${esc(e.ts)}</td>
-                <td><span class="badge-chip csp-u24">${esc(e.source)}</span></td>
-                <td class="csp-u216">${esc(e.method)}</td>
+                <td class="u-ff-consolas-monospace u-fs-11d5px u-c-text-dim">${esc(e.ts)}</td>
+                <td><span class="badge-chip u-m-0">${esc(e.source)}</span></td>
+                <td class="u-ff-consolas-monospace u-fw-600">${esc(e.method)}</td>
                 <td><span class="dev-status ${e.ok ? "ok" : "err"}">${e.status || "ERR"}</span></td>
                 <td><div class="dev-url-cell" title="${esc(e.url)}">${esc(e.url)}</div></td>
-                <td class="csp-u217">${Math.round(e.duration_ms || 0)} мс</td>
-                <td class="csp-u218">${fmtBytes(e.bytes)}</td>
+                <td class="u-ta-right u-ff-consolas-monospace u-fs-12px">${Math.round(e.duration_ms || 0)} мс</td>
+                <td class="u-ta-right u-fs-12px u-c-text-dim">${fmtBytes(e.bytes)}</td>
               </tr>`).join("") : `
               <tr>
-                <td class="csp-u219" colspan="7">
+                <td class="u-ta-center u-p-28px u-c-text-muted" colspan="7">
                   ${allEntries.length
       ? "Нет запросов, подходящих под выбранные фильтры."
       : (STATE.devNetEnabled
@@ -478,22 +490,22 @@ function renderDevBody() {
 
     ${selected ? `
       <div class="card">
-        <div class="card-title csp-u50">
+        <div class="card-title u-d-flex u-justify-space-between u-items-center">
           <span>Детали запроса #${selected.id} · ${esc(selected.method)} ${selected.status || "ERR"}</span>
-          <button class="btn csp-u182" data-action="dev-hide-detail">Скрыть</button>
+          <button class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="dev-hide-detail">Скрыть</button>
         </div>
-        <div class="detail-row"><span class="detail-k">URL</span><span class="detail-v csp-u220">${esc(selected.url)}</span></div>
+        <div class="detail-row"><span class="detail-k">URL</span><span class="detail-v u-ff-consolas-monospace u-fs-12px u-us-text">${esc(selected.url)}</span></div>
         <div class="detail-row"><span class="detail-k">Хост / Источник</span><span class="detail-v">${esc(selected.host)} · ${esc(selected.source)}</span></div>
         <div class="detail-row"><span class="detail-k">Content-Type / Размер / Задержка</span><span class="detail-v">${esc(selected.content_type || "—")} · ${fmtBytes(selected.bytes)} · ${Math.round(selected.duration_ms || 0)} мс</span></div>
-        ${selected.error ? `<div class="detail-row"><span class="detail-k csp-u221">Ошибка</span><span class="detail-v csp-u222">${esc(selected.error)}</span></div>` : ""}
+        ${selected.error ? `<div class="detail-row"><span class="detail-k u-c-red-light">Ошибка</span><span class="detail-v u-c-red-light u-ff-consolas-monospace u-us-text">${esc(selected.error)}</span></div>` : ""}
         ${selected.req_headers && Object.keys(selected.req_headers).length ? `
-          <div class="csp-u223">Заголовки запроса:</div>
+          <div class="u-mt-10px u-fs-12px u-c-text-dim u-mb-4px">Заголовки запроса:</div>
           <pre class="dev-pre">${esc(JSON.stringify(selected.req_headers, null, 2))}</pre>` : ""}
         ${selected.req_body_preview ? `
-          <div class="csp-u223">Тело запроса (preview):</div>
+          <div class="u-mt-10px u-fs-12px u-c-text-dim u-mb-4px">Тело запроса (preview):</div>
           <pre class="dev-pre">${esc(selected.req_body_preview)}</pre>` : ""}
         ${selected.resp_preview ? `
-          <div class="csp-u223">Ответ сервера (preview):</div>
+          <div class="u-mt-10px u-fs-12px u-c-text-dim u-mb-4px">Ответ сервера (preview):</div>
           <pre class="dev-pre">${esc(selected.resp_preview)}</pre>` : ""}
       </div>` : ""}
   `;
@@ -506,6 +518,7 @@ function registerDevHealthActions(reg) {
   reg.onClick("health-refresh", () => refreshHealthModal());
 
   reg.onChange("debug-toggle", (el) => toggleDebugFlag(el.checked));
+  reg.onClick("debug-open-session-log", () => openSessionDebugLog());
   reg.onClick("debug-clear", () => clearDebugConsole());
 
   reg.onClick("dev-toggle", () => toggleDevSection());
@@ -539,23 +552,10 @@ function registerDevHealthActions(reg) {
 export {
   appendDebugLogs,
   checkNewIntegrationErrors,
-  clearDebugConsole,
-  clearDevNetLog,
-  clearHealthErrors,
-  getFilteredDevEntries,
-  openHealthLogFile,
-  openHealthModal,
   refreshDevNetLog,
-  refreshHealthModal,
   registerDevHealthActions,
   renderDebugSubtab,
-  renderDevBody,
   renderDevView,
-  selectDevEntry,
-  setDevSourceFilter,
-  toggleDebugFlag,
-  toggleDevRecording,
   toggleDevSection,
-  updateDevRecButton,
   updateHealthBadge,
 };

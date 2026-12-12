@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from .achievements_import import (
     ACH_IMPORT_MAX_BYTES,
+    ACH_IMPORT_MAX_DEPTH,
+    ACH_IMPORT_MAX_DESC_LEN,
+    ACH_IMPORT_MAX_ITEMS,
+    ACH_IMPORT_MAX_NAME_LEN,
+    ACH_IMPORT_MAX_NOTE_LEN,
     _build_imported_ach_item,
     _looks_like_cloudflare_html,
     _map_achievement_flags_to_type,
@@ -13,7 +18,7 @@ from .achievements_import import (
     _parse_ta_or_generic_html,
     parse_achievements_import,
 )
-from .achievements_sources import (
+from .achievements import (
     _LAST_RA_SEARCH_ERROR,
     _RA_API_CATALOG_KEY,
     _RA_API_CATALOG_LOCK,
@@ -50,6 +55,26 @@ from .achievements_sources import (
     search_epic_achievement_games,
     search_retroachievements_games,
 )
+from .controls import (
+    CONTROL_PARSERS,
+    ControlConfigParserProtocol,
+    DetectedControls,
+    detect_game_controls,
+    get_control_parser,
+    list_control_parsers,
+)
+from .auto_backup import (
+    AUTO_BACKUP_MAX_INTERVAL_HOURS,
+    AUTO_BACKUP_MAX_KEEP,
+    AUTO_BACKUP_MIN_INTERVAL_HOURS,
+    AUTO_BACKUP_MIN_KEEP,
+    AUTO_BACKUP_PREFIX,
+    default_auto_backup_config,
+    normalize_auto_backup_config,
+    rotate_auto_backups,
+    run_auto_backup,
+    should_run_auto_backup,
+)
 from .backup import (
     BACKUP_FORMAT,
     BACKUP_GAME_FILES,
@@ -72,6 +97,23 @@ from .backup import (
     sanitize_app_config_bytes_for_backup,
     sha256_bytes,
     validate_backup_arcname,
+)
+from .secrets import (
+    CONFIG_SECRET_KEYS,
+    DPAPI_PREFIX,
+    is_dpapi_available,
+    is_protected_secret,
+    protect_config_secrets,
+    protect_secret,
+    reset_secret_backend,
+    set_secret_backend,
+    unprotect_config_secrets,
+    unprotect_secret,
+)
+from .storage_maintenance import (
+    TEMP_FILE_MIN_AGE_SEC,
+    inspect_storage,
+    optimize_storage,
 )
 from .manager import (
     CUSTOM_COVER_MAX_BYTES,
@@ -114,13 +156,22 @@ from .metadata import (
 from .models import (
     ALLOWED_LAUNCH_URI_SCHEMES,
     IS_WINDOWS,
+    MAX_GAME_TAG_LEN,
+    MAX_GAME_TAGS,
     VALID_ACH_CONFIDENCES,
+    VALID_PLAY_STATUSES,
+    normalize_play_status,
+    sync_play_status_and_completed,
+    normalize_tags,
     VALID_ACH_TYPES,
     GameMeta,
     ScannedGame,
     _clamp_ach_progress,
     format_size_bytes,
+    ALLOWED_EXECUTABLE_EXTS,
     is_safe_launch_uri,
+    is_safe_local_dir_path,
+    is_safe_local_executable_path,
     make_achievement_item,
     slugify,
     validate_slug,
@@ -207,11 +258,30 @@ __all__ = [
     "IS_WINDOWS",
     "VALID_ACH_TYPES",
     "VALID_ACH_CONFIDENCES",
+    "VALID_PLAY_STATUSES",
+    "MAX_GAME_TAGS",
+    "MAX_GAME_TAG_LEN",
+    "normalize_play_status",
+    "sync_play_status_and_completed",
+    "normalize_tags",
+    "AUTO_BACKUP_PREFIX",
+    "AUTO_BACKUP_MIN_INTERVAL_HOURS",
+    "AUTO_BACKUP_MAX_INTERVAL_HOURS",
+    "AUTO_BACKUP_MIN_KEEP",
+    "AUTO_BACKUP_MAX_KEEP",
+    "default_auto_backup_config",
+    "normalize_auto_backup_config",
+    "should_run_auto_backup",
+    "rotate_auto_backups",
+    "run_auto_backup",
     "ALLOWED_LAUNCH_URI_SCHEMES",
     "slugify",
     "validate_slug",
     "format_size_bytes",
+    "ALLOWED_EXECUTABLE_EXTS",
     "is_safe_launch_uri",
+    "is_safe_local_dir_path",
+    "is_safe_local_executable_path",
     "_clamp_ach_progress",
     "make_achievement_item",
     "GameMeta",
@@ -248,6 +318,13 @@ __all__ = [
     "_detect_image_ext",
     "_http_download_file",
     "_download_best_image",
+    # controls
+    "CONTROL_PARSERS",
+    "ControlConfigParserProtocol",
+    "DetectedControls",
+    "get_control_parser",
+    "list_control_parsers",
+    "detect_game_controls",
     # backup
     "BACKUP_FORMAT",
     "BACKUP_VERSION",
@@ -382,8 +459,24 @@ __all__ = [
     "fetch_epic_web_achievements",
     "search_achievement_sources",
     "cache_achievement_icons",
+    # secrets
+    "DPAPI_PREFIX",
+    "CONFIG_SECRET_KEYS",
+    "is_dpapi_available",
+    "is_protected_secret",
+    "set_secret_backend",
+    "reset_secret_backend",
+    "protect_secret",
+    "unprotect_secret",
+    "protect_config_secrets",
+    "unprotect_config_secrets",
     # achievements_import
     "ACH_IMPORT_MAX_BYTES",
+    "ACH_IMPORT_MAX_DEPTH",
+    "ACH_IMPORT_MAX_ITEMS",
+    "ACH_IMPORT_MAX_NAME_LEN",
+    "ACH_IMPORT_MAX_DESC_LEN",
+    "ACH_IMPORT_MAX_NOTE_LEN",
     "_map_achievement_flags_to_type",
     "_normalize_imported_type",
     "_normalize_imported_confidence",
@@ -395,11 +488,14 @@ __all__ = [
     # manager
     "CUSTOM_COVER_MAX_BYTES",
     "GameLibraryManager",
+    "TEMP_FILE_MIN_AGE_SEC",
+    "inspect_storage",
+    "optimize_storage",
 ]
 
 
 def __getattr__(name: str):
     if name == "_RA_API_CATALOG":
-        from . import achievements_sources as _ach_src
+        from . import achievements as _ach_src
         return _ach_src._RA_API_CATALOG
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

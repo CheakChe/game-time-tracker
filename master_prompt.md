@@ -45,7 +45,9 @@
 
 Последовательно проверь и кратко зафиксируй по каждому пункту (если какой-то факт не удалось проверить точно — явно отметь это как предположение, не выдумывай):
 
-1. **Исполняемый файл (`process_name`):**
+1. **Исполняемый файл (`process_name`, `process_names`, `window_title_filter`):**
+   - Если у игры есть альтернативные бинарники (DX11/DX12, лаунчер, эмулятор), перечисли их в `process_names` (до 16 имён); для разделения нескольких игр в одном эмуляторе можно задать подстроку заголовка окна в `window_title_filter`.
+   - Для игр с жёстким античитом или exclusive fullscreen можно выставить `ocr_enabled: false` (чистый трекинг по фокусу и вводу без захвата экрана).
    - Точное имя игрового `.exe` (не лаунчера вроде `Launcher.exe` / `REDprelauncher.exe`, а именно игрового бинарника, например `Game-Win64-Shipping.exe` для UE).
 2. **Запуск и заставки (`startup_grace_sec`):**
    - Сколько секунд обычно идут стартовые логотипы / компиляция шейдеров до главного меню (типично `30–45`, для тяжёлых AAA / UE5 — `60–90`, для мгновенных инди — `15–20`).
@@ -62,7 +64,9 @@
 6. **Геймплей, инвентарь, карта, катсцены и AFK (`count_inventory_as_play`, `count_cutscenes_as_play`, `idle_timeout_sec`, `max_cutscene_sec`, `motion_diff_threshold`, `motion_hold_threshold`):**
    - Считать ли инвентарь/карту/крафт частью реальной игры (RPG, метроидвании, выживачи — обычно `true`).
    - Насколько длинные в игре катсцены и диалоги без нажатий кнопок (JRPG/сюжетные — `idle_timeout_sec: 45–60`, `max_cutscene_sec: 300–600`; экшены/рогалики — `idle_timeout_sec: 25–30`, `max_cutscene_sec: 120–180`).
-7. **Словарь ключевых слов (`keywords`) — ЖЁСТКИЕ ПРАВИЛА ПРОТИВ ЛОЖНЫХ СРАБАТЫВАНИЙ:**
+7. **Управление и умные сигналы (`input_profile`, Tier 0–2):**
+   - Заполни `input_profile.bindings` реальными дефолтными клавишами именно этой игры (например, в Elden Ring карта на `"G"`, а не `"M"`; в некоторых играх инвентарь на `"TAB"` или `"B"`). Используй канонические токены (`W`, `ESC`, `TAB`, `SPACE`, `LSHIFT`, `LCTRL`, `LMB`, `RMB`, `GP_A`, `GP_START`, `GP_LSTICK` и т. д.).
+8. **Словарь ключевых слов (`keywords`) — ЖЁСТКИЕ ПРАВИЛА ПРОТИВ ЛОЖНЫХ СРАБАТЫВАНИЙ:**
    - Включи реальные уникальные заголовки экранов именно этой игры: главное меню (`MENU`), экран паузы (`PAUSE`), настройки (`SETTINGS`), инвентарь/карта/журнал/снаряжение (`INVENTORY`), экраны загрузки (`LOADING`), смерть (`DEATH`).
    - **ЗАПРЕЩЕНО** класть в `strong` слова, которые появляются во время обычного геймплея — на HUD, в подсказках клавиш, внутриигровых терминалах, названиях локаций или субтитрах!
      - *Примеры ошибок, которых нужно избегать:* `"управление"` в `SETTINGS.strong` (ложно сработает на «Управление шаттлом/дверью»), одиночные `"погибли"`/`"умерли"` в `DEATH.strong` (субтитры в RPG), `"карта"` в `INVENTORY.strong`, если на HUD постоянно висит подсказка «[M] Карта» (в таком случае используй составные заголовки вроде `"карта мира"`, `"общая карта"`, `"обозначения"` или клади `"карта"` в `weak`).
@@ -77,6 +81,8 @@
 ```json
 {
   "process_name": "Game.exe",
+  "process_names": [],
+  "window_title_filter": "",
   "enabled": true,
   "output_file": "",
   "jsonl_log_file": "",
@@ -103,6 +109,25 @@
   "ocr_resize_width": 1280,
   "gamepad_stick_deadzone": 7849,
   "gamepad_trigger_deadzone": 30,
+  "phash_skip_ocr_enabled": true,
+  "audio_signal_enabled": true,
+  "io_loading_signal_enabled": true,
+  "log_watch": {},
+  "input_profile": {
+    "enabled": true,
+    "source": "manual",
+    "use_as_ocr_trigger": true,
+    "use_as_state_fallback": true,
+    "bindings": {
+      "move": ["W", "A", "S", "D", "GP_LSTICK"],
+      "action_combat": ["LMB", "RMB", "SPACE", "LSHIFT", "Q", "R"],
+      "pause_toggle": ["ESC", "GP_START"],
+      "inventory_toggle": ["I", "TAB", "GP_BACK"],
+      "map_toggle": ["M"],
+      "interact_dialogue": ["E", "F", "ENTER", "GP_A"],
+      "skip_cutscene": ["ESC", "SPACE", "GP_B"]
+    }
+  },
   "keywords": {
     "DEATH": {
       "strong": [],
@@ -170,6 +195,8 @@
 * `ocr_resize_width`: `640–2560` (целое, обычно `1280`)
 
 * `template_threshold`: `0.5–0.99` (порог совпадения OpenCV-шаблонов; используется только вместе с `template_paths`)
+
+* `log_watch`: опциональный словарь для read-only отслеживания текстового лога игры (`{"enabled": true, "path": "", "rules": {"LOADING": ["..."], "DEATH": ["..."]}}`; по умолчанию `{}`; симлинки и UNC-пути запрещены)
 
 * `template_paths`: словарь `{STATE: ["path/to/icon.png"]}` для локальных шаблонов OpenCV (в профиле, генерируемом LLM, оставлять пустым `{}` — при импорте разрешены только локальные изображения `.png`/`.jpg`/`.jpeg`/`.bmp`/`.webp`, UNC-пути отбрасываются).
 

@@ -3,6 +3,7 @@ JS-API мост `LauncherApi` для pywebview (слой launcher).
 
 Собирает доменные миксины:
 - `LibraryApiMixin` (`launcher/api_library.py`)
+- `LibraryScanApiMixin` (`launcher/api_library_scan.py`)
 - `TimelineApiMixin` (`launcher/api_timeline.py`)
 - `AchievementsApiMixin` (`launcher/api_achievements.py`)
 - `SystemApiMixin` (`launcher/api_system.py`)
@@ -15,6 +16,8 @@ JS-API мост `LauncherApi` для pywebview (слой launcher).
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
 import queue
 import threading
@@ -23,30 +26,38 @@ import urllib.parse
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from launcher.api_achievements import AchievementsApiMixin
 from launcher.api_helpers import (
+    api_err,
+    api_from_result,
     api_ok,
     compute_live_game_status,
     effective_store_playtime_sec,
 )
 from launcher.api_library import LibraryApiMixin
+from launcher.api_library_scan import LibraryScanApiMixin
 from launcher.api_system import SystemApiMixin
 from launcher.api_timeline import TimelineApiMixin
-from launcher.config import load_network_policy, load_ui_prefs
+from launcher.config import (
+    get_public_network_policy,
+    load_network_policy,
+    load_ui_prefs,
+)
 from launcher.runtime import boot_log
 from launcher.tracking_loop import TrackingController, build_live_session_payload
 from library.manager import GameLibraryManager
 from library.models import GameMeta, format_size_bytes
 from library.network import (
     INTEGRATION_HEALTH,
-    get_network_policy,
 )
 from library.scanners import is_game_installed
-from tracker.analytics import load_annotation_detail, load_jsonl_analytics
+from tracker.analytics import load_annotation_detail
+from tracker.timeline_cache import load_timeline_totals_cached
 from tracker.capture import IS_WINDOWS
 from tracker.engine import GameTimeTracker
+from tracker.io_utils import BoundedStatCache, file_stat_sig, has_symlink_in_path, is_unc_or_control_path
 from tracker.models import GameProfile
 from tracker.state import GameState, state_str
 from tracker.timeline_crud import _parse_iso_safe
@@ -54,7 +65,7 @@ from tracker.timeline_crud import _parse_iso_safe
 __all__ = ["LauncherApi"]
 
 
-class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, SystemApiMixin):
+class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, AchievementsApiMixin, SystemApiMixin):
     """JS ↔ Python мост для pywebview."""
 
     def __init__(self, base_dir: Path, asset_port: int, webview_mod: Any = None) -> None:
@@ -68,11 +79,17 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
         self._log_queue: queue.Queue = queue.Queue(maxsize=1000)
         self._log_history: deque = deque(maxlen=300)
         self._history_totals: Dict[str, Dict[str, Any]] = {}
-        self._live_mark: Optional[Dict[str, Any]] = None
+        self._maintenance_active: bool = False
         self._available_ocr: List[str] = []
-        self._active_ann_base_cache: Dict[str, Tuple[int, str, float]] = {}
-        self._annotations_cache: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {}
-        self._analytics_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._active_ann_base_cache: BoundedStatCache[str, float] = BoundedStatCache(maxsize=256)
+        self._annotations_cache: BoundedStatCache[str, List[Dict[str, Any]]] = BoundedStatCache(
+            maxsize=256,
+            copy_fn=copy.deepcopy,
+        )
+        self._analytics_cache: BoundedStatCache[Tuple[Any, ...], Dict[str, Any]] = BoundedStatCache(
+            maxsize=32,
+            copy_fn=dict,
+        )
         self._scan_job: Dict[str, Any] = {
             "active": False,
             "phase": "idle",
@@ -84,6 +101,10 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
             "result": None,
         }
 
+        self._live_games_cache: Optional[List[Tuple[GameMeta, GameProfile]]] = None
+        self._live_games_cache_ts: float = 0.0
+        self._live_games_dir_sig: Tuple[int, int] = (-1, -1)
+
         self._tracker_ctrl = TrackingController(
             lib=self._lib,
             lock=self._lock,
@@ -92,8 +113,76 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
         )
 
         threading.Thread(target=self._probe_ocr_languages, daemon=True).start()
-        load_network_policy()
+        threading.Thread(target=self._maybe_run_auto_backup_bg, daemon=True).start()
+        load_network_policy(config_path=self._config_path)
         self._reload_history_totals()
+
+    @contextlib.contextmanager
+    def _maintenance_guard(
+        self,
+        *,
+        reject_if_tracking: bool = False,
+        tracking_msg: str = "Остановите трекинг перед выполнением операции.",
+        busy_msg: str = "Другая операция обслуживания уже выполняется.",
+        on_acquire: Optional[Callable[[], Any]] = None,
+    ):
+        """Потокобезопасно резервирует флаг `_maintenance_active` под `self._lock`."""
+        acquired = False
+        err: Optional[Dict[str, Any]] = None
+        acquired_data: Any = None
+        with self._lock:
+            if reject_if_tracking and (self._tracking_running or self._tracker_ctrl.is_worker_alive()):
+                err = api_err(tracking_msg, code="tracking_active")
+            elif self._maintenance_active:
+                err = api_err(busy_msg, code="maintenance_active")
+            elif self._scan_job.get("active") and self._scan_job.get("phase") == "importing":
+                err = api_err("Дождитесь завершения импорта игр из сканера.", code="maintenance_active")
+            else:
+                self._maintenance_active = True
+                acquired = True
+                if on_acquire is not None:
+                    acquired_data = on_acquire()
+        try:
+            yield acquired, err, acquired_data
+        finally:
+            if acquired:
+                with self._lock:
+                    self._maintenance_active = False
+
+    def _maintenance_err_locked(self, **extra_err: Any) -> Optional[Dict[str, Any]]:
+        """Проверяет `_maintenance_active` и фазу `importing` (вызывать строго под `self._lock`)."""
+        if self._maintenance_active:
+            return api_err(
+                "Дождитесь завершения обслуживания хранилища или восстановления бэкапа.",
+                code="maintenance_active",
+                **extra_err,
+            )
+        if self._scan_job.get("active") and self._scan_job.get("phase") == "importing":
+            return api_err(
+                "Дождитесь завершения импорта игр из сканера.",
+                code="maintenance_active",
+                **extra_err,
+            )
+        return None
+
+    def _reject_if_maintenance(self, **extra_err: Any) -> Optional[Dict[str, Any]]:
+        """Возвращает ошибку API, если сейчас выполняется операция обслуживания или бэкапа."""
+        with self._lock:
+            return self._maintenance_err_locked(**extra_err)
+
+    @property
+    def _config_path(self) -> Path:
+        return self._lib.app_config_path
+
+    def _require_window(
+        self,
+        msg: str = "Окно лаунчера недоступно.",
+        **extra_err: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Единообразно проверяет доступность окна pywebview перед открытием системного диалога."""
+        if not self._window or self._webview is None:
+            return api_err(msg, **extra_err)
+        return None
 
     @property
     def _trackers(self) -> Dict[str, GameTimeTracker]:
@@ -122,6 +211,10 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
     @_games_dirty.setter
     def _games_dirty(self, val: bool) -> None:
         self._tracker_ctrl.games_dirty = bool(val)
+        if val:
+            with self._lock:
+                self._live_games_cache = None
+                self._live_games_cache_ts = 0.0
 
     def _probe_ocr_languages(self) -> None:
         if not IS_WINDOWS:
@@ -145,27 +238,63 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
                 pass
 
     def _asset_url(self, slug: str, rel_path: str) -> str:
-        if not rel_path:
+        raw_rel = str(rel_path or "").strip()
+        if not raw_rel or is_unc_or_control_path(raw_rel):
             return ""
-        full = self._lib.game_dir(slug) / rel_path
-        if not full.exists():
+        gdir = self._lib.game_dir(slug)
+        rel_p = Path(raw_rel.replace("\\", "/"))
+        if rel_p.is_absolute() or has_symlink_in_path(rel_p, stop_at=gdir):
             return ""
-        mtime = int(full.stat().st_mtime)
-        return f"http://127.0.0.1:{self._asset_port}/games/{urllib.parse.quote(slug)}/{rel_path}?v={mtime}"
-
-    def _load_annotations_cached(self, slug: str) -> List[Dict[str, Any]]:
-        """Читает annotations.json с кэшированием по mtime_ns (для частого get_live_state)."""
-        ann_path = self._lib.game_dir(slug) / "annotations.json"
+        full = gdir / rel_p
         try:
-            mtime_ns = ann_path.stat().st_mtime_ns if ann_path.is_file() else 0
+            full.resolve().relative_to(gdir.resolve())
+        except (OSError, ValueError):
+            return ""
+        if full.is_symlink() or not full.is_file():
+            return ""
+        try:
+            mtime = int(full.stat().st_mtime_ns)
         except OSError:
-            mtime_ns = 0
-        cached = self._annotations_cache.get(slug)
-        if cached is not None and cached[0] == mtime_ns:
-            return cached[1]
-        anns = self._lib.load_annotations(slug) if mtime_ns > 0 else []
-        self._annotations_cache[slug] = (mtime_ns, anns)
-        return anns
+            return ""
+        safe_rel = urllib.parse.quote(raw_rel.replace("\\", "/"), safe="/")
+        return f"http://127.0.0.1:{self._asset_port}/games/{urllib.parse.quote(slug)}/{safe_rel}?v={mtime}"
+
+    def _require_game(
+        self,
+        slug: str,
+        not_found_msg: str = "Игра не найдена.",
+    ) -> Tuple[Optional[Tuple[Any, Any]], Optional[Dict[str, Any]]]:
+        """Единообразно загружает (meta, prof) по slug или возвращает стандартную ошибку API."""
+        pair = self._lib.get_game(slug)
+        if not pair:
+            return None, api_err(not_found_msg)
+        return pair, None
+
+    def _invalidate_game_caches(self, slug: Optional[str] = None) -> None:
+        """Единообразно сбрасывает кэши меток, активных меток и аналитики (для одной игры или целиком)."""
+        with self._lock:
+            self._live_games_cache = None
+            self._live_games_cache_ts = 0.0
+        if slug is None:
+            self._annotations_cache.clear()
+            self._active_ann_base_cache.clear()
+            self._analytics_cache.clear()
+            return
+        self._annotations_cache.invalidate(slug)
+        prefix = f"{slug}:"
+        self._active_ann_base_cache.invalidate_where(lambda k: k.startswith(prefix))
+        self._analytics_cache.invalidate_where(lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] in (slug, "__global__"))
+
+    def _load_annotations_cached(self, slug: str, *, readonly: bool = False) -> List[Dict[str, Any]]:
+        """Читает annotations.json через потокобезопасный BoundedStatCache по (size, mtime_ns)."""
+        ann_path = self._lib.game_dir(slug) / "annotations.json"
+        sig = file_stat_sig(ann_path)
+        return self._annotations_cache.get_or_load(
+            slug,
+            sig,
+            lambda: self._lib.load_annotations(slug) if sig[0] >= 0 else [],
+            copy_result=not readonly,
+        )
 
     def _compute_single_history_total(
         self,
@@ -176,23 +305,15 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
         p = Path(prof.jsonl_log_file)
         if not p.exists():
             return {"launched_sec": 0.0, "real_play_sec": 0.0, "deaths": 0}
-        anns = self._load_annotations_cached(meta.slug)
-        data = load_jsonl_analytics(
-            [p],
-            count_inventory_map={prof.process_name: prof.count_inventory_as_play},
-            count_cutscenes_map={prof.process_name: prof.count_cutscenes_as_play},
-            annotations=anns,
-            exclude_tests=False,
+        return load_timeline_totals_cached(
+            p,
+            process_name=prof.process_name,
+            process_names=prof.all_process_names(),
+            count_inventory=bool(prof.count_inventory_as_play),
+            count_cutscenes=bool(prof.count_cutscenes_as_play),
+            custom_states=prof.custom_states or [],
             exclude_session_ids=live_sids or None,
         )
-        by_g = data.get("by_game", [])
-        if by_g:
-            return {
-                "launched_sec": float(by_g[0].get("launched_sec", 0.0)),
-                "real_play_sec": float(by_g[0].get("real_play_sec", 0.0)),
-                "deaths": int(by_g[0].get("deaths", 0)),
-            }
-        return {"launched_sec": 0.0, "real_play_sec": 0.0, "deaths": 0}
 
     def _reload_history_totals(self, slug: Optional[str] = None) -> None:
         """Пересчитывает накопленную историю из timeline.jsonl (всей библиотеки или одной игры)."""
@@ -207,10 +328,7 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
             if not pair:
                 with self._lock:
                     self._history_totals.pop(slug, None)
-                self._annotations_cache.pop(slug, None)
-                with self._lock:
-                    for k in [k for k in self._analytics_cache if k[0] in (slug, "__global__")]:
-                        self._analytics_cache.pop(k, None)
+                self._invalidate_game_caches(slug)
                 return
             meta, prof = pair
             total_one = self._compute_single_history_total(meta, prof, live_sids)
@@ -230,9 +348,16 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
             base = dict(self._history_totals.get(slug, {"launched_sec": 0.0, "real_play_sec": 0.0, "deaths": 0}))
             tr = self._tracker_ctrl.get_tracker(slug)
         if tr is not None:
-            base["launched_sec"] += tr.accumulator.launched_time
-            base["real_play_sec"] += tr.accumulator.real_play_time
-            base["deaths"] += tr.accumulator.deaths
+            acc = tr.accumulator
+            if hasattr(acc, "snapshot"):
+                snap = acc.snapshot()
+                base["launched_sec"] += snap["launched_time"]
+                base["real_play_sec"] += snap["real_play_time"]
+                base["deaths"] += snap["deaths"]
+            else:
+                base["launched_sec"] += acc.launched_time
+                base["real_play_sec"] += acc.real_play_time
+                base["deaths"] += acc.deaths
         return base
 
     def _active_annotation_play_sec(
@@ -248,43 +373,45 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
     ) -> float:
         """Возвращает реальное игровое время по активной метке (на паузе, если игра не запущена)."""
         jl = Path(prof.jsonl_log_file) if prof.jsonl_log_file else (self._lib.game_dir(slug) / "timeline.jsonl")
-        try:
-            mtime_ns = jl.stat().st_mtime_ns if jl.is_file() else 0
-        except OSError:
-            mtime_ns = 0
+        jl_sig = file_stat_sig(jl)
         aid = str(ann.get("id") or "")
         segs_sig = json.dumps(ann.get("segments") or ann.get("start") or "", ensure_ascii=False)
+        cs_sig = tuple(
+            sorted((str(c.get("name", "")), bool(c.get("count_as_play", True))) for c in (prof.custom_states or []))
+        )
+        all_procs = tuple(prof.all_process_names())
+        prof_sig = (all_procs, bool(prof.count_inventory_as_play), bool(prof.count_cutscenes_as_play), cs_sig)
         cache_key = f"{slug}:{aid}"
-        cached = self._active_ann_base_cache.get(cache_key)
-        if cached and cached[0] == mtime_ns and cached[1] == segs_sig:
-            base_sec = cached[2]
-        else:
-            base_sec = 0.0
-            if mtime_ns > 0:
-                try:
-                    inv_map = {prof.process_name: prof.count_inventory_as_play}
-                    cut_map = {prof.process_name: prof.count_cutscenes_as_play}
-                    cs_map = {
-                        prof.process_name: {
-                            cs["name"]: bool(cs.get("count_as_play", True))
-                            for cs in (prof.custom_states or [])
-                            if cs.get("name")
-                        }
-                    }
-                    det = load_annotation_detail(
-                        [jl],
-                        ann,
-                        process_filter=prof.process_name,
-                        count_inventory_map=inv_map,
-                        count_cutscenes_map=cut_map,
-                        custom_states_map=cs_map,
-                    )
-                    if isinstance(det, dict):
-                        base_sec = float(det.get("real_play_sec") or 0.0)
-                except (OSError, ValueError, TypeError) as e:
-                    boot_log(f"[ANN] Failed to compute active annotation play_sec for {slug}:{aid}: {e}")
-                    base_sec = 0.0
-            self._active_ann_base_cache[cache_key] = (mtime_ns, segs_sig, base_sec)
+        cache_sig = (jl_sig, segs_sig, prof_sig)
+
+        def _compute_base() -> float:
+            if jl_sig[0] < 0:
+                return 0.0
+            try:
+                cs_entry = {
+                    cs["name"]: bool(cs.get("count_as_play", True))
+                    for cs in (prof.custom_states or [])
+                    if cs.get("name")
+                }
+                inv_map = {pn: prof.count_inventory_as_play for pn in all_procs}
+                cut_map = {pn: prof.count_cutscenes_as_play for pn in all_procs}
+                cs_map = {pn: cs_entry for pn in all_procs}
+                det = load_annotation_detail(
+                    [jl],
+                    ann,
+                    process_filter=prof.process_name,
+                    count_inventory_map=inv_map,
+                    count_cutscenes_map=cut_map,
+                    custom_states_map=cs_map,
+                    process_names=list(all_procs),
+                )
+                if isinstance(det, dict):
+                    return float(det.get("real_play_sec") or 0.0)
+            except (OSError, ValueError, TypeError) as e:
+                boot_log(f"[ANN] Failed to compute active annotation play_sec for {slug}:{aid}: {e}")
+            return 0.0
+
+        base_sec = self._active_ann_base_cache.get_or_load(cache_key, cache_sig, _compute_base)
 
         live_add = 0.0
         if is_run and tr is not None and tr.current_state != GameState.NOT_RUNNING:
@@ -294,7 +421,7 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
                 or (tr.current_state == GameState.INVENTORY and prof.count_inventory_as_play)
                 or (tr.current_state == GameState.CUTSCENE and prof.count_cutscenes_as_play)
                 or any(
-                    cs.get("name") == st_val and bool(cs.get("count_as_play", True))
+                    str(cs.get("name") or "").lower() == st_val.lower() and bool(cs.get("count_as_play", True))
                     for cs in (prof.custom_states or [])
                 )
             )
@@ -309,8 +436,11 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
         return max(0.0, base_sec + live_add)
 
     def _start_tracking_internal(self, auto_started: bool = False) -> Dict[str, Any]:
-        ok, msg = self._tracker_ctrl.start(auto_started=auto_started)
-        return {"ok": ok, "message": msg}
+        with self._lock:
+            if (maint_err := self._maintenance_err_locked()):
+                return maint_err
+            ok, msg = self._tracker_ctrl.start(auto_started=auto_started)
+        return api_from_result(ok, msg)
 
     def _shutdown(self) -> None:
         """Внутренний метод завершения рабочего потока при закрытии окна."""
@@ -344,10 +474,26 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
             debug_enabled=self._debug_enabled,
             debug_lines=list(self._log_history),
             available_ocr=self._available_ocr,
-            live_mark=self._live_mark,
-            ui_prefs=load_ui_prefs(),
-            network_policy=get_network_policy(),
+            ui_prefs=load_ui_prefs(config_path=self._config_path),
+            network_policy=get_public_network_policy(),
         )
+
+    def _list_games_for_live_state(self, now_mono: float) -> List[Tuple[GameMeta, GameProfile]]:
+        """Возвращает список игр для частого опроса get_live_state() без лишних stat()-вызовов на каждый тик."""
+        dir_sig = file_stat_sig(self._lib.games_dir)
+        with self._lock:
+            if (
+                self._live_games_cache is not None
+                and dir_sig == self._live_games_dir_sig
+                and (now_mono - self._live_games_cache_ts) < 5.0
+            ):
+                return list(self._live_games_cache)
+        games = self._lib.list_games()
+        with self._lock:
+            self._live_games_cache = games
+            self._live_games_cache_ts = now_mono
+            self._live_games_dir_sig = dir_sig
+        return list(games)
 
     def get_live_state(self) -> Dict[str, Any]:
         running_procs = self._tracker_ctrl.get_running_procs_fast()
@@ -359,7 +505,7 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
         now_dt = datetime.now()
         now_mono = time.monotonic()
 
-        for meta, prof in self._lib.list_games():
+        for meta, prof in self._list_games_for_live_state(now_mono):
             with self._lock:
                 tr = self._tracker_ctrl.get_tracker(meta.slug)
             st_str, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs)
@@ -370,10 +516,14 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
             totals[meta.slug] = comb
             running[meta.slug] = is_run
 
-            if is_run or (tr is not None and tr.accumulator.launched_time > 0):
+            tr_launched = 0.0
+            if tr is not None:
+                acc = tr.accumulator
+                tr_launched = float(acc.snapshot()["launched_time"]) if hasattr(acc, "snapshot") else float(acc.launched_time)
+            if is_run or tr_launched > 0:
                 live_sessions.append(build_live_session_payload(meta, prof, tr, is_run, st_str, now_mono))
 
-            for ann in self._load_annotations_cached(meta.slug):
+            for ann in self._load_annotations_cached(meta.slug, readonly=True):
                 segs = ann.get("segments")
                 is_act = bool(ann.get("active", False))
                 open_start_str = ""
@@ -411,7 +561,6 @@ class LauncherApi(LibraryApiMixin, TimelineApiMixin, AchievementsApiMixin, Syste
         return api_ok(
             tracking_running=self._tracking_running,
             tracking_auto_started=self._tracking_auto_started,
-            live_mark=self._live_mark,
             active_labels=active_labels,
             live_sessions=live_sessions,
             states=states,

@@ -15,13 +15,15 @@ import threading
 import time
 import traceback
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from launcher.api import LauncherApi
-from launcher.config import load_window_state, save_window_state
+from launcher.autostart import AUTOSTART_CLI_FLAG
+from launcher.config import load_app_settings, load_window_state, save_window_state
 from launcher.http_server import start_local_asset_server
 from launcher.runtime import (
     APP_DIR,
+    APP_ICON_ICO_PATH,
     APP_ICON_PNG_PATH,
     APP_VERSION,
     BASE_DIR,
@@ -33,14 +35,28 @@ from launcher.runtime import (
     acquire_single_instance,
     apply_win32_window_icon,
     boot_log,
+    focus_existing_launcher_window,
     get_webview_storage_dir,
     init_boot_logging,
     is_win32_window_maximized,
     set_win32_app_id,
     show_fatal_box,
 )
+from launcher.tray import TrayController
 
-__all__ = ["main", "run_self_check"]
+__all__ = ["main", "run_self_check", "should_minimize_to_tray"]
+
+
+def should_minimize_to_tray(
+    app_settings: Dict[str, Any],
+    *,
+    force_quit: bool,
+    tray_active: bool,
+) -> bool:
+    """Определяет, нужно ли свернуть окно в системный трей вместо завершения процесса."""
+    if force_quit or not tray_active:
+        return False
+    return bool(isinstance(app_settings, dict) and app_settings.get("close_to_tray", False))
 
 
 def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
@@ -97,7 +113,12 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
         for path, expected_ct in (
             ("/index.html", "text/html"),
             ("/ui/js/app.js", "text/javascript"),
-            ("/ui/styles.css", "text/css"),
+            ("/ui/css/tokens.css", "text/css"),
+            ("/ui/css/base.css", "text/css"),
+            ("/ui/css/components.css", "text/css"),
+            ("/ui/css/views.css", "text/css"),
+            ("/ui/css/modals.css", "text/css"),
+            ("/ui/css/utilities.css", "text/css"),
         ):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
                 if resp.status != 200:
@@ -130,12 +151,175 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
     return 0 if report["ok"] else 1
 
 
+def _build_tray_controller(
+    *,
+    win_title: str,
+    api: LauncherApi,
+    get_window: Callable[[], Any],
+    force_quit_event: threading.Event,
+    cleanup_once: Callable[[], None],
+    win_state: Optional[Dict[str, Any]] = None,
+) -> TrayController:
+    """Создаёт TrayController с безопасными колбэками для окна и трекинга."""
+
+    def _show_window() -> None:
+        win = get_window()
+        if win is not None:
+            try:
+                win.show()
+            except Exception as exc:
+                boot_log(f"[TRAY] window.show() failed: {exc}")
+            want_max = bool(
+                win_state
+                and win_state.get("maximized")
+                and not win_state.get("fullscreen")
+            )
+            if want_max and hasattr(win, "maximize"):
+                try:
+                    win.maximize()
+                except Exception as exc:
+                    boot_log(f"[TRAY] window.maximize() failed: {exc}")
+        focus_existing_launcher_window(win_title, via_tray=False)
+
+    def _toggle_tracking() -> None:
+        if api._tracking_running:
+            api.stop_tracking()
+        else:
+            api.start_tracking()
+
+    def _quit_app() -> None:
+        force_quit_event.set()
+        win = get_window()
+        if win is not None:
+            try:
+                win.destroy()
+                return
+            except Exception as exc:
+                boot_log(f"[TRAY] window.destroy() failed: {exc}")
+        cleanup_once()
+
+    return TrayController(
+        tooltip=win_title,
+        ico_path=APP_ICON_ICO_PATH,
+        on_show=_show_window,
+        on_toggle_tracking=_toggle_tracking,
+        on_quit=_quit_app,
+        is_tracking_running=lambda: bool(api._tracking_running),
+    )
+
+
+def _attach_window_events(
+    *,
+    window: Any,
+    win_title: str,
+    win_state: Dict[str, Any],
+    tray: Optional[TrayController],
+    force_quit_event: threading.Event,
+    cleanup_once: Callable[[], None],
+    need_manual_hide: bool,
+    need_manual_maximize: bool,
+) -> None:
+    """Подключает обработчики жизненного цикла и геометрии окна pywebview."""
+    pending_hide = bool(need_manual_hide)
+
+    def _on_shown() -> None:
+        nonlocal pending_hide
+        if not apply_win32_window_icon(win_title):
+            def _retry_icon() -> None:
+                for _ in range(5):
+                    time.sleep(0.25)
+                    if apply_win32_window_icon(win_title):
+                        break
+            threading.Thread(target=_retry_icon, daemon=True).start()
+        if pending_hide:
+            pending_hide = False
+            try:
+                window.hide()
+            except Exception as exc:
+                boot_log(f"window.hide() on autostart failed: {exc}")
+            return
+        if need_manual_maximize:
+            try:
+                window.maximize()
+            except Exception as exc:
+                boot_log(f"window.maximize() failed: {exc}")
+
+    def _on_resized(w: int, h: int) -> None:
+        is_max = is_win32_window_maximized(win_title)
+        if is_max is not None:
+            win_state["maximized"] = is_max
+        win_state["fullscreen"] = bool(getattr(window, "fullscreen", False))
+        if not win_state["maximized"] and not win_state["fullscreen"]:
+            if w and w >= 1024:
+                win_state["width"] = int(w)
+            if h and h >= 680:
+                win_state["height"] = int(h)
+
+    def _on_moved(x: int, y: int) -> None:
+        is_max = is_win32_window_maximized(win_title)
+        if is_max is not None:
+            win_state["maximized"] = is_max
+        if not win_state["maximized"] and not bool(getattr(window, "fullscreen", False)):
+            if isinstance(x, int) and isinstance(y, int) and x > -10000 and y > -10000:
+                win_state["x"] = x
+                win_state["y"] = y
+
+    def _on_maximized() -> None:
+        win_state["maximized"] = True
+
+    def _on_restored() -> None:
+        win_state["maximized"] = False
+
+    def _on_closing() -> bool:
+        boot_log("Window closing event fired")
+        is_max = is_win32_window_maximized(win_title)
+        if is_max is not None:
+            win_state["maximized"] = is_max
+        win_state["fullscreen"] = bool(getattr(window, "fullscreen", False))
+        if not win_state["maximized"] and not win_state["fullscreen"]:
+            try:
+                if getattr(window, "width", 0) >= 1024:
+                    win_state["width"] = int(window.width)
+                if getattr(window, "height", 0) >= 680:
+                    win_state["height"] = int(window.height)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        save_window_state(win_state)
+
+        cur_app = load_app_settings()
+        if should_minimize_to_tray(
+            cur_app,
+            force_quit=force_quit_event.is_set(),
+            tray_active=bool(tray is not None and tray.is_active),
+        ):
+            boot_log("Minimizing window to system tray instead of closing")
+            try:
+                window.hide()
+                return False
+            except Exception as exc:
+                boot_log(f"window.hide() failed, proceeding with close: {exc}")
+
+        cleanup_once()
+        return True
+
+    window.events.shown += _on_shown
+    window.events.resized += _on_resized
+    window.events.moved += _on_moved
+    if hasattr(window.events, "maximized"):
+        window.events.maximized += _on_maximized
+    if hasattr(window.events, "restored"):
+        window.events.restored += _on_restored
+    window.events.closing += _on_closing
+
+
 def main() -> None:
-    if "--self-check" in sys.argv[1:]:
+    argv = sys.argv[1:]
+    if "--self-check" in argv:
         sys.exit(run_self_check())
+    launched_from_autostart = AUTOSTART_CLI_FLAG in argv
 
     init_boot_logging()
-    boot_log("Entered main()")
+    boot_log(f"Entered main() (autostart={launched_from_autostart})")
     set_win32_app_id("GameTimeTracker.Launcher.1")
     if not acquire_single_instance("Game Time Tracker"):
         boot_log("Another instance is already running — focused existing window and exiting.")
@@ -169,6 +353,26 @@ def main() -> None:
 
     server = None
     api = None
+    tray: Optional[TrayController] = None
+    window = None
+    force_quit_event = threading.Event()
+    cleanup_lock = threading.Lock()
+    cleaned_up = False
+
+    def _cleanup_once() -> None:
+        nonlocal cleaned_up
+        with cleanup_lock:
+            if cleaned_up:
+                return
+            cleaned_up = True
+        if tray is not None:
+            tray.stop()
+        if api is not None:
+            api._shutdown()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
     try:
         boot_log("Starting local HTTP asset server...")
         server, port = start_local_asset_server(
@@ -184,10 +388,27 @@ def main() -> None:
         boot_log("LauncherApi initialized OK")
 
         win_state = load_window_state()
-        boot_log(f"Loaded window state: {win_state}")
+        app_settings = load_app_settings()
+        boot_log(f"Loaded window state: {win_state}; app settings: {app_settings}")
 
         win_title = "Game Time Tracker"
-        create_kwargs = {
+        tray = _build_tray_controller(
+            win_title=win_title,
+            api=api,
+            get_window=lambda: window,
+            force_quit_event=force_quit_event,
+            cleanup_once=_cleanup_once,
+            win_state=win_state,
+        )
+        tray_started = tray.start()
+        boot_log(f"TrayController started={tray_started}")
+
+        start_hidden = bool(
+            launched_from_autostart
+            and app_settings.get("start_minimized_to_tray", False)
+            and tray_started
+        )
+        create_kwargs: Dict[str, Any] = {
             "url": f"http://127.0.0.1:{port}/index.html",
             "js_api": api,
             "width": win_state["width"],
@@ -200,88 +421,42 @@ def main() -> None:
             create_kwargs["x"] = win_state["x"]
             create_kwargs["y"] = win_state["y"]
 
-        boot_log("Calling webview.create_window...")
+        need_manual_hide = False
+        boot_log(f"Calling webview.create_window (start_hidden={start_hidden})...")
         try:
             window = webview.create_window(
                 win_title,
                 maximized=bool(win_state["maximized"]) and not bool(win_state["fullscreen"]),
+                hidden=start_hidden,
                 **create_kwargs,
             )
             need_manual_maximize = False
         except TypeError:
-            window = webview.create_window(win_title, **create_kwargs)
-            need_manual_maximize = bool(win_state["maximized"]) and not bool(win_state["fullscreen"])
+            try:
+                window = webview.create_window(
+                    win_title,
+                    maximized=bool(win_state["maximized"]) and not bool(win_state["fullscreen"]),
+                    **create_kwargs,
+                )
+                need_manual_maximize = False
+                need_manual_hide = start_hidden
+            except TypeError:
+                window = webview.create_window(win_title, **create_kwargs)
+                need_manual_maximize = bool(win_state["maximized"]) and not bool(win_state["fullscreen"])
+                need_manual_hide = start_hidden
         api._window = window
         boot_log("webview.create_window OK")
 
-        def _on_shown():
-            if not apply_win32_window_icon(win_title):
-                def _retry_icon():
-                    for _ in range(5):
-                        time.sleep(0.25)
-                        if apply_win32_window_icon(win_title):
-                            break
-                threading.Thread(target=_retry_icon, daemon=True).start()
-            if need_manual_maximize:
-                try:
-                    window.maximize()
-                except Exception as e:
-                    boot_log(f"window.maximize() failed: {e}")
-
-        def _on_resized(w, h):
-            is_max = is_win32_window_maximized(win_title)
-            if is_max is not None:
-                win_state["maximized"] = is_max
-            win_state["fullscreen"] = bool(getattr(window, "fullscreen", False))
-            if not win_state["maximized"] and not win_state["fullscreen"]:
-                if w and w >= 1024:
-                    win_state["width"] = int(w)
-                if h and h >= 680:
-                    win_state["height"] = int(h)
-
-        def _on_moved(x, y):
-            is_max = is_win32_window_maximized(win_title)
-            if is_max is not None:
-                win_state["maximized"] = is_max
-            if not win_state["maximized"] and not bool(getattr(window, "fullscreen", False)):
-                if isinstance(x, int) and isinstance(y, int) and x > -10000 and y > -10000:
-                    win_state["x"] = x
-                    win_state["y"] = y
-
-        def _on_maximized():
-            win_state["maximized"] = True
-
-        def _on_restored():
-            win_state["maximized"] = False
-
-        def _on_closing():
-            boot_log("Window closing event fired")
-            is_max = is_win32_window_maximized(win_title)
-            if is_max is not None:
-                win_state["maximized"] = is_max
-            win_state["fullscreen"] = bool(getattr(window, "fullscreen", False))
-            if not win_state["maximized"] and not win_state["fullscreen"]:
-                try:
-                    if getattr(window, "width", 0) >= 1024:
-                        win_state["width"] = int(window.width)
-                    if getattr(window, "height", 0) >= 680:
-                        win_state["height"] = int(window.height)
-                except (TypeError, ValueError, AttributeError):
-                    pass
-            save_window_state(win_state)
-            if api is not None:
-                api._shutdown()
-            if server is not None:
-                server.shutdown()
-
-        window.events.shown += _on_shown
-        window.events.resized += _on_resized
-        window.events.moved += _on_moved
-        if hasattr(window.events, "maximized"):
-            window.events.maximized += _on_maximized
-        if hasattr(window.events, "restored"):
-            window.events.restored += _on_restored
-        window.events.closing += _on_closing
+        _attach_window_events(
+            window=window,
+            win_title=win_title,
+            win_state=win_state,
+            tray=tray,
+            force_quit_event=force_quit_event,
+            cleanup_once=_cleanup_once,
+            need_manual_hide=need_manual_hide,
+            need_manual_maximize=need_manual_maximize,
+        )
 
         boot_log("Calling webview.start(debug=False)...")
         start_kwargs: Dict[str, Any] = {"debug": False}
@@ -295,13 +470,11 @@ def main() -> None:
         except TypeError:
             webview.start(debug=False)
         boot_log("webview.start() returned normally")
+        _cleanup_once()
     except Exception:
         show_fatal_box(
             "Game Time Tracker — ошибка запуска",
             traceback.format_exc() + f"\nПолный лог сохранён в:\n{BOOT_LOG_PATH}",
         )
-        if api is not None:
-            api._shutdown()
-        if server is not None:
-            server.shutdown()
+        _cleanup_once()
         sys.exit(1)

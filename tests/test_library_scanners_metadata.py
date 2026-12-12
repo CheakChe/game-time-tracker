@@ -103,7 +103,7 @@ class TestScannersAndMetadata(unittest.TestCase):
         self.assertEqual(glib._pick_newer_version("1.5.0", "1.6.0"), "1.6.0")
         self.assertEqual(glib._pick_newer_version("2.0.1", "1.9.9"), "2.0.1")
 
-    def test_stage4_scanners_metadata_security_dedup_and_launcher_fix(self):
+    def test_scanners_metadata_security_dedup_and_launcher_fix(self):
         """Этап 4: library/scanners.py и library/metadata.py, сетевая политика, безопасность HLTB, custom_cover и фикс _norm_title."""
         from unittest import mock
         import library
@@ -169,17 +169,632 @@ class TestScannersAndMetadata(unittest.TestCase):
             (gdir / "assets").mkdir(parents=True, exist_ok=True)
             hero_file = gdir / "assets" / "hero.jpg"
             hero_file.write_bytes(b"custom-art")
-            meta = glib.GameMeta(slug="custom_game", title="Custom", process_name="Custom.exe", custom_cover=True, hero_image="assets/hero.jpg")
-            with mock.patch.object(lib_metadata, "_download_best_image", side_effect=AssertionError("Не должно скачиваться")):
+            icon_file = gdir / "assets" / "icon.jpg"
+            icon_file.write_bytes(b"custom-icon")
+            meta = glib.GameMeta(
+                slug="custom_game",
+                title="Custom",
+                process_name="Custom.exe",
+                custom_cover=True,
+                custom_icon=True,
+                hero_image="assets/hero.jpg",
+                icon_image="assets/icon.jpg",
+            )
+            with mock.patch.object(lib_metadata.base, "_download_best_image", side_effect=AssertionError("Не должно скачиваться")):
                 res = lib_metadata._apply_cover_images(meta, gdir, ["https://example.com/h.jpg"], ["https://example.com/i.jpg"], force_cover=False)
                 self.assertIsNone(res)
             self.assertEqual(hero_file.read_bytes(), b"custom-art")
+            self.assertEqual(icon_file.read_bytes(), b"custom-icon")
 
         # 6. Регрессия: баг _norm_title в слое launcher исправлен на normalize_title_key
         launcher_api_src = "\n".join(f.read_text(encoding="utf-8") for f in sorted((BASE_DIR / "src" / "launcher").glob("api*.py")))
         self.assertNotIn("_norm_title(", launcher_api_src)
         self.assertIn("normalize_title_key(", launcher_api_src)
 
+
+
+    def test_metadata_registry_and_epic_manifest_no_name_errors(self):
+        """v3.5: get_metadata_provider() и parse_epic_manifest_file() без NameError."""
+        import json as _json
+        from library.metadata import METADATA_PROVIDERS, get_metadata_provider
+        from library.scanners.epic import parse_epic_manifest_file
+
+        self.assertGreaterEqual(len(METADATA_PROVIDERS), 6)
+        for sid in ("steam", "epic", "gog", "wikipedia", "pcgamingwiki", "hltb"):
+            self.assertIsNotNone(get_metadata_provider(sid), f"Отсутствует провайдер {sid}")
+
+        with tempfile.TemporaryDirectory() as td:
+            install_dir = Path(td) / "MyEpicGame"
+            install_dir.mkdir()
+            (install_dir / "Game.exe").write_bytes(b"MZ" + b"0" * 64)
+            manifest = Path(td) / "test.item"
+            manifest.write_text(
+                _json.dumps({
+                    "DisplayName": "Test Epic Game",
+                    "AppName": "TestApp",
+                    "InstallLocation": str(install_dir),
+                    "LaunchExecutable": "Game.exe",
+                    "AppVersionString": "1.2.3",
+                }),
+                encoding="utf-8",
+            )
+            scanned = parse_epic_manifest_file(manifest)
+            self.assertIsNotNone(scanned)
+            self.assertEqual(scanned.title, "Test Epic Game")
+            self.assertGreater(scanned.size_bytes, 0)
+
+    def test_all_store_scanners_protocol_and_parsers(self):
+        import sqlite3
+        from library.scanners import (
+            STORE_SCANNERS,
+            EaStoreScanner,
+            EmulatorRomScanner,
+            ItchStoreScanner,
+            StoreScannerProtocol,
+            UbisoftStoreScanner,
+            XboxStoreScanner,
+            parse_ea_installerdata_xml,
+            parse_ea_manifest_file,
+            parse_retroarch_playlist,
+            parse_xbox_microsoft_game_config,
+        )
+        self.assertGreaterEqual(len(STORE_SCANNERS), 8)
+        for scanner in STORE_SCANNERS:
+            self.assertIsInstance(scanner, StoreScannerProtocol)
+            self.assertTrue(bool(scanner.store_id))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Xbox MicrosoftGame.config
+            xdir = root / "XboxGames" / "HaloInfinite" / "Content"
+            xdir.mkdir(parents=True)
+            (xdir / "Halo.exe").write_bytes(b"MZ")
+            xcfg = xdir / "MicrosoftGame.config"
+            xcfg.write_text(
+                '<Game><Identity Name="Microsoft.HaloInfinite" Version="1.2.3.0"/>'
+                '<ShellVisuals DefaultDisplayName="Halo Infinite"/>'
+                '<ExecutableList><Executable Name="Halo.exe"/></ExecutableList></Game>',
+                encoding="utf-8",
+            )
+            xg = parse_xbox_microsoft_game_config(xcfg)
+            self.assertIsNotNone(xg)
+            self.assertEqual(xg.store, "xbox")
+            self.assertEqual(xg.title, "Halo Infinite")
+            self.assertEqual(len(XboxStoreScanner([root / "XboxGames"]).scan()), 1)
+
+            # Ubisoft
+            udir = root / "Ubi" / "ACMirage"
+            udir.mkdir(parents=True)
+            (udir / "ACMirage.exe").write_bytes(b"MZ")
+            ugames = UbisoftStoreScanner([("6100", str(udir), "Assassin's Creed Mirage")]).scan()
+            self.assertEqual(len(ugames), 1)
+            self.assertEqual(ugames[0].launch_uri, "uplay://launch/6100/0")
+
+            # EA App (.mfst + installerdata.xml)
+            eadir = root / "EA" / "DeadSpace"
+            (eadir / "__Installer").mkdir(parents=True)
+            (eadir / "DeadSpace.exe").write_bytes(b"MZ")
+            mfst = root / "EA" / "12345.mfst"
+            mfst.write_text(f"?id=Origin.OFR.50.0001&dipinstallpath={eadir}&displayname=Dead+Space", encoding="utf-8")
+            eg1 = parse_ea_manifest_file(mfst)
+            self.assertIsNotNone(eg1)
+            self.assertEqual(eg1.store, "ea")
+            self.assertEqual(eg1.title, "Dead Space")
+
+            ixml = eadir / "__Installer" / "installerdata.xml"
+            ixml.write_text(
+                "<DiPManifest><contentIDs><contentID>197722</contentID></contentIDs>"
+                "<gameTitles><gameTitle>Dead Space Remake</gameTitle></gameTitles></DiPManifest>",
+                encoding="utf-8",
+            )
+            eg2 = parse_ea_installerdata_xml(ixml)
+            self.assertIsNotNone(eg2)
+            self.assertEqual(eg2.app_id, "197722")
+            self.assertGreaterEqual(len(EaStoreScanner([root / "EA"]).scan()), 1)
+
+            # Itch.io Butler SQLite DB
+            itch_db = root / "butler.db"
+            conn = sqlite3.connect(str(itch_db))
+            conn.execute("CREATE TABLE install_locations (id TEXT, path TEXT)")
+            conn.execute("CREATE TABLE games (id INTEGER, title TEXT)")
+            conn.execute(
+                "CREATE TABLE caves (game_id INTEGER, install_folder_name TEXT, installed_size INTEGER, install_location_id TEXT)"
+            )
+            ig_dir = root / "itch_games" / "celeste"
+            ig_dir.mkdir(parents=True)
+            (ig_dir / "Celeste.exe").write_bytes(b"MZ")
+            conn.execute("INSERT INTO install_locations VALUES ('loc1', ?)", (str(root / "itch_games"),))
+            conn.execute("INSERT INTO games VALUES (4242, 'Celeste Classic')")
+            conn.execute("INSERT INTO caves VALUES (4242, 'celeste', 50000000, 'loc1')")
+            conn.commit()
+            conn.close()
+            igames = ItchStoreScanner(db_path_override=itch_db).scan()
+            self.assertEqual(len(igames), 1)
+            self.assertEqual(igames[0].launch_uri, "itch://games/4242")
+
+            # Emulators (RetroArch .lpl + RPCS3 + PCSX2)
+            ra_dir = root / "retroarch"
+            ra_dir.mkdir()
+            lpl = ra_dir / "SNES.lpl"
+            lpl.write_text(
+                json.dumps({"items": [{"label": "Chrono Trigger", "path": str(root / "ct.sfc"), "crc32": "ABCD1234|crc"}]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(len(parse_retroarch_playlist(lpl)), 1)
+
+            rpcs3_dir = root / "rpcs3"
+            rpcs3_dir.mkdir()
+            (rpcs3_dir / "games.yml").write_text("BLUS30443: /roms/DemonsSouls\n", encoding="utf-8")
+
+            pcsx2_dir = root / "pcsx2_roms"
+            pcsx2_dir.mkdir()
+            (pcsx2_dir / "Silent Hill 2.chd").write_bytes(b"CHD")
+
+            em_games = EmulatorRomScanner(
+                retroarch_playlists_dir=ra_dir,
+                rpcs3_dir=rpcs3_dir,
+                pcsx2_roms_dir=pcsx2_dir,
+            ).scan()
+            self.assertEqual(len(em_games), 3)
+            self.assertEqual({g.process_name for g in em_games}, {"retroarch.exe", "rpcs3.exe", "pcsx2-qt.exe"})
+
+
+    def test_scanners_health_ok_and_ubisoft_unc_guard(self):
+        """v4.4: 5 новых сканеров пишут record_ok в свои зарегистрированные ключи INTEGRATION_HEALTH; Ubisoft отклоняет UNC."""
+        from library.network import INTEGRATION_HEALTH, INTEGRATION_SPECS
+        from library.scanners.ea import scan_ea_games
+        from library.scanners.emulators import scan_emulator_games
+        from library.scanners.ubisoft import build_ubisoft_scanned_game, scan_ubisoft_games
+        from library.scanners.xbox import scan_xbox_games
+
+        self.assertIsNone(build_ubisoft_scanned_game("123", r"\\evil-host\share\Game", "Game"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_dir = Path(tmp)
+            scan_xbox_games(roots_override=[empty_dir])
+            scan_ubisoft_games(installs_override=[])
+            scan_ea_games(roots_override=[empty_dir])
+            scan_emulator_games(retroarch_playlists_dir=empty_dir, rpcs3_dir=empty_dir, pcsx2_roms_dir=empty_dir)
+
+        snap = {item["key"]: item for item in INTEGRATION_HEALTH.get_summary()["integrations"]}
+        for key in ("xbox_local", "ubisoft_local", "ea_local", "emulators_local", "itch_local"):
+            self.assertIn(key, INTEGRATION_SPECS)
+            self.assertIn(key, snap)
+        for key in ("xbox_local", "ubisoft_local", "ea_local", "emulators_local"):
+            self.assertGreaterEqual(snap[key]["ok_count"], 1, f"{key} должен фиксировать record_ok")
+
+
+    def test_scanner_isolation_achievement_protocol_and_timeline_hints(self):
+        """v4.8: изоляция сбоев сканеров в scan_all_stores, единый контракт AchievementSourceProtocol.fetch и get_type_hints."""
+        import typing
+        from unittest import mock
+        from library.achievements.gog import GogAchievementSource
+        from library.models import GameMeta, ScannedGame
+        from library.scanners import orchestrator as sc_orch
+        from tracker.timeline_cache import load_timeline_totals_cached
+
+        class _BrokenScanner:
+            store_id = "broken"
+            def scan(self):
+                raise RuntimeError("boom")
+
+        class _GoodScanner:
+            store_id = "steam"
+            def scan(self):
+                return [
+                    ScannedGame(
+                        title="Portal 2", store="steam", app_id="620",
+                        install_dir="", executable_path="", process_name="portal2.exe", launch_uri="",
+                    ),
+                    ScannedGame(
+                        title="Portal 2", store="steam", app_id="620",
+                        install_dir="", executable_path="", process_name="portal2.exe", launch_uri="",
+                    ),
+                ]
+
+        diag = []
+        started = []
+        done = []
+        with mock.patch.object(sc_orch, "STORE_SCANNERS", (_BrokenScanner(), _GoodScanner())):
+            found = sc_orch.scan_all_stores(
+                debug_log=diag,
+                on_scanner_start=lambda i, t, sid: started.append((i, t, sid)),
+                on_scanner_done=lambda i, t, sid, cnt: done.append((sid, cnt)),
+            )
+        self.assertEqual(len(found), 1, "Сбой первого сканера не должен ронять второй, дубли должны быть удалены")
+        self.assertEqual(found[0].title, "Portal 2")
+        self.assertTrue(any("broken: ошибка" in line for line in diag))
+        self.assertEqual(done, [("broken", 0), ("steam", 2)])
+
+        # GogAchievementSource.fetch возвращает кортеж (items, note)
+        with mock.patch("library.achievements.gog.load_gog_galaxy_achievements", return_value=([{"id": "1"}], True, "ok")):
+            items, note = GogAchievementSource().fetch(GameMeta(slug="g1", title="G1", process_name="g1.exe"))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(note, "ok")
+
+        # Аннотации load_timeline_totals_cached валидны без NameError
+        hints = typing.get_type_hints(load_timeline_totals_cached)
+        self.assertIn("process_names", hints)
+
+
+    def test_emulator_scanners_reject_unc_symlinks_and_clear_rom_executable_path(self):
+        """Сканеры эмуляторов блокируют UNC/симлинки и не записывают ROM-файлы в executable_path."""
+        from library.scanners.emulators import (
+            parse_retroarch_playlist,
+            scan_pcsx2_roms,
+            scan_rpcs3_games,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rom_file = root / "Metroid.sfc"
+            rom_file.write_bytes(b"ROMDATA")
+
+            lpl = root / "snes.lpl"
+            lpl.write_text(
+                json.dumps({
+                    "items": [
+                        {"label": "Super Metroid", "path": str(rom_file), "crc32": "AABBCCDD|crc"},
+                        {"label": "Remote ROM", "path": r"\\evil-host\share\game.sfc", "crc32": "11223344|crc"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            ra_games = parse_retroarch_playlist(lpl)
+            self.assertEqual(len(ra_games), 2)
+            by_title = {g.title: g for g in ra_games}
+            self.assertEqual(by_title["Super Metroid"].executable_path, "")
+            self.assertEqual(by_title["Super Metroid"].size_bytes, 7)
+            self.assertEqual(by_title["Remote ROM"].executable_path, "")
+            self.assertEqual(by_title["Remote ROM"].size_bytes, 0)
+            self.assertFalse(by_title["Remote ROM"].install_dir.startswith("\\"))
+
+            rpcs3_dir = root / "rpcs3"
+            rpcs3_dir.mkdir()
+            (rpcs3_dir / "games.yml").write_text(
+                "BLUS30443: /roms/DemonsSouls\n"
+                "BLUS99999: \\\\evil-host\\share\\BadGame\n",
+                encoding="utf-8",
+            )
+            rpcs3_games = scan_rpcs3_games(rpcs3_dir)
+            self.assertEqual([g.app_id for g in rpcs3_games], ["rpcs3:BLUS30443"])
+
+            pcsx2_dir = root / "pcsx2"
+            pcsx2_dir.mkdir()
+            (pcsx2_dir / "Silent Hill 2.chd").write_bytes(b"CHD")
+            pcsx2_games = scan_pcsx2_roms(pcsx2_dir)
+            self.assertEqual(len(pcsx2_games), 1)
+            self.assertEqual(pcsx2_games[0].executable_path, "")
+
+
+    def test_unique_slug_max_length_collision_and_metadata_provider_dispatch(self):
+        """_unique_slug держит <=64 символов при коллизии, а провайдеры метаданных работают через единый протокол."""
+        from unittest import mock
+        from library.manager import GameLibraryManager
+        from library.metadata import (
+            HltbMetadataProvider,
+            PCGamingWikiMetadataProvider,
+            SteamMetadataProvider,
+            WikipediaMetadataProvider,
+            apply_selected_candidate,
+            search_metadata_candidates,
+        )
+        from library.models import GameMeta, validate_slug
+        from library.network import INTEGRATION_HEALTH, set_network_policy
+
+        # 1. _unique_slug при коллизии на 64-символьном slug
+        with tempfile.TemporaryDirectory() as td:
+            mgr = GameLibraryManager(Path(td))
+            long_base = "a" * 64
+            (mgr.games_dir / long_base).mkdir(parents=True)
+            s2 = mgr._unique_slug(long_base)
+            self.assertLessEqual(len(s2), 64)
+            self.assertEqual(validate_slug(s2), s2)
+            self.assertNotEqual(s2, long_base)
+            (mgr.games_dir / s2).mkdir(parents=True)
+            s3 = mgr._unique_slug(long_base)
+            self.assertLessEqual(len(s3), 64)
+            self.assertEqual(validate_slug(s3), s3)
+            self.assertNotIn(s3, (long_base, s2))
+
+        # 2. Провайдеры не падают с TypeError и пробрасывают аргументы корректно
+        with mock.patch("library.metadata.stores._fetch_steam_source", return_value={"source": "Steam"}) as m_steam:
+            res = SteamMetadataProvider().fetch("Half-Life 2", store_app_id="220", year="2004")
+            self.assertEqual(res, {"source": "Steam"})
+            m_steam.assert_called_once_with("Half-Life 2", known_steam_id="220")
+
+        with mock.patch("library.metadata.wiki._fetch_wikipedia_source", return_value={"source": "Wikipedia (EN)"}) as m_wiki:
+            res = WikipediaMetadataProvider().fetch("Half-Life 2", year="2004")
+            self.assertEqual(res, {"source": "Wikipedia (EN)"})
+            m_wiki.assert_called_once_with("Half-Life 2")
+
+        with mock.patch("library.metadata.wiki._fetch_pcgamingwiki_source", return_value={"source": "PCGamingWiki"}) as m_pcgw:
+            res = PCGamingWikiMetadataProvider().fetch("Half-Life 2", year="2004")
+            self.assertEqual(res, {"source": "PCGamingWiki"})
+            m_pcgw.assert_called_once_with("Half-Life 2", preferred_year="2004")
+
+        with mock.patch("library.metadata.hltb._fetch_hltb_source", return_value={"source": "HLTB"}) as m_hltb:
+            res = HltbMetadataProvider().fetch("Half-Life 2", year="2004")
+            self.assertEqual(res, {"source": "HLTB"})
+            m_hltb.assert_called_once_with("Half-Life 2", preferred_year="2004")
+
+        # 3. search_metadata_candidates и apply_selected_candidate идут через провайдеров и логируют ошибки
+        from library.metadata.stores import GogMetadataProvider
+        set_network_policy(offline_mode=False)
+        with mock.patch.object(SteamMetadataProvider, "search_candidates", side_effect=ValueError("broken steam payload")),              mock.patch.object(GogMetadataProvider, "search_candidates", return_value=[{"source": "gog", "id": "42", "title": "Test GOG"}]),              mock.patch.object(HltbMetadataProvider, "search_candidates", return_value=[]),              mock.patch.object(WikipediaMetadataProvider, "search_candidates", return_value=[]):
+            cands = search_metadata_candidates("Test GOG")
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["source"], "gog")
+            summary = INTEGRATION_HEALTH.get_summary()
+            steam_st = next((x for x in summary["integrations"] if x["key"] == "steam_store"), None)
+            self.assertIsNotNone(steam_st)
+            self.assertIn("broken steam payload", steam_st.get("last_error", ""))
+
+        with tempfile.TemporaryDirectory() as td:
+            meta = GameMeta(slug="test_gog", title="Test GOG", store="gog", process_name="game.exe")
+            cand = {
+                "source": "gog",
+                "id": "42",
+                "title": "Test GOG",
+                "year": "2020",
+                "payload": {
+                    "developers": ["Studio A"],
+                    "publishers": ["Pub B"],
+                    "releaseDate": "2020-05-01",
+                    "genres": [{"name": "RPG"}],
+                },
+            }
+            with mock.patch("library.metadata.orchestrator._cascade_enrich_missing_metadata", return_value=[]):
+                updated, ok, _ = apply_selected_candidate(meta, Path(td), cand)
+            self.assertTrue(ok)
+            self.assertEqual(updated.developer, "Studio A")
+            self.assertEqual(updated.publisher, "Pub B")
+            self.assertEqual(updated.genres, ["RPG"])
+
+    def test_fs_probe_blocks_unc_control_paths_and_symlinks(self):
+        """fs_probe отклоняет UNC-пути, управляющие символы и симлинки до обращения к ФС."""
+        from library.models import GameMeta
+        from library.scanners.fs_probe import (
+            _clean_fs_path,
+            guess_game_executable,
+            is_game_installed,
+            read_pe_version_info,
+            resolve_game_install_dir,
+        )
+
+        self.assertEqual(_clean_fs_path(r"\\evil-host\share\game"), "")
+        self.assertEqual(_clean_fs_path("//evil-host/share/game"), "")
+        self.assertEqual(_clean_fs_path("C:\\Games\\bad\x00path"), "")
+        self.assertEqual(guess_game_executable(r"\\evil-host\share\game", "Test"), ("", ""))
+        self.assertEqual(resolve_game_install_dir(r"\\evil-host\share\game\game.exe", ""), "")
+        self.assertEqual(read_pe_version_info(r"\\evil-host\share\game\game.exe"), {"version": "", "company": "", "product": ""})
+
+        # Для метаданных с UNC-путём is_game_installed не обращается к сетевому ресурсу
+        unc_meta = GameMeta(slug="unc-test", title="UNC", process_name="", install_dir=r"\\evil-host\share\game")
+        self.assertTrue(is_game_installed(unc_meta))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_dir = root / "real_game"
+            real_dir.mkdir()
+            (real_dir / "Game.exe").write_bytes(b"MZ" + b"0" * 1024)
+            sym_dir = root / "sym_game"
+            try:
+                sym_dir.symlink_to(real_dir, target_is_directory=True)
+            except OSError:
+                sym_dir = None
+            if sym_dir is not None:
+                self.assertEqual(guess_game_executable(str(sym_dir), "Game"), ("", ""))
+
+    def test_launch_game_and_steam_epic_scanners_block_symlinks(self):
+        """launch_game() и сканеры Steam/Epic отклоняют симлинки в пути и родительских каталогах."""
+        from library.manager import GameLibraryManager
+        from library.scanners.epic import parse_epic_manifest_file
+        from library.scanners.steam import parse_steam_acf_file
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            real_exe = real_dir / "game.exe"
+            real_exe.write_bytes(b"MZ")
+            acf_file = real_dir / "appmanifest_10.acf"
+            acf_file.write_text('"AppState" { "appid" "10" "name" "Demo" "installdir" "Demo" }', encoding="utf-8")
+            item_file = real_dir / "demo.item"
+            item_file.write_text('{"AppName": "Demo", "DisplayName": "Demo", "InstallLocation": "C:\\Games\\Demo"}', encoding="utf-8")
+
+            sym_dir = root / "sym_parent"
+            sym_exe = root / "sym_game.exe"
+            try:
+                sym_dir.symlink_to(real_dir, target_is_directory=True)
+                sym_exe.symlink_to(real_exe)
+            except (OSError, NotImplementedError):
+                self.skipTest("Симлинки недоступны в текущем окружении")
+
+            self.assertIsNone(parse_steam_acf_file(sym_dir / "appmanifest_10.acf"))
+            self.assertIsNone(parse_epic_manifest_file(sym_dir / "demo.item"))
+
+            mgr = GameLibraryManager(root / "app")
+            meta, _ = mgr.add_game(title="SymGame", process_name="game.exe", executable_path=str(sym_exe))
+            ok, msg = mgr.launch_game(meta.slug)
+            self.assertFalse(ok)
+            self.assertIn("Символическая ссылка", msg)
+
+    def test_separate_custom_cover_and_icon_protection_media_search_and_storage(self):
+        """Раздельная защита custom_cover/custom_icon при обновлении метаданных, поиске медиа и очистке хранилища."""
+        from unittest import mock
+        from library import metadata as lib_metadata
+        from library.manager import GameLibraryManager
+        from library.storage_maintenance import optimize_storage
+
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
+            b"\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x0cIDATx\x9cc``\x00\x00"
+            b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        jpg_stub = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 64
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = GameLibraryManager(root)
+            meta, _ = mgr.add_game(title="Hollow Knight", process_name="hollow_knight.exe")
+            gdir = mgr.game_dir(meta.slug)
+            cover_src = root / "my_cover.png"
+            icon_src = root / "my_icon.png"
+            cover_src.write_bytes(png_1x1)
+            icon_src.write_bytes(png_1x1)
+
+            # Установка обложки не затирает отдельную иконку
+            m1 = mgr.set_custom_cover(meta.slug, str(cover_src))
+            self.assertIsNotNone(m1)
+            self.assertTrue(m1.custom_cover)
+            self.assertFalse(m1.custom_icon)
+            self.assertEqual(m1.hero_image, "assets/hero.png")
+            self.assertEqual(m1.icon_image, "")
+
+            # Установка иконки ставит custom_icon=True и не трогает custom_cover
+            m2 = mgr.set_custom_icon(meta.slug, str(icon_src))
+            self.assertIsNotNone(m2)
+            self.assertTrue(m2.custom_cover)
+            self.assertTrue(m2.custom_icon)
+            self.assertEqual(m2.icon_image, "assets/icon.png")
+
+            # _apply_cover_images с custom_cover=True, custom_icon=False обновляет только icon
+            m2.custom_icon = False
+            calls = []
+            def _fake_dl(urls, dest_stem, min_width=0):
+                calls.append(dest_stem.name)
+                p = dest_stem.with_suffix(".jpg")
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(jpg_stub)
+                return p
+            with mock.patch.object(lib_metadata.base, "_download_best_image", side_effect=_fake_dl):
+                lib_metadata._apply_cover_images(
+                    m2,
+                    gdir,
+                    ["https://cdn.example.com/hero.jpg"],
+                    ["https://cdn.example.com/icon.jpg"],
+                    force_cover=False,
+                    force_icon=False,
+                )
+            self.assertEqual(calls, ["icon"])
+            self.assertEqual(m2.hero_image, "assets/hero.png")
+            self.assertEqual(m2.icon_image, "assets/icon.jpg")
+
+            # Оптимизация хранилища сохраняет активные hero.png и icon.jpg, но удаляет осиротевший icon.png
+            m2.custom_icon = True
+            mgr.save_game(m2, mgr.get_game(meta.slug)[1])
+            opt = optimize_storage(mgr.games_dir, clean_unused_covers=True, clean_orphaned_icons=False, clean_temp_files=False, compact_timelines=False)
+            self.assertTrue(opt.get("ok"))
+            self.assertTrue((gdir / "assets" / "hero.png").is_file())
+            self.assertTrue((gdir / "assets" / "icon.jpg").is_file())
+            self.assertFalse((gdir / "assets" / "icon.png").is_file())
+
+            # Поиск медиа-кандидатов уважает офлайн-режим и возвращает превью онлайн
+            prev = glib.get_network_policy()
+            try:
+                glib.set_network_policy(offline_mode=True)
+                self.assertEqual(lib_metadata.search_media_candidates("Hollow Knight", kind="cover"), [])
+
+                glib.set_network_policy(offline_mode=False)
+                fake_steam = mock.Mock()
+                fake_steam.search_candidates.return_value = [
+                    {"source": "steam", "source_label": "Steam", "id": "367520", "title": "Hollow Knight", "year": "2017"}
+                ]
+                with (
+                    mock.patch.object(lib_metadata.orchestrator, "get_metadata_provider", side_effect=lambda pid: fake_steam if pid == "steam" else None),
+                    mock.patch.object(
+                        lib_metadata.orchestrator,
+                        "fetch_image_previews_batch",
+                        side_effect=lambda urls, **kw: {u: ("data:image/png;base64,AAAA", 600, 900) for u in urls},
+                    ),
+                ):
+                    cands = lib_metadata.search_media_candidates("Hollow Knight", kind="icon", limit=5)
+                self.assertGreaterEqual(len(cands), 1)
+                self.assertEqual(cands[0]["kind"], "icon")
+                self.assertTrue(cands[0]["preview_data_uri"].startswith("data:image/png;base64,"))
+                self.assertEqual((cands[0]["width"], cands[0]["height"]), (600, 900))
+            finally:
+                glib.set_network_policy(
+                    offline_mode=prev["offline_mode"],
+                    enabled_sources=prev["enabled_sources"],
+                    ra_api_key=prev.get("ra_api_key"),
+                )
+    def test_epic_candidates_included_in_metadata_and_media_search(self):
+        """EpicMetadataProvider.search_candidates работает через GraphQL, а search_media_candidates включает Epic и использует MEDIA_PREVIEW_MAX_BYTES."""
+        from unittest import mock
+        from library import network as lib_net
+        from library.media_preview import MEDIA_PREVIEW_MAX_BYTES
+        from library.metadata import orchestrator as meta_orch
+        from library.metadata import stores as meta_stores
+
+        fake_epic_resp = {
+            "data": {
+                "Catalog": {
+                    "searchStore": {
+                        "elements": [
+                            {
+                                "id": "epic-endfield-1",
+                                "title": "Arknights: Endfield",
+                                "description": "Action RPG",
+                                "effectiveDate": "2026-01-22T00:00:00.000Z",
+                                "developerDisplayName": "Hypergryph",
+                                "publisherDisplayName": "Gryphline",
+                                "keyImages": [
+                                    {"type": "DieselGameBoxWide", "url": "https://cdn1.epicgames.com/endfield_wide.jpg"},
+                                    {"type": "Thumbnail", "url": "https://cdn1.epicgames.com/endfield_thumb.jpg"},
+                                ],
+                                "tags": [{"name": "RPG", "groupName": "genre"}],
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+
+        self.assertIn("epic", [pid for pid, _ in meta_orch._CANDIDATE_SEARCH_ORDER])
+        self.assertIn("epic", [pid for pid, _ in meta_orch._MEDIA_SEARCH_ORDER])
+
+        prev = lib_net.get_network_policy()
+        try:
+            lib_net.set_network_policy(offline_mode=False, enabled_sources={"epic": True, "steam": False, "gog": False, "hltb": False, "wikipedia": False})
+            with mock.patch.object(meta_stores, "_http_post_json", return_value=fake_epic_resp):
+                cands = meta_stores.EpicMetadataProvider().search_candidates("Arknights: Endfield", limit=4)
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["source"], "epic")
+            self.assertEqual(cands[0]["title"], "Arknights: Endfield")
+            self.assertIn("payload", cands[0])
+
+            # resolve_candidate использует payload без повторного HTTP-вызова
+            from library.models import GameMeta
+            with mock.patch.object(meta_stores, "_http_post_json", side_effect=AssertionError("Не должно вызывать сеть")):
+                resolved = meta_stores.EpicMetadataProvider().resolve_candidate(
+                    GameMeta(slug="endfield", title="Arknights: Endfield", process_name="endfield.exe"),
+                    cands[0],
+                )
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved["hero_urls"], ["https://cdn1.epicgames.com/endfield_wide.jpg"])
+            self.assertEqual(resolved["icon_urls"], ["https://cdn1.epicgames.com/endfield_thumb.jpg"])
+
+            # search_media_candidates включает Epic и передаёт MEDIA_PREVIEW_MAX_BYTES
+            captured_max_bytes = []
+
+            def _fake_batch(urls, **kwargs):
+                captured_max_bytes.append(kwargs.get("max_bytes"))
+                return {u: ("data:image/jpeg;base64,AA==", 1920, 1080) for u in urls}
+
+            with mock.patch.object(meta_stores, "_http_post_json", return_value=fake_epic_resp),                  mock.patch.object(meta_orch, "fetch_image_previews_batch", side_effect=_fake_batch):
+                media_cover = meta_orch.search_media_candidates("Arknights: Endfield", kind="cover", limit=6)
+                media_icon = meta_orch.search_media_candidates("Arknights: Endfield", kind="icon", limit=6)
+            self.assertEqual(len(media_cover), 1)
+            self.assertEqual(media_cover[0]["source"], "epic")
+            self.assertEqual(media_cover[0]["url"], "https://cdn1.epicgames.com/endfield_wide.jpg")
+            self.assertEqual(len(media_icon), 1)
+            self.assertEqual(media_icon[0]["url"], "https://cdn1.epicgames.com/endfield_thumb.jpg")
+            self.assertEqual(captured_max_bytes, [MEDIA_PREVIEW_MAX_BYTES, MEDIA_PREVIEW_MAX_BYTES])
+        finally:
+            lib_net.set_network_policy(**prev)
 
 
 if __name__ == "__main__":

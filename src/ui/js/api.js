@@ -2,8 +2,8 @@
  * Слой 0 (Infrastructure): единый мост к window.pywebview.api.
  *
  * Все вызовы Python API во фронтенде идут через api() / callApi().
- * Единый контракт бэкенда: каждый публичный метод LauncherApi возвращает
- * объект `{ ok: boolean, error?: string, ... }`.
+ * Единый контракт бэкенда (v3.1): каждый публичный метод LauncherApi возвращает
+ * объект `{ ok: boolean, error?: string, message?: string, code?: string, cancelled?: boolean, ... }`.
  */
 
 function api() {
@@ -33,6 +33,9 @@ function uiLog(msg) {
 /**
  * Унифицированный вызов метода LauncherApi с проверкой контракта `{ ok: bool }`.
  *
+ * - На ошибке читает `res.error || res.message || fallbackError` и нормализует `error`.
+ * - При `res.cancelled === true` (отмена файлового диалога) НЕ вызывает `onError`.
+ *
  * @param {string} method Имя публичного метода LauncherApi.
  * @param {Array} args Аргументы вызова.
  * @param {Object} [opts]
@@ -47,21 +50,26 @@ async function callApi(method, args = [], opts = {}) {
   if (!bridge || typeof bridge[method] !== "function") {
     const err = `API-метод ${method} недоступен`;
     if (!silent && typeof onError === "function") onError(err);
-    return { ok: false, error: err };
+    return { ok: false, error: err, message: err };
   }
   try {
     const res = await bridge[method](...args);
     if (!res || res.ok === false) {
-      const msg = (res && res.error) ? String(res.error) : fallbackError;
+      if (res && res.cancelled) {
+        return { ...res, ok: false, cancelled: true };
+      }
+      const msg = String((res && (res.error || res.message)) || fallbackError);
       if (!silent && typeof onError === "function") onError(msg);
-      return res && typeof res === "object" ? res : { ok: false, error: msg };
+      return res && typeof res === "object"
+        ? { ...res, ok: false, error: msg, message: res.message || msg }
+        : { ok: false, error: msg, message: msg };
     }
     return res;
   } catch (err) {
     const msg = (err && err.message) ? String(err.message) : fallbackError;
     uiLog(`API ERROR [${method}]: ${msg}`);
     if (!silent && typeof onError === "function") onError(msg);
-    return { ok: false, error: msg };
+    return { ok: false, error: msg, message: msg };
   }
 }
 

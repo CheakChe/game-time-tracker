@@ -1,0 +1,610 @@
+"""Санитизация и умное слияние данных при импорте/экспорте .zip-бэкапов (слой library)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from tracker.io_utils import (
+    atomic_write_bytes,
+    atomic_write_json,
+    has_symlink_in_path,
+    invalidate_timeline_cache,
+    iter_jsonl_records,
+    loads_json_bounded,
+    read_bytes_bounded,
+)
+from tracker.models import sanitize_profile_dict
+
+from .auto_backup import normalize_auto_backup_config
+from .models import (
+    is_safe_launch_uri,
+    is_safe_local_dir_path,
+    is_safe_local_executable_path,
+)
+from .network import ALL_ONLINE_SOURCES
+from .secrets import CONFIG_SECRET_KEYS as _CONFIG_SECRET_KEYS
+
+__all__ = [
+    "APP_SETTINGS_DEFAULTS",
+    "BACKUP_MAX_ENTRY_BYTES",
+    "normalize_app_settings",
+    "extract_portable_app_config_updates",
+    "sanitize_ui_pref",
+    "sanitize_app_config_bytes_for_backup",
+    "merge_preserved_secrets_into_config_bytes",
+    "merge_portable_app_config_bytes",
+    "merge_timeline_bytes",
+    "merge_annotations_bytes",
+    "merge_achievements_bytes",
+    "_sanitize_imported_meta_bytes",
+    "_sanitize_imported_profile_bytes",
+    "_sanitize_imported_achievements_bytes",
+    "_sanitize_imported_game_file_bytes",
+]
+
+BACKUP_MAX_ENTRY_BYTES = 64 * 1024 * 1024  # 64 МиБ на один файл
+APP_SETTINGS_DEFAULTS: Dict[str, bool] = {
+    "close_to_tray": False,
+    "start_minimized_to_tray": False,
+    "autostart": False,
+}
+
+
+def normalize_app_settings(raw: Any) -> Dict[str, bool]:
+    """Нормализует секцию `app` конфигурации приложения (единая реализация для backup_merge.py и config.py)."""
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "close_to_tray": bool(src.get("close_to_tray", APP_SETTINGS_DEFAULTS["close_to_tray"])),
+        "start_minimized_to_tray": bool(
+            src.get("start_minimized_to_tray", APP_SETTINGS_DEFAULTS["start_minimized_to_tray"])
+        ),
+        "autostart": bool(src.get("autostart", APP_SETTINGS_DEFAULTS["autostart"])),
+    }
+
+
+def extract_portable_app_config_updates(
+    raw_doc: Dict[str, Any],
+) -> Tuple[Dict[str, Any], List[str], List[str]]:
+    """
+    Извлекает и валидирует переносимые обновления секций `ui`, `network`, `app`, `auto_backup`
+    (без секретов, `window`, локальных путей `target_dir`/`last_*` и `app.autostart`).
+    Возвращает `(updates, applied_sections, warnings)`.
+    """
+    updates: Dict[str, Any] = {}
+    applied_sections: List[str] = []
+    warnings: List[str] = []
+
+    if isinstance(raw_doc.get("ui"), dict):
+        clean_ui: Dict[str, Any] = {}
+        for k, v in raw_doc["ui"].items():
+            ks = str(k or "").strip()
+            ok, val = sanitize_ui_pref(ks, v)
+            if ok:
+                clean_ui[ks] = val
+            elif ks:
+                warnings.append(f"Некорректная настройка UI '{ks}' пропущена.")
+        updates["ui"] = clean_ui
+        applied_sections.append("ui")
+
+    if isinstance(raw_doc.get("app"), dict):
+        raw_app = raw_doc["app"]
+        app_updates: Dict[str, bool] = {}
+        for k in ("close_to_tray", "start_minimized_to_tray"):
+            if k in raw_app:
+                app_updates[k] = bool(raw_app[k])
+        if raw_app.get("autostart"):
+            warnings.append("Автозапуск Windows не переносится из файла настроек.")
+        if app_updates:
+            updates["app"] = app_updates
+            applied_sections.append("app")
+
+    if isinstance(raw_doc.get("auto_backup"), dict):
+        raw_ab = raw_doc["auto_backup"]
+        ab_updates: Dict[str, Any] = {}
+        for k in ("enabled", "interval_hours", "keep_count", "include_all_covers"):
+            if k in raw_ab:
+                ab_updates[k] = raw_ab[k]
+        if str(raw_ab.get("target_dir") or "").strip():
+            warnings.append("Локальный путь папки авто-бэкапа не переносится между ПК.")
+        if ab_updates:
+            updates["auto_backup"] = ab_updates
+            applied_sections.append("auto_backup")
+
+    if isinstance(raw_doc.get("network"), dict):
+        raw_net = raw_doc["network"]
+        net_updates: Dict[str, Any] = {}
+        if "offline_mode" in raw_net:
+            net_updates["offline_mode"] = bool(raw_net["offline_mode"])
+        if isinstance(raw_net.get("enabled_sources"), dict):
+            net_updates["enabled_sources"] = {
+                src: bool(raw_net["enabled_sources"][src])
+                for src in ALL_ONLINE_SOURCES
+                if src in raw_net["enabled_sources"]
+            }
+        for sk in _CONFIG_SECRET_KEYS:
+            if str(raw_net.get(sk) or "").strip():
+                warnings.append(f"Секретный ключ '{sk}' из импорта проигнорирован в целях безопасности.")
+        if net_updates:
+            updates["network"] = net_updates
+            applied_sections.append("network")
+
+    return updates, applied_sections, warnings
+
+
+def sanitize_ui_pref(key: str, value: Any) -> Tuple[bool, Any]:
+    """Валидирует и нормализует отдельную настройку UI (единая реализация для config.py и backup_merge.py)."""
+    k = str(key or "").strip()
+    if k == "sidebar_width":
+        try:
+            return True, max(220, min(460, int(round(float(value)))))
+        except (TypeError, ValueError):
+            return False, None
+    if k == "lib_filters":
+        if not isinstance(value, dict):
+            return False, None
+        return True, {
+            "stores": [str(x) for x in (value.get("stores") or []) if isinstance(x, str)],
+            "states": [str(x) for x in (value.get("states") or []) if isinstance(x, str)],
+            "genres": [str(x) for x in (value.get("genres") or []) if isinstance(x, str)],
+            "statuses": [str(x) for x in (value.get("statuses") or []) if isinstance(x, str)],
+            "tags": [str(x) for x in (value.get("tags") or []) if isinstance(x, str)],
+        }
+    if k == "lib_sort":
+        allowed = {"title", "recent", "playtime", "store_time", "size", "rating", "deaths", "added"}
+        sv = str(value or "title").strip()
+        return (True, sv) if sv in allowed else (False, None)
+    if k == "lib_sort_dir":
+        dv = str(value or "asc").strip().lower()
+        return (True, dv) if dv in ("asc", "desc") else (False, None)
+    if k == "ach_sort":
+        allowed = {"default", "name", "rarity", "unlocked_at", "status", "progress"}
+        sv = str(value or "default").strip()
+        return (True, sv) if sv in allowed else (False, None)
+    if k == "ach_sort_dir":
+        dv = str(value or "asc").strip().lower()
+        return (True, dv) if dv in ("asc", "desc") else (False, None)
+    return False, None
+
+
+def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
+    """Очищает чувствительные API-ключи и токены из app_config.json перед упаковкой в .zip."""
+    try:
+        doc = loads_json_bounded(raw.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return raw
+    if not isinstance(doc, dict):
+        return raw
+    changed = False
+    out = dict(doc)
+    net = doc.get("network")
+    if isinstance(net, dict):
+        net_copy = dict(net)
+        for secret_key in _CONFIG_SECRET_KEYS:
+            if secret_key in net_copy and net_copy[secret_key]:
+                net_copy[secret_key] = ""
+                changed = True
+        if changed:
+            out["network"] = net_copy
+    ab = doc.get("auto_backup")
+    if isinstance(ab, dict):
+        ab_copy = dict(ab)
+        ab_changed = False
+        for k, reset_val in (("target_dir", ""), ("last_archive_path", ""), ("last_run_at", ""), ("last_run_ts", 0.0)):
+            if k in ab_copy and ab_copy[k] != reset_val:
+                ab_copy[k] = reset_val
+                ab_changed = True
+        if ab_changed:
+            out["auto_backup"] = ab_copy
+            changed = True
+    app_sec = doc.get("app")
+    if isinstance(app_sec, dict) and app_sec.get("autostart"):
+        app_copy = dict(app_sec)
+        app_copy["autostart"] = False
+        out["app"] = app_copy
+        changed = True
+    if not changed:
+        return raw
+    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
+    """Сохраняет локальные API-ключи при восстановлении app_config.json, если в бэкапе они пусты."""
+    if not existing_config_path.is_file():
+        return incoming_bytes
+    try:
+        ex_raw = read_bytes_bounded(existing_config_path, 2 * 1024 * 1024).decode("utf-8")
+        existing = loads_json_bounded(ex_raw, max_bytes=2 * 1024 * 1024, max_depth=16)
+        incoming = loads_json_bounded(incoming_bytes.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return incoming_bytes
+    if not isinstance(existing, dict) or not isinstance(incoming, dict):
+        return incoming_bytes
+    changed = False
+    out = dict(incoming)
+    ex_net = existing.get("network")
+    if isinstance(ex_net, dict):
+        inc_net = dict(incoming.get("network") or {}) if isinstance(incoming.get("network"), dict) else {}
+        net_changed = False
+        for secret_key in _CONFIG_SECRET_KEYS:
+            ex_val = str(ex_net.get(secret_key) or "").strip()
+            inc_val = str(inc_net.get(secret_key) or "").strip()
+            if ex_val and not inc_val:
+                inc_net[secret_key] = ex_val
+                net_changed = True
+        if net_changed:
+            out["network"] = inc_net
+            changed = True
+    ex_ab = existing.get("auto_backup")
+    if isinstance(ex_ab, dict):
+        inc_ab = dict(incoming.get("auto_backup") or {}) if isinstance(incoming.get("auto_backup"), dict) else {}
+        if str(ex_ab.get("target_dir") or "").strip() and not str(inc_ab.get("target_dir") or "").strip():
+            for k in ("target_dir", "last_archive_path", "last_run_at", "last_run_ts"):
+                if k in ex_ab:
+                    inc_ab[k] = ex_ab[k]
+            out["auto_backup"] = inc_ab
+            changed = True
+    ex_app = existing.get("app")
+    if isinstance(ex_app, dict) and ex_app.get("autostart"):
+        inc_app = dict(incoming.get("app") or {}) if isinstance(incoming.get("app"), dict) else {}
+        if not inc_app.get("autostart"):
+            inc_app["autostart"] = True
+            out["app"] = inc_app
+            changed = True
+    if not changed:
+        return incoming_bytes
+    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
+    """
+    Применяет переносимые секции app_config.json (ui, network без секретов,
+    app без autostart, auto_backup без путей и истории запусков) поверх локального конфига,
+    сохраняя window, секреты (включая DPAPI-блобы), target_dir и autostart получателя.
+    """
+    safe_incoming = sanitize_app_config_bytes_for_backup(incoming_bytes)
+    try:
+        incoming = loads_json_bounded(safe_incoming.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return safe_incoming
+    if not isinstance(incoming, dict):
+        return safe_incoming
+
+    existing: Dict[str, Any] = {}
+    if existing_config_path.is_file():
+        try:
+            ex_raw = read_bytes_bounded(existing_config_path, 2 * 1024 * 1024).decode("utf-8")
+            parsed_ex = loads_json_bounded(ex_raw, max_bytes=2 * 1024 * 1024, max_depth=16)
+            if isinstance(parsed_ex, dict):
+                existing = parsed_ex
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            existing = {}
+
+    out = dict(existing)
+    updates, _applied, _warnings = extract_portable_app_config_updates(incoming)
+
+    if "ui" in updates:
+        out["ui"] = updates["ui"]
+
+    if "network" in updates:
+        merged_net = dict(existing.get("network")) if isinstance(existing.get("network"), dict) else {}
+        merged_net.update(updates["network"])
+        out["network"] = merged_net
+
+    if "app" in updates:
+        merged_app = normalize_app_settings(existing.get("app"))
+        merged_app.update(updates["app"])
+        out["app"] = merged_app
+
+    if "auto_backup" in updates:
+        merged_ab = normalize_auto_backup_config(
+            existing.get("auto_backup") if isinstance(existing.get("auto_backup"), dict) else None
+        )
+        merged_ab.update(updates["auto_backup"])
+        out["auto_backup"] = normalize_auto_backup_config(merged_ab)
+
+    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def merge_timeline_bytes(local_path: Path, incoming_bytes: bytes) -> int:
+    """Объединяет две timeline.jsonl с дедупликацией записей и сортировкой по времени."""
+    def _parse_incoming(raw: bytes) -> List[Dict]:
+        out: List[Dict] = []
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = loads_json_bounded(s, max_bytes=4 * 1024 * 1024, max_depth=16)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except (json.JSONDecodeError, ValueError):
+                continue
+        return out
+
+    def _rec_key(obj: Dict) -> str:
+        rtype = str(obj.get("type") or "")
+        if rtype == "interval" and obj.get("start") and obj.get("end"):
+            return json.dumps(
+                [
+                    "interval",
+                    str(obj.get("start") or ""),
+                    str(obj.get("end") or ""),
+                    str(obj.get("state") or ""),
+                    str(obj.get("proc") or obj.get("process") or ""),
+                ],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def _sort_key(obj: Dict) -> str:
+        return str(obj.get("start") or obj.get("at") or obj.get("ts") or obj.get("time") or obj.get("end") or "")
+
+    local_recs = list(iter_jsonl_records(local_path)) if local_path.is_file() else []
+    incoming_recs = _parse_incoming(incoming_bytes)
+
+    seen: Dict[str, Dict] = {}
+    for rec in local_recs:
+        seen[_rec_key(rec)] = rec
+    added = 0
+    for rec in incoming_recs:
+        k = _rec_key(rec)
+        if k not in seen:
+            seen[k] = rec
+            added += 1
+
+    if added > 0 or not local_path.is_file():
+        merged = sorted(seen.values(), key=_sort_key)
+        payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in merged) + ("\n" if merged else "")).encode("utf-8")
+        atomic_write_bytes(local_path, payload)
+        invalidate_timeline_cache(local_path)
+    return added
+
+
+def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
+    """Объединяет annotations.json по id (без потери существующих локальных меток)."""
+    def _parse_list(raw: bytes) -> List[Dict]:
+        try:
+            data = loads_json_bounded(raw.decode("utf-8", errors="replace"), max_bytes=32 * 1024 * 1024, max_depth=24)
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict)]
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            pass
+        return []
+
+    def _ann_key(item: Dict) -> str:
+        aid = str(item.get("id") or "").strip()
+        if aid:
+            return f"id:{aid}"
+        return json.dumps(
+            [str(item.get("label") or ""), str(item.get("start") or ""), str(item.get("end") or "")],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    local_list = _parse_list(read_bytes_bounded(local_path, max_bytes=BACKUP_MAX_ENTRY_BYTES)) if local_path.is_file() else []
+    incoming_list = _parse_list(incoming_bytes)
+
+    existing_keys = {_ann_key(x) for x in local_list}
+    added = 0
+    for item in incoming_list:
+        k = _ann_key(item)
+        if k not in existing_keys:
+            local_list.append(item)
+            existing_keys.add(k)
+            added += 1
+
+    if added > 0 or not local_path.is_file():
+        atomic_write_json(local_path, local_list)
+    return added
+
+
+def merge_achievements_bytes(local_path: Path, incoming_bytes: bytes) -> int:
+    """Умно объединяет achievements.json по id/name без потери ручного прогресса, заметок и кастомных ачивок."""
+    def _parse_doc(raw: bytes) -> Optional[Dict]:
+        try:
+            data = loads_json_bounded(raw.decode("utf-8", errors="replace"), max_bytes=32 * 1024 * 1024, max_depth=24)
+            if isinstance(data, dict):
+                return data
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            pass
+        return None
+
+    incoming_doc = _parse_doc(incoming_bytes)
+    if incoming_doc is None:
+        return 0
+    incoming_items = [x for x in (incoming_doc.get("items") or []) if isinstance(x, dict)]
+    game_dir = local_path.parent
+
+    if not local_path.is_file():
+        sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
+        atomic_write_bytes(local_path, sanitized)
+        return len(incoming_items)
+
+    local_doc = _parse_doc(read_bytes_bounded(local_path, max_bytes=BACKUP_MAX_ENTRY_BYTES))
+    if local_doc is None:
+        sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
+        atomic_write_bytes(local_path, sanitized)
+        return len(incoming_items)
+
+    local_items = [dict(x) for x in (local_doc.get("items") or []) if isinstance(x, dict)]
+    by_id: Dict[str, Dict] = {}
+    by_name: Dict[str, Dict] = {}
+    for it in local_items:
+        iid = str(it.get("id") or "").strip().lower()
+        nm = str(it.get("name") or "").strip().lower()
+        if iid:
+            by_id[iid] = it
+        if nm:
+            by_name[nm] = it
+
+    added = 0
+    changed = False
+
+    # Метаданные каталога: дополняем, если локально пусты
+    for hdr_key in ("source_mode", "source_ref", "active_source", "active_source_label", "synced_at", "note"):
+        if not local_doc.get(hdr_key) and incoming_doc.get(hdr_key):
+            local_doc[hdr_key] = incoming_doc[hdr_key]
+            changed = True
+
+    for inc in incoming_items:
+        iid = str(inc.get("id") or "").strip().lower()
+        nm = str(inc.get("name") or "").strip().lower()
+        loc = (by_id.get(iid) if iid else None) or (by_name.get(nm) if nm else None)
+        if loc is None:
+            new_item = dict(inc)
+            if new_item.get("icon_local"):
+                new_item["icon_local"] = _sanitize_ach_icon_local(new_item.get("icon_local"), game_dir)
+            local_items.append(new_item)
+            if iid:
+                by_id[iid] = new_item
+            if nm:
+                by_name[nm] = new_item
+            added += 1
+            changed = True
+            continue
+
+        # Объединяем прогресс и пользовательские поля
+        for flag in ("manual_unlocked", "auto_unlocked", "unlocked", "custom", "imported"):
+            if inc.get(flag) and not loc.get(flag):
+                loc[flag] = True
+                changed = True
+        if loc.get("manual_unlocked") or loc.get("auto_unlocked"):
+            if not loc.get("unlocked"):
+                loc["unlocked"] = True
+                changed = True
+
+        if not loc.get("unlocked_at") and inc.get("unlocked_at") and loc.get("unlocked"):
+            loc["unlocked_at"] = inc["unlocked_at"]
+            changed = True
+
+        inc_cur = inc.get("progress_current")
+        loc_cur = loc.get("progress_current")
+        if isinstance(inc_cur, (int, float)):
+            if not isinstance(loc_cur, (int, float)) or inc_cur > loc_cur:
+                loc["progress_current"] = inc_cur
+                changed = True
+
+        for meta_key in ("progress_target", "ach_type", "confidence", "user_note"):
+            if not loc.get(meta_key) and inc.get(meta_key):
+                loc[meta_key] = inc[meta_key]
+                changed = True
+        if not loc.get("icon_local") and inc.get("icon_local"):
+            safe_icon = _sanitize_ach_icon_local(inc.get("icon_local"), game_dir)
+            if safe_icon:
+                loc["icon_local"] = safe_icon
+                changed = True
+
+    if changed:
+        local_doc["items"] = local_items
+        atomic_write_json(local_path, local_doc)
+    return added
+
+
+
+def _sanitize_imported_meta_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES) -> bytes:
+    """Очищает небезопасные пути запуска/URI в импортированном meta.json (защита от LOLBin/UNC/file://)."""
+    try:
+        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes)
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    changed = False
+    exe = str(data.get("executable_path") or "").strip()
+    if exe and not is_safe_local_executable_path(exe):
+        data["executable_path"] = ""
+        data["launch_args"] = ""
+        changed = True
+    idir = str(data.get("install_dir") or "").strip()
+    if idir and not is_safe_local_dir_path(idir):
+        data["install_dir"] = ""
+        changed = True
+    luri = str(data.get("launch_uri") or "").strip()
+    if luri and not is_safe_launch_uri(luri):
+        data["launch_uri"] = ""
+        changed = True
+    if not changed:
+        return raw
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _sanitize_imported_profile_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES) -> bytes:
+    """Очищает абсолютные пути логов и небезопасные template_paths/log_watch.path в импортированном profile.json."""
+    try:
+        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes)
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    cleaned, changed = sanitize_profile_dict(data, strip_log_watch_path=False)
+    if not changed:
+        return raw
+    return json.dumps(cleaned, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _sanitize_ach_icon_local(raw_val: object, game_dir: Optional[Path]) -> str:
+    """Возвращает безопасный `icon_local`, только если файл реально существует внутри `assets/achievements/`."""
+    val = str(raw_val or "").strip().replace("\\", "/")
+    if not val or game_dir is None:
+        return ""
+    parts = [p for p in val.split("/") if p]
+    if len(parts) != 3 or parts[0] != "assets" or parts[1] != "achievements" or parts[2] in (".", ".."):
+        return ""
+    cand = game_dir / parts[0] / parts[1] / parts[2]
+    if cand.is_file() and not has_symlink_in_path(Path(*parts), stop_at=game_dir):
+        return "/".join(parts)
+    return ""
+
+
+def _sanitize_imported_achievements_bytes(
+    raw: bytes,
+    *,
+    game_dir: Optional[Path] = None,
+    max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES,
+) -> bytes:
+    """Очищает несуществующие или небезопасные пути `icon_local` в импортированном achievements.json."""
+    try:
+        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes, max_depth=24)
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    items = data.get("items")
+    if not isinstance(items, list):
+        return raw
+    changed = False
+    clean_items = []
+    for it in items:
+        if not isinstance(it, dict):
+            clean_items.append(it)
+            continue
+        cur_icon = it.get("icon_local")
+        if cur_icon:
+            safe_icon = _sanitize_ach_icon_local(cur_icon, game_dir)
+            if safe_icon != cur_icon:
+                it = dict(it)
+                it["icon_local"] = safe_icon
+                changed = True
+        clean_items.append(it)
+    if not changed:
+        return raw
+    out = dict(data)
+    out["items"] = clean_items
+    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _sanitize_imported_game_file_bytes(
+    fname: str, raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES
+) -> bytes:
+    if fname == "meta.json":
+        return _sanitize_imported_meta_bytes(raw, max_entry_bytes=max_entry_bytes)
+    if fname == "profile.json":
+        return _sanitize_imported_profile_bytes(raw, max_entry_bytes=max_entry_bytes)
+    if fname == "achievements.json":
+        return _sanitize_imported_achievements_bytes(raw, game_dir=None, max_entry_bytes=max_entry_bytes)
+    return raw
+
+

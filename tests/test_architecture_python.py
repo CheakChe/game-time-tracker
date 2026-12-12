@@ -357,5 +357,542 @@ class TestPythonArchitectureInvariants(unittest.TestCase):
         self.assertEqual(violations, [], "Нарушения контракта LauncherApi:\n" + "\n".join(violations))
 
 
+    def test_launcher_api_uses_unified_response_helpers(self):
+        """В src/launcher/api*.py (кроме api_helpers.py) публичные методы не возвращают сырой dict {'ok': ...} в обход api_ok/api_err/api_from_result."""
+        api_files = [SRC_DIR / "launcher" / "api.py"] + sorted(
+            f for f in (SRC_DIR / "launcher").glob("api_*.py") if f.name != "api_helpers.py"
+        )
+        violations: List[str] = []
+        for api_path in api_files:
+            rel = api_path.relative_to(BASE_DIR)
+            tree = ast.parse(api_path.read_text(encoding="utf-8"), filename=str(api_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
+                    keys = {
+                        k.value for k in node.value.keys
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    }
+                    if "ok" in keys:
+                        violations.append(
+                            f"{rel}:{node.lineno}: прямой return {{'ok': ...}} вместо api_ok()/api_err()/api_from_result()"
+                        )
+        self.assertEqual(violations, [], "Обходы единого контракта ответов LauncherApi:\n" + "\n".join(violations))
+
+
+
+    def test_module_and_function_size_limits(self):
+        """Контроль порогов декомпозиции (AGENTS.md): модули в src/ <= 1000 строк, функции/методы <= 250 строк."""
+        max_mod_lines = 1000
+        max_fn_lines = 250
+        violations: List[str] = []
+        for mod_name, fpath in sorted(self.modules.items()):
+            top = mod_name.split(".", 1)[0]
+            if top not in LAYER_RANK:
+                continue
+            src = fpath.read_text(encoding="utf-8")
+            total_lines = len(src.splitlines())
+            rel = fpath.relative_to(BASE_DIR)
+            if total_lines > max_mod_lines:
+                violations.append(f"{rel}: {total_lines} строк (лимит {max_mod_lines})")
+            tree = ast.parse(src, filename=str(fpath))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn_len = (node.end_lineno or node.lineno) - node.lineno + 1
+                    if fn_len > max_fn_lines:
+                        violations.append(f"{rel}:{node.lineno} {node.name}(): {fn_len} строк (лимит {max_fn_lines})")
+        self.assertEqual(violations, [], "Превышены пороги размера модулей/функций:\n" + "\n".join(violations))
+
+    def test_no_undefined_runtime_names_in_src(self):
+        """AST-проверка (аналог F821): в runtime-коде модулей src/ нет необъявленных имён (защита от забытых импортов при декомпозиции)."""
+        import builtins
+
+        builtin_names = set(dir(builtins)) | {
+            "__name__", "__file__", "__all__", "__doc__", "__package__", "__spec__",
+        }
+
+        def _collect_bound_names(nodes) -> set[str]:
+            bound: set[str] = set()
+            for n in nodes:
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bound.add(n.name)
+                elif isinstance(n, ast.Import):
+                    for a in n.names:
+                        bound.add(a.asname or a.name.split(".")[0])
+                elif isinstance(n, ast.ImportFrom):
+                    for a in n.names:
+                        bound.add(a.asname or a.name)
+                elif isinstance(n, ast.Assign):
+                    for t in n.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                bound.add(sub.id)
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    bound.add(n.target.id)
+                elif isinstance(n, (ast.If, ast.Try, ast.With, ast.For)):
+                    for sub in ast.walk(n):
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            bound.add(sub.name)
+                        elif isinstance(sub, ast.Import):
+                            for a in sub.names:
+                                bound.add(a.asname or a.name.split(".")[0])
+                        elif isinstance(sub, ast.ImportFrom):
+                            for a in sub.names:
+                                bound.add(a.asname or a.name)
+                        elif isinstance(sub, ast.Assign):
+                            for t in sub.targets:
+                                for s2 in ast.walk(t):
+                                    if isinstance(s2, ast.Name):
+                                        bound.add(s2.id)
+                        elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                            bound.add(sub.name)
+            return bound
+
+        def _collect_fn_defs(fn) -> set[str]:
+            defs: set[str] = set()
+            for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs:
+                defs.add(a.arg)
+            if fn.args.vararg:
+                defs.add(fn.args.vararg.arg)
+            if fn.args.kwarg:
+                defs.add(fn.args.kwarg.arg)
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    defs.add(sub.id)
+                elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    defs.add(sub.name)
+                elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                    defs.add(sub.name)
+                elif isinstance(sub, ast.Import):
+                    for a in sub.names:
+                        defs.add(a.asname or a.name.split(".")[0])
+                elif isinstance(sub, ast.ImportFrom):
+                    for a in sub.names:
+                        defs.add(a.asname or a.name)
+                elif isinstance(sub, ast.comprehension):
+                    for t in ast.walk(sub.target):
+                        if isinstance(t, ast.Name):
+                            defs.add(t.id)
+                elif isinstance(sub, ast.arg):
+                    defs.add(sub.arg)
+            return defs
+
+        def _iter_runtime_loads(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for d in node.decorator_list:
+                    yield from _iter_runtime_loads(d)
+                for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                    yield from _iter_runtime_loads(d)
+                for stmt in node.body:
+                    yield from _iter_runtime_loads(stmt)
+            elif isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    yield from _iter_runtime_loads(node.value)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                yield node
+            else:
+                for child in ast.iter_child_nodes(node):
+                    yield from _iter_runtime_loads(child)
+
+        violations: List[str] = []
+        for mod_name, fpath in sorted(self.modules.items()):
+            if mod_name.split(".", 1)[0] not in LAYER_RANK:
+                continue
+            rel = fpath.relative_to(BASE_DIR)
+            tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+            mod_defs = set(builtin_names) | _collect_bound_names(tree.body)
+
+            def _walk_scope(nodes, parent_defs, prefix=""):
+                for n in nodes:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        sc = parent_defs | _collect_fn_defs(n)
+                        seen: set[tuple[str, str]] = set()
+                        for ld in _iter_runtime_loads(n):
+                            if ld.id not in sc and (n.name, ld.id) not in seen:
+                                seen.add((n.name, ld.id))
+                                violations.append(f"{rel}:{ld.lineno} {prefix}{n.name}(): неопределённое имя {ld.id!r}")
+                    elif isinstance(n, ast.ClassDef):
+                        _walk_scope(n.body, parent_defs, prefix=f"{prefix}{n.name}.")
+
+            _walk_scope(tree.body, mod_defs)
+        self.assertEqual(violations, [], "Обнаружены неопределённые runtime-имена (NameError):\n" + "\n".join(violations))
+
+    def test_red_line_no_anticheat_invasive_apis_in_src(self):
+        """Красная линия безопасности: в src/ и launcher.pyw запрещены инвазивные Win32 API и глобальные хуки."""
+        forbidden_tokens = {
+            "ReadProcessMemory",
+            "WriteProcessMemory",
+            "NtReadVirtualMemory",
+            "NtWriteVirtualMemory",
+            "VirtualAllocEx",
+            "CreateRemoteThread",
+            "SetWindowsHookEx",
+            "SetWindowsHookExW",
+            "SetWindowsHookExA",
+            "WH_KEYBOARD_LL",
+            "WH_MOUSE_LL",
+            "PROCESS_VM_READ",
+            "PROCESS_VM_WRITE",
+            "PROCESS_VM_OPERATION",
+            "PROCESS_ALL_ACCESS",
+        }
+        violations: List[str] = []
+        for _mod_name, fpath in sorted(self.modules.items()):
+            rel = fpath.relative_to(BASE_DIR)
+            tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id in forbidden_tokens:
+                    violations.append(f"{rel}:{node.lineno}: запрещённый идентификатор {node.id}")
+                elif isinstance(node, ast.Attribute) and node.attr in forbidden_tokens:
+                    violations.append(f"{rel}:{node.lineno}: запрещённый атрибут .{node.attr}")
+        self.assertEqual(
+            violations,
+            [],
+            "Нарушение «Красной линии» безопасности (инвазивные API/хуки):\n"
+            + "\n".join(violations),
+        )
+
+
+    def test_packages_use_bounded_reads_not_raw_read_text_or_bytes(self):
+        """Во всех пакетах (src/tracker/, src/library/, src/launcher/) запрещены неограниченные .read_text() / .read_bytes()."""
+        violations: List[str] = []
+        for mod_name, fpath in sorted(self.modules.items()):
+            top = mod_name.split(".", 1)[0]
+            if top not in LAYER_RANK:
+                continue
+            tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if node.func.attr in ("read_text", "read_bytes"):
+                        violations.append(f"{fpath.relative_to(BASE_DIR)}:{node.lineno}: .{node.func.attr}()")
+        self.assertEqual(violations, [], "Найдены неограниченные чтения в пакетах проекта:\n" + "\n".join(violations))
+
+    def test_provider_subpackages_have_uniform_orchestrators(self):
+        """Все 4 подпакета провайдеров (scanners/metadata/achievements/controls) имеют orchestrator.py и реестр get_*()."""
+        expected = {
+            "scanners": "get_store_scanner",
+            "metadata": "get_metadata_provider",
+            "achievements": "get_achievement_source",
+            "controls": "get_control_parser",
+        }
+        for sub, getter in expected.items():
+            orch = SRC_DIR / "library" / sub / "orchestrator.py"
+            self.assertTrue(orch.is_file(), f"Отсутствует src/library/{sub}/orchestrator.py")
+            txt = orch.read_text(encoding="utf-8")
+            self.assertIn(f"def {getter}(", txt, f"В {orch.name} отсутствует {getter}()")
+
+    def test_record_error_signature_uniform_orchestrators_and_bounded_json(self):
+        """v4.2: корректная сигнатура record_error, единые list_* в 4 оркестраторах и запрет сырого json.loads в library/."""
+        bad_record_error: List[str] = []
+        raw_json_loads: List[str] = []
+
+        for py_path in sorted(SRC_DIR.rglob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            rel = str(py_path.relative_to(BASE_DIR))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if node.func.attr == "record_error":
+                        kw_names = {k.arg for k in node.keywords}
+                        if len(node.args) < 3 and "message" not in kw_names:
+                            bad_record_error.append(f"{rel}:{node.lineno}")
+                    if (
+                        rel.startswith("src/library/")
+                        and node.func.attr == "loads"
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "json"
+                    ):
+                        raw_json_loads.append(f"{rel}:{node.lineno}")
+
+        self.assertEqual(bad_record_error, [], f"Вызовы record_error без обязательного message: {bad_record_error}")
+        self.assertEqual(raw_json_loads, [], f"Сырой json.loads() в src/library/ (используйте loads_json_bounded): {raw_json_loads}")
+
+        from library.achievements.orchestrator import list_achievement_sources
+        from library.controls.orchestrator import list_control_parsers
+        from library.metadata.orchestrator import list_metadata_providers
+        from library.scanners.orchestrator import list_store_scanners
+
+        for fn in (list_store_scanners, list_metadata_providers, list_achievement_sources, list_control_parsers):
+            res = fn()
+            self.assertIsInstance(res, tuple, f"{fn.__name__}() должен возвращать tuple провайдеров")
+            self.assertGreaterEqual(len(res), 3, f"{fn.__name__}() вернул слишком мало провайдеров")
+
+
+    def test_thin_orchestrators_http_and_sqlite_uniformity(self):
+        """v4.3: оркестраторы без прямых HTTP-вызовов, провайдеры без сырого _monitored_urlopen, SQLite только через open_sqlite_readonly."""
+        orch_http_violations: List[str] = []
+        raw_urlopen_violations: List[str] = []
+        raw_sqlite_violations: List[str] = []
+
+        for py_file in sorted(SRC_DIR.rglob("*.py")):
+            rel = py_file.relative_to(BASE_DIR).as_posix()
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            is_orch = rel.startswith("src/library/") and py_file.name == "orchestrator.py"
+            is_provider_sub = rel.startswith(("src/library/scanners/", "src/library/metadata/", "src/library/achievements/", "src/library/controls/"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = ast.unparse(node.func)
+                if is_orch and fn in ("_http_get_json", "_http_get_text", "_monitored_urlopen"):
+                    orch_http_violations.append(f"{rel}:{node.lineno}: {fn}")
+                if is_provider_sub and fn == "_monitored_urlopen":
+                    raw_urlopen_violations.append(f"{rel}:{node.lineno}: {fn}")
+                if fn == "sqlite3.connect" and rel != "src/tracker/io_utils.py":
+                    raw_sqlite_violations.append(f"{rel}:{node.lineno}: sqlite3.connect")
+
+        self.assertEqual(orch_http_violations, [], f"Прямые HTTP-вызовы в orchestrator.py: {orch_http_violations}")
+        self.assertEqual(raw_urlopen_violations, [], f"Сырой _monitored_urlopen в провайдерах: {raw_urlopen_violations}")
+        self.assertEqual(raw_sqlite_violations, [], f"Сырой sqlite3.connect (используйте open_sqlite_readonly): {raw_sqlite_violations}")
+
+
+
+    def test_all_integration_health_keys_registered_in_specs(self):
+        """v4.4: все строковые ключи INTEGRATION_HEALTH.record_ok/record_error обязаны быть в INTEGRATION_SPECS."""
+        from library.network import INTEGRATION_SPECS
+
+        unregistered: List[str] = []
+        for fpath in sorted(SRC_DIR.rglob("*.py")):
+            if "__pycache__" in fpath.parts:
+                continue
+            tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+            rel = str(fpath.relative_to(BASE_DIR)).replace("\\", "/")
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("record_ok", "record_error")
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "INTEGRATION_HEALTH"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    key = node.args[0].value
+                    if key not in INTEGRATION_SPECS:
+                        unregistered.append(f"{rel}:{node.lineno}: {key!r}")
+        self.assertEqual(unregistered, [], f"Незарегистрированные ключи INTEGRATION_HEALTH: {unregistered}")
+
+
+    def test_no_version_or_stage_prefixes_in_identifiers(self):
+        """В именах функций, методов, классов и модулей (src/ и tests/) запрещены префиксы версий/этапов (v48, backlog_v2, stage_1 и т. п.)."""
+        import re
+
+        pat = re.compile(
+            r"(?:^|_)(?:v\d+(?:_\d+)?|backlog_v\d+|stage_?\d+|step_?\d+|phase_?\d+|etap_?\d+)(?:_|$)",
+            re.IGNORECASE,
+        )
+        violations: List[str] = []
+        for root_dir in (SRC_DIR, BASE_DIR / "tests"):
+            if not root_dir.is_dir():
+                continue
+            for py_file in sorted(root_dir.rglob("*.py")):
+                if "__pycache__" in py_file.parts:
+                    continue
+                rel = py_file.relative_to(BASE_DIR).as_posix()
+                if pat.search(py_file.stem):
+                    violations.append(f"{rel}: имя модуля содержит префикс версии/этапа")
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        if pat.search(node.name):
+                            violations.append(f"{rel}:{node.lineno}: {node.name}")
+        self.assertEqual(
+            violations,
+            [],
+            "Найдены имена с префиксами версий/этапов (используйте только смысловые имена):\n"
+            + "\n".join(violations),
+        )
+
+
+    def test_no_undefined_annotation_names_and_no_unused_top_level_imports(self):
+        """Все имена в аннотациях типов определены (защита от ruff F821), а верхнеуровневые импорты используются или входят в __all__ (защита от F401)."""
+        import builtins
+
+        builtin_names = set(dir(builtins))
+        undef_ann: List[str] = []
+        unused_imp: List[str] = []
+
+        targets = (
+            sorted(SRC_DIR.rglob("*.py"))
+            + sorted((BASE_DIR / "packaging").rglob("*.py"))
+            + [BASE_DIR / "launcher.pyw"]
+        )
+        for py_file in targets:
+            if "__pycache__" in py_file.parts or not py_file.is_file():
+                continue
+            src_text = py_file.read_text(encoding="utf-8")
+            lines = src_text.splitlines()
+            tree = ast.parse(src_text, filename=str(py_file))
+            rel = py_file.relative_to(BASE_DIR).as_posix()
+
+            defined: Set[str] = set(builtin_names)
+            used_names: Set[str] = set()
+            all_names: Set[str] = set()
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    used_names.add(node.id)
+                elif isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name) and t.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                            for elt in node.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    all_names.add(elt.value)
+
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    defined.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        name = alias.asname or alias.name.split(".")[0]
+                        defined.add(name)
+                        if name not in used_names and name not in all_names and "noqa" not in lines[node.lineno - 1]:
+                            unused_imp.append(f"{rel}:{node.lineno}: {name}")
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        name = alias.asname or alias.name
+                        defined.add(name)
+                        if (
+                            node.module != "__future__"
+                            and name != "*"
+                            and name not in used_names
+                            and name not in all_names
+                            and "noqa" not in lines[node.lineno - 1]
+                        ):
+                            unused_imp.append(f"{rel}:{node.lineno}: {name}")
+                elif isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            defined.add(t.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    defined.add(node.target.id)
+                elif isinstance(node, (ast.If, ast.Try)):
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Import):
+                            for alias in sub.names:
+                                defined.add(alias.asname or alias.name.split(".")[0])
+                        elif isinstance(sub, ast.ImportFrom):
+                            for alias in sub.names:
+                                defined.add(alias.asname or alias.name)
+                        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            defined.add(sub.name)
+                        elif isinstance(sub, ast.Assign):
+                            for t in sub.targets:
+                                if isinstance(t, ast.Name):
+                                    defined.add(t.id)
+
+            def _check_ann(expr: ast.AST | None, lineno: int, ctx: str) -> None:
+                if expr is None:
+                    return
+                for sub in ast.walk(expr):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                        if sub.id not in defined and sub.id != "Self":
+                            undef_ann.append(f"{rel}:{lineno} ({ctx}): {sub.id}")
+
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _check_ann(node.returns, node.lineno, node.name)
+                    for arg in list(node.args.args) + list(node.args.posonlyargs) + list(node.args.kwonlyargs):
+                        _check_ann(arg.annotation, node.lineno, f"{node.name}.{arg.arg}")
+                    if node.args.vararg:
+                        _check_ann(node.args.vararg.annotation, node.lineno, f"{node.name}.*{node.args.vararg.arg}")
+                    if node.args.kwarg:
+                        _check_ann(node.args.kwarg.annotation, node.lineno, f"{node.name}.**{node.args.kwarg.arg}")
+                elif isinstance(node, ast.AnnAssign):
+                    _check_ann(node.annotation, node.lineno, getattr(node.target, "id", "?"))
+
+        self.assertEqual(undef_ann, [], "Неопределённые имена в аннотациях типов (ruff F821):\n" + "\n".join(undef_ann))
+        self.assertEqual(unused_imp, [], "Неиспользуемые верхнеуровневые импорты (ruff F401):\n" + "\n".join(unused_imp))
+
+    def test_no_unused_or_duplicate_imports_in_tests(self):
+        """В пакете tests/ нет неиспользуемых/дублирующихся импортов и неиспользуемых walrus-присваиваний (защита CI от ruff F401/F811/F841)."""
+        issues: List[str] = []
+        tests_dir = BASE_DIR / "tests"
+        for py_file in sorted(tests_dir.glob("*.py")):
+            src_text = py_file.read_text(encoding="utf-8")
+            lines = src_text.splitlines()
+            tree = ast.parse(src_text, filename=str(py_file))
+            rel = py_file.relative_to(BASE_DIR).as_posix()
+
+            top_loaded: Set[str] = {
+                n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            }
+            all_names: Set[str] = set()
+            for st in tree.body:
+                if isinstance(st, ast.Assign):
+                    for t in st.targets:
+                        if isinstance(t, ast.Name) and t.id == "__all__" and isinstance(st.value, (ast.List, ast.Tuple)):
+                            for elt in st.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    all_names.add(elt.value)
+
+            for st in tree.body:
+                line_src = lines[st.lineno - 1] if st.lineno - 1 < len(lines) else ""
+                if "noqa" in line_src:
+                    continue
+                if isinstance(st, ast.Import):
+                    for alias in st.names:
+                        bound = alias.asname or alias.name.split(".")[0]
+                        if bound not in top_loaded and bound not in all_names:
+                            issues.append(f"{rel}:{st.lineno}: неиспользуемый верхнеуровневый импорт {alias.name}")
+                elif isinstance(st, ast.ImportFrom) and st.module != "__future__":
+                    for alias in st.names:
+                        if alias.name == "*":
+                            continue
+                        bound = alias.asname or alias.name
+                        if bound not in top_loaded and bound not in all_names:
+                            issues.append(f"{rel}:{st.lineno}: неиспользуемый верхнеуровневый импорт {alias.name}")
+
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                loaded = {
+                    sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)
+                }
+                seen_imports: Dict[str, Tuple[int, str]] = {}
+
+                def _scan_stmts(stmts: List[ast.stmt]) -> None:
+                    for st in stmts:
+                        line_src = lines[st.lineno - 1] if st.lineno - 1 < len(lines) else ""
+                        if isinstance(st, ast.Import) and "noqa" not in line_src:
+                            for alias in st.names:
+                                bound = alias.asname or alias.name.split(".")[0]
+                                full_key = alias.asname or alias.name
+                                prev = seen_imports.get(bound)
+                                if prev is not None and prev[1] == full_key:
+                                    issues.append(f"{rel}:{st.lineno} ({node.name}): дублирующийся импорт {alias.name}")
+                                seen_imports[bound] = (st.lineno, full_key)
+                                if bound not in loaded:
+                                    issues.append(f"{rel}:{st.lineno} ({node.name}): неиспользуемый импорт {alias.name}")
+                        elif isinstance(st, ast.ImportFrom) and "noqa" not in line_src:
+                            for alias in st.names:
+                                if alias.name == "*":
+                                    continue
+                                bound = alias.asname or alias.name
+                                prev = seen_imports.get(bound)
+                                if prev is not None:
+                                    issues.append(f"{rel}:{st.lineno} ({node.name}): дублирующийся импорт {bound}")
+                                seen_imports[bound] = (st.lineno, bound)
+                                if bound not in loaded:
+                                    issues.append(f"{rel}:{st.lineno} ({node.name}): неиспользуемый импорт {alias.name}")
+                        elif isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
+                            for attr in ("body", "orelse", "finalbody"):
+                                sub_body = getattr(st, attr, None)
+                                if isinstance(sub_body, list):
+                                    _scan_stmts(sub_body)
+                            if isinstance(st, ast.Try):
+                                for handler in st.handlers:
+                                    _scan_stmts(handler.body)
+                        for sub in ast.walk(st):
+                            if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                                if sub.target.id not in loaded and not sub.target.id.startswith("_"):
+                                    issues.append(
+                                        f"{rel}:{sub.lineno} ({node.name}): неиспользуемое присваивание := {sub.target.id}"
+                                    )
+
+                _scan_stmts(node.body)
+
+        self.assertEqual(issues, [], "Нарушения гигиены импортов в tests/ (ruff F401/F811/F841):\n" + "\n".join(issues))
+
+
 if __name__ == "__main__":
     unittest.main()

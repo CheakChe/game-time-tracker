@@ -7,6 +7,8 @@
 - `launcher/http_server.py`   — локальный HTTP-сервер (`127.0.0.1:<port>`) с белым списком `ui/*` и `games/*`;
 - `launcher/tracking_loop.py` — фоновый цикл трекинга `TrackingController` и сборка живых сессий;
 - `launcher/api_helpers.py`   — фабрики ответов `api_ok`/`api_err`, диалоги, сканирование, аналитика;
+- `launcher/autostart.py`     — управление автозапуском Windows через `winreg` (HKCU Run);
+- `launcher/tray.py`          — иконка системного трея Windows на Win32 `ctypes`;
 - `launcher/api.py`           — `LauncherApi` (мост JS ↔ Python для `pywebview`).
 """
 
@@ -36,10 +38,15 @@ from launcher.config import (
     _save_ui_prefs,
     _save_window_state,
     _write_config_atomic,
+    CONFIG_MAX_BYTES,
+    get_public_network_policy,
+    load_app_settings,
     load_network_policy,
     load_ui_prefs,
     load_window_state,
+    normalize_app_settings,
     sanitize_ui_pref,
+    save_app_settings,
     save_network_policy,
     save_ui_pref,
     save_ui_prefs,
@@ -154,6 +161,9 @@ __all__ = [
     "init_boot_logging",
     "is_process_freshly_started",
     "is_win32_window_maximized",
+    "CONFIG_MAX_BYTES",
+    "get_public_network_policy",
+    "load_app_settings",
     "load_network_policy",
     "load_ui_prefs",
     "load_window_state",
@@ -162,7 +172,9 @@ __all__ = [
     "open_path_in_os",
     "resolve_runtime_paths",
     "run_self_check",
+    "normalize_app_settings",
     "sanitize_ui_pref",
+    "save_app_settings",
     "save_file_dialog",
     "save_network_policy",
     "save_ui_pref",

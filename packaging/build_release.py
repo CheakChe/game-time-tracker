@@ -187,6 +187,9 @@ def main(argv: list[str] | None = None) -> int:
 
     env = os.environ.copy()
     env["GTT_VERSION_FILE"] = str(version_file)
+    src_path = str(ROOT_DIR / "src")
+    prev_pypath = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{prev_pypath}" if prev_pypath else src_path
 
     cmd = [
         sys.executable,

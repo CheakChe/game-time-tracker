@@ -21,6 +21,8 @@ from launcher.runtime import boot_log
 from library.manager import GameLibraryManager
 from library.models import GameMeta
 from tracker.capture import IS_WINDOWS, ScreenAnalyzer, WindowsSystemProbe
+from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
+from tracker.input_patterns import sleep_with_toggle_poll
 from tracker.engine import GameTimeTracker
 from tracker.models import GameProfile
 from tracker.state import GameState, state_str
@@ -61,9 +63,29 @@ def build_live_session_payload(
 ) -> Dict[str, Any]:
     """Формирует JSON-словарь живой сессии для раздела «Текущая сессия»."""
     acc = tr.accumulator if tr is not None else None
-    sec_map = dict(acc.seconds) if acc is not None else {}
+    snap = acc.snapshot() if (acc is not None and hasattr(acc, "snapshot")) else None
+    if snap is not None:
+        sec_map = snap["seconds"]
+        timeline_list = snap["timeline"]
+        started_at = snap["started_at"]
+        deaths_count = snap["deaths"]
+        death_events_tail = snap["death_events"][-10:]
+    elif acc is not None:
+        sec_map = dict(acc.seconds)
+        timeline_list = list(acc.timeline)
+        started_at = acc.started_at
+        deaths_count = int(acc.deaths)
+        death_events_tail = list(acc.death_events[-10:])
+    else:
+        sec_map = {}
+        timeline_list = []
+        started_at = ""
+        deaths_count = 0
+        death_events_tail = []
+
     open_dt = 0.0
     open_state = ""
+    open_start_iso = ""
     if (
         tr is not None
         and tr._interval_state not in (None, GameState.NOT_RUNNING)
@@ -71,41 +93,57 @@ def build_live_session_payload(
     ):
         open_dt = max(0.0, now_mono - tr._interval_start_mono)
         open_state = state_str(tr._interval_state)
-        if open_state:
-            sec_map[open_state] = sec_map.get(open_state, 0.0) + open_dt
+        open_start_iso = str(getattr(tr, "_interval_start_iso", "") or "")
+        # acc.seconds уже обновляется на каждом тике через tr.accumulator.add(st, dt);
+        # не прибавляем open_dt повторно, чтобы не удваивать длительность открытого интервала.
 
     launched_s = sum(v for k, v in sec_map.items() if k != GameState.NOT_RUNNING.value)
     focused_s = sum(
         v for k, v in sec_map.items()
         if k not in (GameState.NOT_RUNNING.value, GameState.UNFOCUSED.value)
     )
-    cs_play_set = {cs["name"] for cs in (prof.custom_states or []) if cs.get("count_as_play")}
+    cs_play_set = {
+        str(cs.get("name") or "").strip().lower()
+        for cs in (prof.custom_states or [])
+        if cs.get("count_as_play") and str(cs.get("name") or "").strip()
+    }
     real_s = sec_map.get(GameState.GAMEPLAY.value, 0.0)
     if prof.count_inventory_as_play:
         real_s += sec_map.get(GameState.INVENTORY.value, 0.0)
     if prof.count_cutscenes_as_play:
         real_s += sec_map.get(GameState.CUTSCENE.value, 0.0)
-    for cname in cs_play_set:
-        real_s += sec_map.get(cname, 0.0)
+    if cs_play_set:
+        for st_k, sec_v in sec_map.items():
+            if st_k.lower() in cs_play_set:
+                real_s += sec_v
 
     raw_segs: List[Dict[str, Any]] = []
-    if acc is not None:
-        for iv in acc.timeline:
-            st_iv = str(iv.get("state") or "")
-            d_iv = float(iv.get("duration_sec") or 0.0)
-            if st_iv and st_iv != GameState.NOT_RUNNING.value and d_iv > 0:
-                if raw_segs and raw_segs[-1]["state"] == st_iv:
-                    raw_segs[-1]["duration_sec"] += d_iv
-                else:
-                    raw_segs.append({"state": st_iv, "duration_sec": d_iv})
-    if open_state and open_dt > 0:
+    last_iv_is_open = bool(
+        timeline_list
+        and open_state
+        and open_start_iso
+        and str(timeline_list[-1].get("state") or "") == open_state
+        and str(timeline_list[-1].get("start") or "") == open_start_iso
+    )
+    last_idx = len(timeline_list) - 1
+    for idx_iv, iv in enumerate(timeline_list):
+        st_iv = str(iv.get("state") or "")
+        d_iv = float(iv.get("duration_sec") or 0.0)
+        if last_iv_is_open and idx_iv == last_idx:
+            d_iv = max(d_iv, open_dt)
+        if st_iv and st_iv != GameState.NOT_RUNNING.value and d_iv > 0:
+            if raw_segs and raw_segs[-1]["state"] == st_iv:
+                raw_segs[-1]["duration_sec"] += d_iv
+            else:
+                raw_segs.append({"state": st_iv, "duration_sec": d_iv})
+    if (not last_iv_is_open) and open_state and open_dt > 0:
         if raw_segs and raw_segs[-1]["state"] == open_state:
             raw_segs[-1]["duration_sec"] += open_dt
         else:
             raw_segs.append({"state": open_state, "duration_sec": open_dt})
 
-    tot_seg = sum(s["duration_sec"] for s in raw_segs) or 1.0
     tail = raw_segs[-100:]
+    tot_seg = sum(s["duration_sec"] for s in tail) or 1.0
     live_segs: List[Dict[str, Any]] = []
     pct_acc = 0.0
     for idx_s, s in enumerate(tail):
@@ -116,7 +154,7 @@ def build_live_session_payload(
             pct_acc += pv
         live_segs.append({"state": s["state"], "duration_sec": round(s["duration_sec"], 1), "pct": pv})
 
-    recent_ivs = list(acc.timeline[-12:]) if acc is not None else []
+    recent_ivs = list(timeline_list[-12:])
     recent_ivs.reverse()
     return {
         "slug": meta.slug,
@@ -125,13 +163,13 @@ def build_live_session_payload(
         "session_id": tr.jsonl_logger.session_id if tr is not None else "",
         "is_running": is_run,
         "state": st_str,
-        "started_at": acc.started_at if acc is not None else "",
+        "started_at": started_at,
         "launched_sec": round(launched_s, 1),
         "focused_sec": round(focused_s, 1),
         "real_play_sec": round(real_s, 1),
         "efficiency_pct": round(real_s / launched_s * 100.0, 1) if launched_s > 0 else 0.0,
-        "deaths": int(acc.deaths) if acc is not None else 0,
-        "death_events": list(acc.death_events[-10:]) if acc is not None else [],
+        "deaths": deaths_count,
+        "death_events": death_events_tail,
         "breakdown_sec": {
             k: round(v, 1) for k, v in sec_map.items()
             if v > 0.1 and k != GameState.NOT_RUNNING.value
@@ -139,6 +177,9 @@ def build_live_session_payload(
         "segments": live_segs,
         "recent_intervals": recent_ivs,
         "current_interval_sec": round(open_dt, 1),
+        "activity_mode": str(getattr(tr, "current_activity", "unknown") or "unknown") if tr is not None else "unknown",
+        "activity_label": str(getattr(tr, "current_activity_label", "") or "") if tr is not None else "",
+        "signal_source": str(getattr(tr, "last_signal_source", "") or "") if tr is not None else "",
         "custom_states": list(prof.custom_states or []),
     }
 
@@ -237,14 +278,21 @@ class TrackingController:
         self._worker_thread.start()
         return True, "Трекинг запущен."
 
+    def is_worker_alive(self) -> bool:
+        """Возвращает True, если фоновый поток трекинга ещё не завершился."""
+        return bool(self._worker_thread is not None and self._worker_thread.is_alive())
+
     def stop(self) -> Tuple[bool, str]:
         """Останавливает фоновый поток трекинга и дожидается сохранения данных."""
-        if not self.running:
+        if not self.running and not self.is_worker_alive():
             return True, "Трекинг остановлен."
         self.shutdown()
-        self.running = False
-        self.auto_started = False
-        self.auto_seen_any_game = False
+        if self.is_worker_alive():
+            return False, "Рабочий поток трекинга ещё завершает сохранение данных — повторите попытку через пару секунд."
+        with self._lock:
+            self.running = False
+            self.auto_started = False
+            self.auto_seen_any_game = False
         self._on_history_changed()
         return True, "Трекинг остановлен, данные сохранены."
 
@@ -292,14 +340,15 @@ class TrackingController:
                 now_m = time.monotonic()
                 if self.games_dirty or (now_m - last_lib_refresh) >= 10.0:
                     dedup_cached: Dict[str, GameProfile] = {}
-                    seen_procs: Set[str] = set()
+                    seen_proc_keys: Set[Tuple[str, str]] = set()
                     for m, p in self._lib.list_games():
                         if not p.enabled:
                             continue
-                        pk = p.process_name.lower()
-                        if pk in seen_procs:
+                        wf = str(getattr(p, "window_title_filter", "") or "").strip().lower()
+                        pk = (p.process_name.lower(), wf)
+                        if pk in seen_proc_keys:
                             continue
-                        seen_procs.add(pk)
+                        seen_proc_keys.add(pk)
                         dedup_cached[m.slug] = p
                     cached_games = dedup_cached
                     self.games_dirty = False
@@ -311,10 +360,31 @@ class TrackingController:
                 self._last_procs_ts = now_m
                 fg_low = (fg_proc or "").lower()
 
-                running_slugs = {
-                    sl for sl, prof in cached_games.items()
-                    if prof.process_name.lower() in running_procs or prof.process_name.lower() == fg_low
-                }
+                with self._lock:
+                    existing_tracker_slugs = set(self.trackers.keys())
+
+                fg_title_cache: Optional[str] = None
+
+                def _get_fg_title() -> str:
+                    nonlocal fg_title_cache
+                    if fg_title_cache is None:
+                        win_meta = (
+                            probe.get_foreground_window_meta()
+                            if hasattr(probe, "get_foreground_window_meta")
+                            else {}
+                        )
+                        fg_title_cache = str(win_meta.get("title") or "") if isinstance(win_meta, dict) else ""
+                    return fg_title_cache
+
+                running_slugs: Set[str] = set()
+                for sl, prof in cached_games.items():
+                    if not any(p in running_procs or p == fg_low for p in prof.all_process_names()):
+                        continue
+                    has_title_filter = bool(str(getattr(prof, "window_title_filter", "") or "").strip())
+                    if has_title_filter and sl not in existing_tracker_slugs:
+                        if not prof.matches_window(fg_proc, _get_fg_title()):
+                            continue
+                    running_slugs.add(sl)
 
                 if running_slugs and screen is None:
                     screen = ScreenAnalyzer(debug=self.debug_enabled, log_callback=self._push_log)
@@ -324,11 +394,11 @@ class TrackingController:
                         self._push_log(f"[!] WinRT OCR: {screen._ocr_error}")
 
                 removed_any = False
+                removed_trackers: List[GameTimeTracker] = []
                 with self._lock:
                     for sl in list(self.trackers.keys()):
                         if sl not in cached_games:
-                            old_tr = self.trackers.pop(sl)
-                            old_tr.finalize()
+                            removed_trackers.append(self.trackers.pop(sl))
                             last_tick_mono.pop(sl, None)
                             last_states.pop(sl, None)
                             removed_any = True
@@ -339,7 +409,7 @@ class TrackingController:
                             is_fresh = (
                                 self.auto_started
                                 or (seen_any_tick and sl not in prev_running_slugs)
-                                or is_process_freshly_started(prof.process_name, max_age_sec=fresh_age)
+                                or any(is_process_freshly_started(pn, max_age_sec=fresh_age) for pn in prof.all_process_names())
                             )
                             self.trackers[sl] = GameTimeTracker(
                                 copy.deepcopy(prof),
@@ -348,9 +418,16 @@ class TrackingController:
                                 probe=probe,
                                 screen=screen,
                                 fresh_launch=is_fresh,
+                                session_log_path=self._lib.game_dir(sl) / SESSION_DEBUG_LOG_FILENAME,
                             )
                             last_tick_mono[sl] = now_m
                     active_items = list(self.trackers.items())
+
+                for old_tr in removed_trackers:
+                    try:
+                        old_tr.finalize()
+                    except Exception as e:
+                        boot_log(f"[TRACKER] finalize error for {old_tr.profile.process_name}: {e}")
 
                 if active_items:
                     monitors_named = probe.get_monitors_with_names()
@@ -372,6 +449,7 @@ class TrackingController:
                         dt = max(0.0, min(5.0, tick_now - last_tick_mono.get(sl, tick_now)))
                         last_tick_mono[sl] = tick_now
                         tr.accumulator.add(st, dt)
+                        tr.accumulator.add_activity(getattr(tr, "current_activity", "unknown"), dt)
 
                         if last_states.get(sl) != st:
                             last_states[sl] = st
@@ -421,10 +499,20 @@ class TrackingController:
                         for tr in self.trackers.values()
                         if tr.is_fast_probe_active
                     ]
+                    toggle_tokens_list: List[str] = []
+                    for tr in self.trackers.values():
+                        if hasattr(tr, "active_toggle_tokens"):
+                            for tok in tr.active_toggle_tokens():
+                                if tok not in toggle_tokens_list:
+                                    toggle_tokens_list.append(tok)
                 seen_any_tick = True
                 prev_running_slugs = set(running_slugs)
                 sleep_sec = min(probe_intervals) if probe_intervals else 1.0
-                await asyncio.sleep(max(0.1, min(1.0, sleep_sec)))
+                await sleep_with_toggle_poll(
+                    probe,
+                    max(0.1, min(1.0, sleep_sec)),
+                    tuple(toggle_tokens_list),
+                )
         finally:
             with self._lock:
                 to_fin = list(self.trackers.values())

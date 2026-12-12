@@ -6,7 +6,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from .models import normalize_custom_states
-from .state import GameState
+from .state import GameState, state_str
 
 __all__ = [
     "StateDebouncer",
@@ -28,6 +28,11 @@ class StateDebouncer:
         self._candidate: Optional[GameState] = None
         self._has_candidate: bool = False
         self._count: int = 0
+
+    @property
+    def has_pending(self) -> bool:
+        """True, пока в дебаунсере есть неподтверждённый кандидат состояния."""
+        return self._has_candidate
 
     def reset(self, value: Optional[GameState]) -> None:
         self.current = value
@@ -184,54 +189,108 @@ class TextStateClassifier:
                 return True
         return False
 
-    def classify_with_match(self, ocr_text: str) -> Tuple[Optional[GameState | str], Optional[str]]:
-        norm = self._normalize(ocr_text)
-        if not norm:
-            return None, None
-        clean = self._strip_punct(norm)
-
-        scores: Dict[GameState | str, int] = {}
-        matched_terms: Dict[GameState | str, List[str]] = {}
+    def _evaluate_candidates(
+        self, norm: str, clean: str
+    ) -> Tuple[List[GameState | str], Dict[GameState | str, Dict[str, object]]]:
         inv_idx = self.PRIORITY.index(GameState.INVENTORY)
         order: List[GameState | str] = (
             list(self.PRIORITY[:inv_idx])
             + [cs["name"] for cs in self.custom_states]
             + list(self.PRIORITY[inv_idx:])
         )
+        details: Dict[GameState | str, Dict[str, object]] = {}
 
         for state in self.PRIORITY:
             if state == GameState.DEATH and not self.death_enabled:
                 continue
             rules = self.keywords.get(state.value, {})
-            strong_matches = []
+            strong_matches: List[str] = []
             for kw in rules.get("strong", []):
                 if self._contains_phrase_cached(norm, clean, kw):
                     strong_matches.append(kw)
                 elif state == GameState.DEATH and self._fuzzy_contains_death_phrase(norm, kw):
                     strong_matches.append(f"{kw}~")
             weak_matches = [kw for kw in rules.get("weak", []) if self._contains_phrase_cached(norm, clean, kw)]
-
             score = len(strong_matches) * 3 + len(weak_matches)
-            if score >= 2:
-                scores[state] = score
-                matched_terms[state] = strong_matches + weak_matches
+            if strong_matches or weak_matches:
+                details[state] = {
+                    "score": score,
+                    "strong": strong_matches,
+                    "weak": weak_matches,
+                }
 
         for cs in self.custom_states:
             strong_matches = [kw for kw in cs.get("strong", []) if self._contains_phrase_cached(norm, clean, kw)]
             weak_matches = [kw for kw in cs.get("weak", []) if self._contains_phrase_cached(norm, clean, kw)]
             score = len(strong_matches) * 3 + len(weak_matches)
-            if score >= 2:
-                cname = cs["name"]
-                scores[cname] = score
-                matched_terms[cname] = strong_matches + weak_matches
+            if strong_matches or weak_matches:
+                details[cs["name"]] = {
+                    "score": score,
+                    "strong": strong_matches,
+                    "weak": weak_matches,
+                }
+        return order, details
 
-        if not scores:
+    def classify_with_match(self, ocr_text: str) -> Tuple[Optional[GameState | str], Optional[str]]:
+        norm = self._normalize(ocr_text)
+        if not norm:
             return None, None
+        clean = self._strip_punct(norm)
+        order, details = self._evaluate_candidates(norm, clean)
+        eligible = {s: int(info["score"]) for s, info in details.items() if int(info["score"]) >= 2}
+        if not eligible:
+            return None, None
+        best_state = max(order, key=lambda s: eligible.get(s, -1))
+        if eligible.get(best_state, 0) < 2:
+            return None, None
+        info = details[best_state]
+        terms = list(info["strong"]) + list(info["weak"])
+        return best_state, ", ".join(terms[:3])
 
-        best_state = max(order, key=lambda s: scores.get(s, -1))
-        if scores.get(best_state, 0) < 2:
-            return None, None
-        return best_state, ", ".join(matched_terms.get(best_state, [])[:3])
+    def classify_text_diagnostic(self, ocr_text: str) -> Dict[str, object]:
+        """Подробная диагностика для песочницы OCR-профиля: совпавшие strong/weak и все кандидаты."""
+        norm = self._normalize(ocr_text)
+        if not norm:
+            return {
+                "state": None,
+                "score": 0,
+                "matched_strong": [],
+                "matched_weak": [],
+                "candidates": [],
+                "normalized_text": "",
+            }
+        clean = self._strip_punct(norm)
+        order, details = self._evaluate_candidates(norm, clean)
+        eligible = {s: int(info["score"]) for s, info in details.items() if int(info["score"]) >= 2}
+        best_state: Optional[GameState | str] = None
+        if eligible:
+            cand = max(order, key=lambda s: eligible.get(s, -1))
+            if eligible.get(cand, 0) >= 2:
+                best_state = cand
+
+        candidates = []
+        for s in order:
+            if s not in details:
+                continue
+            info = details[s]
+            candidates.append({
+                "state": state_str(s),
+                "score": int(info["score"]),
+                "matched": int(info["score"]) >= 2,
+                "strong": list(info["strong"]),
+                "weak": list(info["weak"]),
+            })
+        candidates.sort(key=lambda c: (-int(c["score"]), c["state"]))
+
+        best_info = details.get(best_state) if best_state is not None else None
+        return {
+            "state": state_str(best_state) if best_state is not None else None,
+            "score": int(best_info["score"]) if best_info else 0,
+            "matched_strong": list(best_info["strong"]) if best_info else [],
+            "matched_weak": list(best_info["weak"]) if best_info else [],
+            "candidates": candidates,
+            "normalized_text": norm,
+        }
 
     def classify(self, ocr_text: str) -> Optional[GameState]:
         state, _ = self.classify_with_match(ocr_text)

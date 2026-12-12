@@ -14,8 +14,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
-from tracker.io_utils import atomic_write_bytes, atomic_write_json, iter_jsonl_records
+from tracker.io_utils import (
+    atomic_write_bytes,
+    has_symlink_in_path,
+    is_unc_or_control_path,
+    loads_json_bounded,
+    read_bytes_bounded,
+    read_json_file_bounded,
+)
 
+from .backup_merge import (
+    BACKUP_MAX_ENTRY_BYTES,
+    _sanitize_imported_game_file_bytes,
+    merge_achievements_bytes,
+    merge_annotations_bytes,
+    merge_portable_app_config_bytes,
+    merge_preserved_secrets_into_config_bytes,
+    merge_timeline_bytes,
+    sanitize_app_config_bytes_for_backup,
+)
 from .models import validate_slug
 
 __all__ = [
@@ -30,6 +47,7 @@ __all__ = [
     "sha256_bytes",
     "sanitize_app_config_bytes_for_backup",
     "merge_preserved_secrets_into_config_bytes",
+    "merge_portable_app_config_bytes",
     "validate_backup_arcname",
     "collect_backup_files",
     "get_backup_stats",
@@ -48,69 +66,15 @@ BACKUP_GAME_FILES = ("meta.json", "profile.json", "annotations.json", "achieveme
 STORE_ONLY_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"})
 
 BACKUP_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024              # 512 МиБ
-BACKUP_MAX_ENTRY_BYTES = 64 * 1024 * 1024                 # 64 МиБ на один файл
 BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 ГиБ суммарно
 BACKUP_MAX_ENTRIES = 10000
 
 _ASSET_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
-_CONFIG_SECRET_KEYS = ("ra_api_key", "cloud_token", "access_token", "refresh_token", "api_key")
+_BACKUP_ALLOWED_ASSET_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".ico"})
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
-    """Очищает чувствительные API-ключи и токены из app_config.json перед упаковкой в .zip."""
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return raw
-    if not isinstance(doc, dict):
-        return raw
-    net = doc.get("network")
-    if not isinstance(net, dict):
-        return raw
-    changed = False
-    net_copy = dict(net)
-    for secret_key in _CONFIG_SECRET_KEYS:
-        if secret_key in net_copy and net_copy[secret_key]:
-            net_copy[secret_key] = ""
-            changed = True
-    if not changed:
-        return raw
-    out = dict(doc)
-    out["network"] = net_copy
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
-
-
-def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
-    """Сохраняет локальные API-ключи при восстановлении app_config.json, если в бэкапе они пусты."""
-    if not existing_config_path.is_file():
-        return incoming_bytes
-    try:
-        existing = json.loads(existing_config_path.read_text(encoding="utf-8"))
-        incoming = json.loads(incoming_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return incoming_bytes
-    if not isinstance(existing, dict) or not isinstance(incoming, dict):
-        return incoming_bytes
-    ex_net = existing.get("network")
-    if not isinstance(ex_net, dict):
-        return incoming_bytes
-    inc_net = dict(incoming.get("network") or {}) if isinstance(incoming.get("network"), dict) else {}
-    changed = False
-    for secret_key in _CONFIG_SECRET_KEYS:
-        ex_val = str(ex_net.get(secret_key) or "").strip()
-        inc_val = str(inc_net.get(secret_key) or "").strip()
-        if ex_val and not inc_val:
-            inc_net[secret_key] = ex_val
-            changed = True
-    if not changed:
-        return incoming_bytes
-    out = dict(incoming)
-    out["network"] = inc_net
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
 
 
 def _ensure_within_root(target: Path, root: Path) -> Path:
@@ -143,6 +107,8 @@ def validate_backup_arcname(arcname: str) -> Optional[Tuple[str, Optional[str], 
         fname = parts[3]
         if not _ASSET_NAME_RE.fullmatch(fname):
             return None
+        if Path(fname).suffix.lower() not in _BACKUP_ALLOWED_ASSET_EXTS:
+            return None
         return ("asset", slug, fname)
     return None
 
@@ -156,12 +122,12 @@ def collect_backup_files(
     entries: List[Tuple[str, Path]] = []
     games_summary: List[Dict] = []
 
-    if app_config_path.is_file():
+    if app_config_path.is_file() and not app_config_path.is_symlink():
         entries.append(("app_config.json", app_config_path))
 
-    if games_dir.is_dir():
+    if games_dir.is_dir() and not games_dir.is_symlink():
         for child in sorted(games_dir.iterdir(), key=lambda x: x.name.lower()):
-            if not child.is_dir():
+            if child.is_symlink() or not child.is_dir():
                 continue
             try:
                 slug = validate_slug(child.name)
@@ -171,26 +137,46 @@ def collect_backup_files(
             meta_path = child / "meta.json"
             title = slug
             custom_cover = False
+            custom_icon = False
+            hero_rel = ""
+            icon_rel = ""
             if meta_path.is_file():
                 try:
-                    mdata = json.loads(meta_path.read_text(encoding="utf-8"))
+                    mdata = read_json_file_bounded(meta_path, max_bytes=2 * 1024 * 1024)
                     if isinstance(mdata, dict):
                         title = str(mdata.get("title") or slug)
                         custom_cover = bool(mdata.get("custom_cover", False))
-                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                        custom_icon = bool(mdata.get("custom_icon", False))
+                        hero_rel = str(mdata.get("hero_image") or "").strip().replace("\\", "/")
+                        icon_rel = str(mdata.get("icon_image") or "").strip().replace("\\", "/")
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
                     pass
 
             game_added = False
             for fname in BACKUP_GAME_FILES:
                 fpath = child / fname
-                if fpath.is_file():
+                if fpath.is_file() and not fpath.is_symlink():
                     entries.append((f"games/{slug}/{fname}", fpath))
                     game_added = True
 
             assets_dir = child / "assets"
-            if (include_all_covers or custom_cover) and assets_dir.is_dir():
+            if (include_all_covers or custom_cover or custom_icon) and assets_dir.is_dir() and not assets_dir.is_symlink():
+                allowed_custom_names: Optional[set[str]] = None
+                if not include_all_covers:
+                    allowed_custom_names = set()
+                    if custom_cover and hero_rel.startswith("assets/"):
+                        allowed_custom_names.add(hero_rel.split("/", 1)[1])
+                    if custom_icon and icon_rel.startswith("assets/"):
+                        allowed_custom_names.add(icon_rel.split("/", 1)[1])
                 for af in sorted(assets_dir.iterdir(), key=lambda x: x.name.lower()):
-                    if af.is_file() and _ASSET_NAME_RE.fullmatch(af.name):
+                    if (
+                        af.is_file()
+                        and not af.is_symlink()
+                        and _ASSET_NAME_RE.fullmatch(af.name)
+                        and af.suffix.lower() in _BACKUP_ALLOWED_ASSET_EXTS
+                    ):
+                        if allowed_custom_names is not None and allowed_custom_names and af.name not in allowed_custom_names:
+                            continue
                         entries.append((f"games/{slug}/assets/{af.name}", af))
                         game_added = True
 
@@ -232,7 +218,11 @@ def export_backup_zip(
     include_all_covers: bool = False,
 ) -> Dict:
     """Создаёт атомарный .zip-бэкап библиотеки и настроек с manifest.json, SHA-256 и fsync()."""
+    if is_unc_or_control_path(str(dest_path or "")):
+        return {"ok": False, "message": "Недопустимый путь для сохранения бэкапа (сетевые UNC-пути запрещены)."}
     dest = Path(dest_path)
+    if has_symlink_in_path(dest):
+        return {"ok": False, "message": "Символические ссылки не поддерживаются в пути сохранения бэкапа."}
     dest.parent.mkdir(parents=True, exist_ok=True)
     entries, games_summary = collect_backup_files(
         games_dir,
@@ -247,7 +237,7 @@ def export_backup_zip(
         with tmp_path.open("wb") as raw_fh:
             with zipfile.ZipFile(raw_fh, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
                 for arcname, fpath in entries:
-                    data = fpath.read_bytes()
+                    data = read_bytes_bounded(fpath, max_bytes=BACKUP_MAX_ENTRY_BYTES)
                     if arcname == "app_config.json":
                         data = sanitize_app_config_bytes_for_backup(data)
                     raw_bytes += len(data)
@@ -256,8 +246,9 @@ def export_backup_zip(
                     zi = zipfile.ZipInfo(arcname)
                     try:
                         st = fpath.stat()
-                        zi.date_time = time.localtime(st.st_mtime)[:6]
-                    except OSError:
+                        tm = time.localtime(st.st_mtime)[:6]
+                        zi.date_time = tm if tm[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                    except (OSError, ValueError):
                         pass
                     zi.compress_type = comp
                     zf.writestr(zi, data)
@@ -329,7 +320,12 @@ def inspect_backup_zip(
     max_entries: int = BACKUP_MAX_ENTRIES,
 ) -> Dict:
     """Проверяет целостность .zip-бэкапа, размеры, отсутствие дубликатов, manifest.json, пути и SHA-256."""
-    src = Path(src_path)
+    raw_src = str(src_path or "").strip()
+    if is_unc_or_control_path(raw_src):
+        return {"ok": False, "message": "Недопустимый путь к файлу бэкапа (сетевые UNC-пути запрещены)."}
+    src = Path(raw_src)
+    if has_symlink_in_path(src):
+        return {"ok": False, "message": "Символические ссылки не поддерживаются для файла бэкапа."}
     if not src.is_file():
         return {"ok": False, "message": "Файл бэкапа не найден."}
     archive_size = src.stat().st_size
@@ -364,7 +360,7 @@ def inspect_backup_zip(
                 return {"ok": False, "message": "В архиве отсутствует manifest.json — это не бэкап Game Time Tracker."}
             try:
                 manifest_raw = read_zip_member_bounded(zf, "manifest.json", min(max_entry_bytes, 16 * 1024 * 1024))
-                manifest = json.loads(manifest_raw.decode("utf-8"))
+                manifest = loads_json_bounded(manifest_raw.decode("utf-8"), max_bytes=16 * 1024 * 1024, max_depth=16)
             except ValueError as ve:
                 return {"ok": False, "message": str(ve)}
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -423,191 +419,6 @@ def inspect_backup_zip(
         return {"ok": False, "message": f"Ошибка чтения бэкапа: {e}"}
 
 
-def merge_timeline_bytes(local_path: Path, incoming_bytes: bytes) -> int:
-    """Объединяет две timeline.jsonl с дедупликацией записей и сортировкой по времени."""
-    def _parse_incoming(raw: bytes) -> List[Dict]:
-        out: List[Dict] = []
-        for line in raw.decode("utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict):
-                    out.append(obj)
-            except json.JSONDecodeError:
-                continue
-        return out
-
-    def _rec_key(obj: Dict) -> str:
-        rtype = str(obj.get("type") or "")
-        if rtype == "interval" and obj.get("start") and obj.get("end"):
-            return json.dumps(
-                [
-                    "interval",
-                    str(obj.get("start") or ""),
-                    str(obj.get("end") or ""),
-                    str(obj.get("state") or ""),
-                    str(obj.get("proc") or obj.get("process") or ""),
-                ],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-        return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-    def _sort_key(obj: Dict) -> str:
-        return str(obj.get("start") or obj.get("at") or obj.get("ts") or obj.get("time") or obj.get("end") or "")
-
-    local_recs = list(iter_jsonl_records(local_path)) if local_path.is_file() else []
-    incoming_recs = _parse_incoming(incoming_bytes)
-
-    seen: Dict[str, Dict] = {}
-    for rec in local_recs:
-        seen[_rec_key(rec)] = rec
-    added = 0
-    for rec in incoming_recs:
-        k = _rec_key(rec)
-        if k not in seen:
-            seen[k] = rec
-            added += 1
-
-    if added > 0 or not local_path.is_file():
-        merged = sorted(seen.values(), key=_sort_key)
-        payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in merged) + ("\n" if merged else "")).encode("utf-8")
-        atomic_write_bytes(local_path, payload)
-    return added
-
-
-def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
-    """Объединяет annotations.json по id (без потери существующих локальных меток)."""
-    def _parse_list(raw: bytes) -> List[Dict]:
-        try:
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            if isinstance(data, list):
-                return [x for x in data if isinstance(x, dict)]
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
-        return []
-
-    def _ann_key(item: Dict) -> str:
-        aid = str(item.get("id") or "").strip()
-        if aid:
-            return f"id:{aid}"
-        return json.dumps(
-            [str(item.get("label") or ""), str(item.get("start") or ""), str(item.get("end") or "")],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-
-    local_list = _parse_list(local_path.read_bytes()) if local_path.is_file() else []
-    incoming_list = _parse_list(incoming_bytes)
-
-    existing_keys = {_ann_key(x) for x in local_list}
-    added = 0
-    for item in incoming_list:
-        k = _ann_key(item)
-        if k not in existing_keys:
-            local_list.append(item)
-            existing_keys.add(k)
-            added += 1
-
-    if added > 0 or not local_path.is_file():
-        atomic_write_json(local_path, local_list)
-    return added
-
-
-def merge_achievements_bytes(local_path: Path, incoming_bytes: bytes) -> int:
-    """Умно объединяет achievements.json по id/name без потери ручного прогресса, заметок и кастомных ачивок."""
-    def _parse_doc(raw: bytes) -> Optional[Dict]:
-        try:
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            if isinstance(data, dict):
-                return data
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
-        return None
-
-    incoming_doc = _parse_doc(incoming_bytes)
-    if incoming_doc is None:
-        return 0
-    incoming_items = [x for x in (incoming_doc.get("items") or []) if isinstance(x, dict)]
-
-    if not local_path.is_file():
-        atomic_write_bytes(local_path, incoming_bytes)
-        return len(incoming_items)
-
-    local_doc = _parse_doc(local_path.read_bytes())
-    if local_doc is None:
-        atomic_write_bytes(local_path, incoming_bytes)
-        return len(incoming_items)
-
-    local_items = [dict(x) for x in (local_doc.get("items") or []) if isinstance(x, dict)]
-    by_id: Dict[str, Dict] = {}
-    by_name: Dict[str, Dict] = {}
-    for it in local_items:
-        iid = str(it.get("id") or "").strip().lower()
-        nm = str(it.get("name") or "").strip().lower()
-        if iid:
-            by_id[iid] = it
-        if nm:
-            by_name[nm] = it
-
-    added = 0
-    changed = False
-
-    # Метаданные каталога: дополняем, если локально пусты
-    for hdr_key in ("source_mode", "source_ref", "active_source", "active_source_label", "synced_at", "note"):
-        if not local_doc.get(hdr_key) and incoming_doc.get(hdr_key):
-            local_doc[hdr_key] = incoming_doc[hdr_key]
-            changed = True
-
-    for inc in incoming_items:
-        iid = str(inc.get("id") or "").strip().lower()
-        nm = str(inc.get("name") or "").strip().lower()
-        loc = (by_id.get(iid) if iid else None) or (by_name.get(nm) if nm else None)
-        if loc is None:
-            new_item = dict(inc)
-            local_items.append(new_item)
-            if iid:
-                by_id[iid] = new_item
-            if nm:
-                by_name[nm] = new_item
-            added += 1
-            changed = True
-            continue
-
-        # Объединяем прогресс и пользовательские поля
-        for flag in ("manual_unlocked", "auto_unlocked", "unlocked", "custom", "imported"):
-            if inc.get(flag) and not loc.get(flag):
-                loc[flag] = True
-                changed = True
-        if loc.get("manual_unlocked") or loc.get("auto_unlocked"):
-            if not loc.get("unlocked"):
-                loc["unlocked"] = True
-                changed = True
-
-        if not loc.get("unlocked_at") and inc.get("unlocked_at") and loc.get("unlocked"):
-            loc["unlocked_at"] = inc["unlocked_at"]
-            changed = True
-
-        inc_cur = inc.get("progress_current")
-        loc_cur = loc.get("progress_current")
-        if isinstance(inc_cur, (int, float)):
-            if not isinstance(loc_cur, (int, float)) or inc_cur > loc_cur:
-                loc["progress_current"] = inc_cur
-                changed = True
-
-        for meta_key in ("progress_target", "ach_type", "confidence", "user_note", "icon_local"):
-            if not loc.get(meta_key) and inc.get(meta_key):
-                loc[meta_key] = inc[meta_key]
-                changed = True
-
-    if changed:
-        local_doc["items"] = local_items
-        atomic_write_json(local_path, local_doc)
-    return added
-
-
 def _iter_validated_backup_members(
     zf: zipfile.ZipFile,
     *,
@@ -635,6 +446,7 @@ def import_backup_zip(
     src_path: Path,
     mode: str = "merge",
     *,
+    apply_app_config: bool = False,
     export_fn: Optional[Callable[..., Dict]] = None,
     max_archive_bytes: int = BACKUP_MAX_ARCHIVE_BYTES,
     max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES,
@@ -662,9 +474,15 @@ def import_backup_zip(
             safety_path = base_dir / "backup_before_restore.zip"
             try:
                 if export_fn is not None:
-                    export_fn(safety_path, include_all_covers=False)
+                    safety_res = export_fn(safety_path, include_all_covers=False)
                 else:
-                    export_backup_zip(games_dir, app_config_path, safety_path, include_all_covers=False)
+                    safety_res = export_backup_zip(games_dir, app_config_path, safety_path, include_all_covers=False)
+                if isinstance(safety_res, dict) and not safety_res.get("ok"):
+                    reason = str(safety_res.get("message") or safety_res.get("error") or "ошибка экспорта")
+                    return {
+                        "ok": False,
+                        "message": f"Не удалось создать страховочную копию перед заменой ({reason}). Текущие данные не изменены.",
+                    }
                 if not safety_path.is_file() or safety_path.stat().st_size == 0:
                     return {
                         "ok": False,
@@ -685,6 +503,8 @@ def import_backup_zip(
     achievements_added = 0
     config_restored = False
 
+
+
     with zipfile.ZipFile(Path(src_path), mode="r") as zf:
         members = _iter_validated_backup_members(
             zf,
@@ -697,6 +517,7 @@ def import_backup_zip(
             rollback_dir = base_dir / f".games_rollback_{uuid.uuid4().hex[:8]}"
             config_bytes: Optional[bytes] = None
             seen_slugs = set()
+            rollback_failed = False
             try:
                 stage_dir.mkdir(parents=True, exist_ok=True)
                 for kind, slug, fname, raw in members:
@@ -704,7 +525,8 @@ def import_backup_zip(
                         config_bytes = raw
                     elif kind == "game_file" and slug:
                         target = _ensure_within_root(stage_dir / slug / fname, stage_dir)
-                        atomic_write_bytes(target, raw)
+                        payload = _sanitize_imported_game_file_bytes(fname, raw, max_entry_bytes=max_entry_bytes)
+                        atomic_write_bytes(target, payload)
                         seen_slugs.add(slug)
                     elif kind == "asset" and slug:
                         target = _ensure_within_root(stage_dir / slug / "assets" / fname, stage_dir)
@@ -723,18 +545,28 @@ def import_backup_zip(
                         try:
                             os.replace(rollback_dir, games_dir)
                         except OSError:
-                            pass
+                            rollback_failed = True
                     raise
                 if moved_old and rollback_dir.exists():
                     shutil.rmtree(rollback_dir, ignore_errors=True)
                 if config_bytes is not None:
-                    merged_cfg = merge_preserved_secrets_into_config_bytes(app_config_path, config_bytes)
+                    safe_cfg = sanitize_app_config_bytes_for_backup(config_bytes)
+                    merged_cfg = merge_preserved_secrets_into_config_bytes(app_config_path, safe_cfg)
                     atomic_write_bytes(app_config_path, merged_cfg)
                     config_restored = True
                 games_replaced = len(seen_slugs)
             except Exception as e:
                 if stage_dir.exists():
                     shutil.rmtree(stage_dir, ignore_errors=True)
+                if rollback_failed:
+                    return {
+                        "ok": False,
+                        "message": (
+                            f"Критическая ошибка восстановления и отката: {e}. "
+                            f"Прежний каталог игр остался в {rollback_dir.name}"
+                            + (f", страховочная копия: {safety_backup}." if safety_backup else ".")
+                        ),
+                    }
                 return {"ok": False, "message": f"Ошибка восстановления в режиме замены: {e}. Текущие данные сохранены."}
         else:
             # merge: группируем файлы по играм
@@ -746,9 +578,15 @@ def import_backup_zip(
                 elif slug:
                     by_slug.setdefault(slug, []).append((kind, fname, raw))
 
-            if config_bytes is not None and not app_config_path.is_file():
-                atomic_write_bytes(app_config_path, config_bytes)
-                config_restored = True
+            if config_bytes is not None:
+                if not app_config_path.is_file():
+                    safe_cfg = sanitize_app_config_bytes_for_backup(config_bytes)
+                    atomic_write_bytes(app_config_path, safe_cfg)
+                    config_restored = True
+                elif apply_app_config:
+                    merged_cfg = merge_portable_app_config_bytes(app_config_path, config_bytes)
+                    atomic_write_bytes(app_config_path, merged_cfg)
+                    config_restored = True
 
             for slug, items in by_slug.items():
                 safe_slug = validate_slug(slug)
@@ -760,7 +598,8 @@ def import_backup_zip(
                             (gdir / "assets" / fname) if kind == "asset" else (gdir / fname),
                             gdir,
                         )
-                        atomic_write_bytes(target, raw)
+                        payload = _sanitize_imported_game_file_bytes(fname, raw, max_entry_bytes=max_entry_bytes) if kind == "game_file" else raw
+                        atomic_write_bytes(target, payload)
                     games_added += 1
                 else:
                     for kind, fname, raw in items:
@@ -777,7 +616,8 @@ def import_backup_zip(
                         else:
                             target = _ensure_within_root(gdir / fname, gdir)
                             if not target.is_file():
-                                atomic_write_bytes(target, raw)
+                                payload = _sanitize_imported_game_file_bytes(fname, raw, max_entry_bytes=max_entry_bytes)
+                                atomic_write_bytes(target, payload)
                     games_merged += 1
 
     return {

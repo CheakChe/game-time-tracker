@@ -4,9 +4,91 @@
  */
 
 import { callApi } from "./api.js";
-import { esc, isSafeUiUrl } from "./utils.js";
+import { debounce, esc, isSafeUiUrl, storeIconSvg } from "./utils.js";
 import { ACH_CACHE, ACH_UI, APP_HOOKS, STATE, currentGame } from "./state.js";
-import { closeModal, openModal, showToast } from "./ui_primitives.js";
+import {
+  closeModal,
+  openModal,
+  renderErrorBanner,
+  renderLoadingState,
+  setElStyle,
+  setHidden,
+  showToast,
+  withBusyButton,
+} from "./ui_primitives.js";
+
+let _achSearchReqId = 0;
+
+const _ACH_SORT_DEFAULT_DIR = {
+  default: "asc",
+  name: "asc",
+  rarity: "asc",
+  unlocked_at: "desc",
+  status: "desc",
+  progress: "desc",
+};
+
+const _persistAchPrefs = debounce(() => {
+  callApi("set_ui_prefs", [{
+    ach_sort: ACH_UI.sort,
+    ach_sort_dir: ACH_UI.sortDir,
+  }], { silent: true });
+}, 180);
+
+function _finiteNumberOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function sortAchievementsList(items, sortKey = "default", sortDir = "asc") {
+  if (!Array.isArray(items)) return [];
+  const key = String(sortKey || "default");
+  if (key === "default") return items.slice();
+  const dir = sortDir === "desc" ? -1 : 1;
+  const indexed = items.map((item, idx) => ({ item, idx }));
+
+  indexed.sort((a, b) => {
+    const ia = a.item || {};
+    const ib = b.item || {};
+    let cmp = 0;
+
+    if (key === "name") {
+      cmp = String(ia.name || "").localeCompare(String(ib.name || ""), "ru", { sensitivity: "base" }) * dir;
+    } else if (key === "rarity") {
+      const pa = _finiteNumberOrNull(ia.percent);
+      const pb = _finiteNumberOrNull(ib.percent);
+      if (pa === null && pb === null) cmp = 0;
+      else if (pa === null) return 1;
+      else if (pb === null) return -1;
+      else cmp = (pa - pb) * dir;
+    } else if (key === "unlocked_at") {
+      const da = String(ia.unlocked_at || "").trim();
+      const db = String(ib.unlocked_at || "").trim();
+      if (!da && !db) cmp = 0;
+      else if (!da) return 1;
+      else if (!db) return -1;
+      else cmp = da.localeCompare(db) * dir;
+    } else if (key === "status") {
+      const sa = ia.unlocked ? 1 : 0;
+      const sb = ib.unlocked ? 1 : 0;
+      cmp = (sa - sb) * dir;
+    } else if (key === "progress") {
+      const ta = Number(ia.progress_target || 0);
+      const tb = Number(ib.progress_target || 0);
+      const ra = ta > 0 ? Math.max(0, Number(ia.progress_current || 0)) / ta : null;
+      const rb = tb > 0 ? Math.max(0, Number(ib.progress_current || 0)) / tb : null;
+      if (ra === null && rb === null) cmp = 0;
+      else if (ra === null) return 1;
+      else if (rb === null) return -1;
+      else cmp = (ra - rb) * dir;
+    }
+
+    return cmp !== 0 ? cmp : (a.idx - b.idx);
+  });
+
+  return indexed.map((entry) => entry.item);
+}
 
 function _updateGameAchSummary(slug, doc) {
   const g = (STATE.games || []).find((x) => x.meta && x.meta.slug === slug);
@@ -85,38 +167,38 @@ function _paintAchievementsSubtab(container, g, doc) {
 
   container.innerHTML = `
     <div class="ach-head-card">
-      <div class="csp-u113">
-        <div class="csp-u114">
-          <span class="csp-u115">${unlockedCount} / ${total} (${pct}%)</span>
+      <div class="u-d-flex u-justify-space-between u-items-center u-gap-12px u-flex-wrap">
+        <div class="u-d-flex u-items-center u-gap-10px u-flex-wrap">
+          <span class="u-fs-16px u-fw-700 u-c-text-strong">${unlockedCount} / ${total} (${pct}%)</span>
           <span class="ach-src-pill ${doc && doc.auto_progress ? "auto" : ""}" title="${esc(refInfo)}">${esc(srcLbl)}</span>
         </div>
-        <div class="csp-u116">
-          <button class="btn btn-primary csp-u71" ${ACH_UI.syncing ? "disabled" : ""} data-action="ach-sync">
+        <div class="u-d-flex u-gap-8px u-flex-wrap">
+          <button class="btn btn-primary u-h-32px u-fs-12d5px" ${ACH_UI.syncing ? "disabled" : ""} data-action="ach-sync">
             ${ACH_UI.syncing ? "Загрузка..." : (total > 0 ? "Обновить" : "Загрузить ачивки")}
           </button>
-          <button class="btn csp-u71" data-action="ach-source-open">Выбрать источник</button>
-          <button class="btn csp-u71" data-action="ach-import-open">Импорт</button>
-          <button class="btn csp-u71" data-action="ach-custom-toggle">+ Своя</button>
+          <button class="btn u-h-32px u-fs-12d5px" data-action="ach-source-open">Выбрать источник</button>
+          <button class="btn u-h-32px u-fs-12d5px" data-action="ach-import-open">Импорт</button>
+          <button class="btn u-h-32px u-fs-12d5px" data-action="ach-custom-toggle">+ Своя</button>
         </div>
       </div>
       <div class="ach-prog-bar"><div class="ach-prog-fill" data-dyn-w="${pct}%"></div></div>
-      <div class="csp-u117">
+      <div class="u-d-flex u-justify-space-between u-gap-10px u-flex-wrap u-fs-12px u-c-text-muted">
         <span>${esc((doc && doc.note) || "Нажмите «Загрузить ачивки» для автопоиска или выберите источник вручную.")}</span>
         ${doc && doc.synced_at ? `<span>Обновлено: ${esc(doc.synced_at.replace("T", " "))}</span>` : ""}
       </div>
       ${ACH_UI.showAddForm ? `
-        <div class="csp-u118">
-          <input class="csp-u119" id="achCustomName" type="text" placeholder="Название ачивки..." />
-          <input class="csp-u120" id="achCustomDesc" type="text" placeholder="Описание (необязательно)..." data-keydown="ach-custom-submit" data-key="Enter" />
+        <div class="u-mt-12px u-pt-12px u-bdt-1px-solid-border u-d-flex u-gap-8px u-flex-wrap u-items-center">
+          <input class="u-flex-1 u-minw-160px u-bg-bg-input u-bd-1px-solid-border u-br-7px u-c-text u-h-32px u-p-0-10px u-fs-12d5px u-outline-none" id="achCustomName" type="text" placeholder="Название ачивки..." />
+          <input class="u-flex-1d3 u-minw-180px u-bg-bg-input u-bd-1px-solid-border u-br-7px u-c-text u-h-32px u-p-0-10px u-fs-12d5px u-outline-none" id="achCustomDesc" type="text" placeholder="Описание (необязательно)..." data-keydown="ach-custom-submit" data-key="Enter" />
           <select id="achCustomType" class="ach-filter-sel" title="Тип ачивки">
             <option value="">Тип: не задан</option>
             <option value="event">Разовая</option>
             <option value="cumulative">Накопительная</option>
             <option value="constraint">Ограничение</option>
           </select>
-          <input class="csp-u121" id="achCustomTarget" type="number" min="0" max="1000000" placeholder="Цель (N)" title="Целевое значение счётчика (для накопительных)" />
-          <button class="btn btn-primary csp-u71" data-action="ach-custom-submit">Добавить</button>
-          <button class="btn csp-u71" data-action="ach-custom-toggle">Отмена</button>
+          <input class="u-w-86px u-bg-bg-input u-bd-1px-solid-border u-br-7px u-c-text u-h-32px u-p-0-8px u-fs-12px u-outline-none" id="achCustomTarget" type="number" min="0" max="1000000" placeholder="Цель (N)" title="Целевое значение счётчика (для накопительных)" />
+          <button class="btn btn-primary u-h-32px u-fs-12d5px" data-action="ach-custom-submit">Добавить</button>
+          <button class="btn u-h-32px u-fs-12d5px" data-action="ach-custom-toggle">Отмена</button>
         </div>` : ""}
     </div>
 
@@ -127,7 +209,7 @@ function _paintAchievementsSubtab(container, g, doc) {
           <button class="${ACH_UI.filter === "unlocked" ? "active" : ""}" data-action="ach-filter" data-filter="unlocked">Полученные (${unlockedCount})</button>
           <button class="${ACH_UI.filter === "locked" ? "active" : ""}" data-action="ach-filter" data-filter="locked">Неполученные (${total - unlockedCount})</button>
         </div>
-        <div class="csp-u122">
+        <div class="u-d-flex u-items-center u-gap-8px u-flex-wrap">
           <select class="ach-filter-sel" data-change="ach-type-filter" title="Фильтр по типу ачивки">
             <option value="all" ${ACH_UI.typeFilter === "all" ? "selected" : ""}>Все типы</option>
             <option value="event" ${ACH_UI.typeFilter === "event" ? "selected" : ""}>Разовые (${countByType.event})</option>
@@ -140,18 +222,31 @@ function _paintAchievementsSubtab(container, g, doc) {
             <option value="likely" ${ACH_UI.confFilter === "likely" ? "selected" : ""}>Вероятно (${countByConf.likely})</option>
             <option value="unsure" ${ACH_UI.confFilter === "unsure" ? "selected" : ""}>Не уверен (${countByConf.unsure})</option>
           </select>
-          <label class="csp-u123">
+          <div class="ach-sort-wrap">
+            <select class="ach-filter-sel" data-change="ach-sort" title="Сортировка ачивок">
+              <option value="default" ${ACH_UI.sort === "default" ? "selected" : ""}>Сорт.: по умолчанию</option>
+              <option value="name" ${ACH_UI.sort === "name" ? "selected" : ""}>По названию</option>
+              <option value="rarity" ${ACH_UI.sort === "rarity" ? "selected" : ""}>По редкости (%)</option>
+              <option value="unlocked_at" ${ACH_UI.sort === "unlocked_at" ? "selected" : ""}>По дате получения</option>
+              <option value="status" ${ACH_UI.sort === "status" ? "selected" : ""}>По статусу</option>
+              <option value="progress" ${ACH_UI.sort === "progress" ? "selected" : ""}>По прогрессу</option>
+            </select>
+            <button type="button" class="ach-sort-dir-btn${ACH_UI.sortDir === "desc" ? " is-desc" : ""}" data-action="ach-sort-dir" ${ACH_UI.sort === "default" ? "disabled" : ""} title="${ACH_UI.sort === "default" ? "Выберите поле сортировки" : (ACH_UI.sortDir === "desc" ? "По убыванию (нажмите для смены)" : "По возрастанию (нажмите для смены)")}"><svg class="sort-dir-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg></button>
+          </div>
+          <label class="u-d-inline-flex u-items-center u-gap-6px u-fs-12d5px u-c-text-dim u-cur-pointer u-us-none">
             <input type="checkbox" ${ACH_UI.showHidden ? "checked" : ""} data-change="ach-show-hidden" />
             <span>Скрытые</span>
           </label>
-          <input class="csp-u124" type="text" value="${esc(ACH_UI.query)}" placeholder="Поиск ачивки..." data-input="ach-query" />
+          <input class="u-bg-bg-input u-bd-1px-solid-border u-br-7px u-c-text u-h-32px u-p-0-10px u-fs-12d5px u-outline-none u-w-190px" type="text" value="${esc(ACH_UI.query)}" placeholder="Поиск ачивки..." data-input="ach-query" />
         </div>
       </div>
 
       <div class="ach-list">
-        ${filtered.length ? filtered.map((it) => {
+        ${(() => {
+          const sorted = sortAchievementsList(filtered, ACH_UI.sort, ACH_UI.sortDir);
+          return sorted.length ? sorted.map((it) => {
           const isHidMasked = !!(it.hidden && !it.unlocked && !ACH_UI.showHidden);
-          const rawIconSrc = it.icon_url || (it.unlocked ? (it.icon || it.icon_gray) : (it.icon_gray || it.icon));
+          const rawIconSrc = it.icon_url || "";
           const iconSrc = isSafeUiUrl(rawIconSrc) ? rawIconSrc : "";
           const descText = isHidMasked ? "Скрытая ачивка" : (it.description || "Без описания");
           const pctVal = (it.percent !== null && it.percent !== undefined && it.percent !== "") ? Number(it.percent) : null;
@@ -174,8 +269,8 @@ function _paintAchievementsSubtab(container, g, doc) {
                     <span>${esc(it.name)}</span>
                     ${aType && typeLabels[aType] ? `<span class="ach-pill type-${esc(aType)}">${esc(typeLabels[aType])}</span>` : ""}
                     ${aConf && confLabels[aConf] ? `<span class="ach-pill conf-${esc(aConf)}">${esc(confLabels[aConf])}</span>` : ""}
-                    ${it.custom ? `<span class="badge-chip csp-u125">Своя</span>` : ""}
-                    ${it.hidden ? `<span class="badge-chip csp-u125">Скрытая</span>` : ""}
+                    ${it.custom ? `<span class="badge-chip u-fs-10d5px u-p-1px-6px">Своя</span>` : ""}
+                    ${it.hidden ? `<span class="badge-chip u-fs-10d5px u-p-1px-6px">Скрытая</span>` : ""}
                   </div>
                   <div class="ach-desc${isHidMasked ? " ach-desc-masked" : ""}">${esc(descText)}</div>
                   ${it.user_note ? `<div class="ach-note">Заметка: ${esc(it.user_note)}</div>` : ""}
@@ -190,7 +285,7 @@ function _paintAchievementsSubtab(container, g, doc) {
                   ${pctVal !== null ? `<span class="ach-pct ${isRare ? "rare" : ""}" title="Процент игроков">${pctVal.toFixed(1)}%</span>` : ""}
                   ${it.unlocked_at ? `<span class="ach-date">${esc(it.unlocked_at.replace("T", " ").slice(0, 16))}</span>` : ""}
                   <button class="btn btn-ach-mini${isEditing ? " is-editing" : ""}" title="Тип, счётчик, уверенность и заметка" data-action="ach-meta-toggle" data-id="${esc(it.id)}">⚙</button>
-                  ${it.custom ? `<button class="btn csp-u126" title="Удалить пользовательскую ачивку" data-action="ach-custom-delete" data-slug="${esc(slug)}" data-id="${esc(it.id)}">✕</button>` : ""}
+                  ${it.custom ? `<button class="btn u-h-24px u-p-0-7px u-fs-11px u-c-red" title="Удалить пользовательскую ачивку" data-action="ach-custom-delete" data-slug="${esc(slug)}" data-id="${esc(it.id)}">✕</button>` : ""}
                 </div>
               </div>
               ${isEditing ? `
@@ -212,24 +307,25 @@ function _paintAchievementsSubtab(container, g, doc) {
                     </select>
                   </label>
                   <label>Счётчик
-                    <input class="csp-u127" id="achEditCur" type="number" min="0" max="1000000" value="${pCur}" />
+                    <input class="u-w-62px" id="achEditCur" type="number" min="0" max="1000000" value="${pCur}" />
                     <span>/</span>
-                    <input class="csp-u127" id="achEditTgt" type="number" min="0" max="1000000" value="${pTgt}" placeholder="0" />
+                    <input class="u-w-62px" id="achEditTgt" type="number" min="0" max="1000000" value="${pTgt}" placeholder="0" />
                   </label>
-                  <input class="csp-u128" id="achEditNote" type="text" maxlength="300" value="${esc(it.user_note || "")}" placeholder="Заметка (например: проверено без радио)..." data-keydown="ach-meta-save" data-key="Enter" data-slug="${esc(slug)}" data-id="${esc(it.id)}" />
-                  <button class="btn btn-primary csp-u129" data-action="ach-meta-save" data-slug="${esc(slug)}" data-id="${esc(it.id)}">Сохранить</button>
-                  <button class="btn csp-u129" data-action="ach-meta-toggle" data-id="">Закрыть</button>
+                  <input class="u-flex-1 u-minw-180px" id="achEditNote" type="text" maxlength="300" value="${esc(it.user_note || "")}" placeholder="Заметка (например: проверено без радио)..." data-keydown="ach-meta-save" data-key="Enter" data-slug="${esc(slug)}" data-id="${esc(it.id)}" />
+                  <button class="btn btn-primary u-h-28px u-fs-12px" data-action="ach-meta-save" data-slug="${esc(slug)}" data-id="${esc(it.id)}">Сохранить</button>
+                  <button class="btn u-h-28px u-fs-12px" data-action="ach-meta-toggle" data-id="">Закрыть</button>
                 </div>` : ""}
             </div>`;
-        }).join("") : `<div class="csp-u130">По фильтру ничего не найдено.</div>`}
+          }).join("") : `<div class="u-p-28px u-ta-center u-c-text-muted u-fs-13px">По фильтру ничего не найдено.</div>`;
+        })()}
       </div>
     ` : `
-      <div class="card csp-u131">
-        <div class="csp-u132">Ачивки ещё не загружены</div>
-        <div class="csp-u133">
+      <div class="card u-ta-center u-p-34px-20px">
+        <div class="u-fs-15px u-fw-700 u-c-text-strong u-mb-6px">Ачивки ещё не загружены</div>
+        <div class="u-fs-13px u-c-text-dim u-maxw-460px u-m-0-auto-14px">
           Для Steam и GOG Galaxy прогресс подтянется автоматически из локальных файлов без авторизации. Для остальных игр можно загрузить каталог из Steam Community и отмечать вручную.
         </div>
-        <div class="csp-u134">
+        <div class="u-d-flex u-gap-8px u-justify-center u-flex-wrap">
           <button class="btn btn-primary" data-action="ach-sync">Загрузить автоматически</button>
           <button class="btn" data-action="ach-source-open">Выбрать источник вручную</button>
           <button class="btn" data-action="ach-import-open">Импорт (CSV / JSON / HTML)</button>
@@ -240,14 +336,16 @@ function _paintAchievementsSubtab(container, g, doc) {
 }
 
 async function renderAchievementsSubtab(container, g) {
+  const reqId = ++STATE._renderReqId;
   const slug = g.meta.slug;
   if (!ACH_CACHE.has(slug)) {
-    container.innerHTML = `<div class="csp-u135">Загрузка ачивок...</div>`;
+    container.innerHTML = renderLoadingState("Загрузка ачивок...");
     const res = await callApi("get_game_achievements", [slug], { silent: true });
     if (res.ok && res.data) {
       ACH_CACHE.set(slug, res.data);
       _updateGameAchSummary(slug, res.data);
     }
+    if (reqId !== STATE._renderReqId) return;
   }
   _paintAchievementsSubtab(container, g, ACH_CACHE.get(slug) || { items: [] });
 }
@@ -266,6 +364,19 @@ function toggleAchShowHidden(v) { ACH_UI.showHidden = !!v; _rerenderAchTab(); }
 function toggleAddCustomAchForm() { ACH_UI.showAddForm = !ACH_UI.showAddForm; _rerenderAchTab(); }
 function setAchTypeFilter(v) { ACH_UI.typeFilter = v || "all"; _rerenderAchTab(); }
 function setAchConfFilter(v) { ACH_UI.confFilter = v || "all"; _rerenderAchTab(); }
+function setAchSort(v) {
+  const next = _ACH_SORT_DEFAULT_DIR[v] ? v : "default";
+  ACH_UI.sort = next;
+  ACH_UI.sortDir = _ACH_SORT_DEFAULT_DIR[next] || "asc";
+  _persistAchPrefs();
+  _rerenderAchTab();
+}
+function toggleAchSortDir() {
+  if (ACH_UI.sort === "default") return;
+  ACH_UI.sortDir = ACH_UI.sortDir === "desc" ? "asc" : "desc";
+  _persistAchPrefs();
+  _rerenderAchTab();
+}
 
 function toggleAchMetaEditor(achId) {
   const sid = String(achId || "");
@@ -282,7 +393,7 @@ async function stepAchievementCounter(slug, achId, delta) {
   const res = await callApi(
     "update_achievement_meta",
     [slug, achId, null, null, nextVal, null, null, delta > 0],
-    { silent: true }
+    { onError: showToast }
   );
   if (res.ok && res.data) {
     ACH_CACHE.set(slug, res.data);
@@ -305,7 +416,7 @@ async function saveAchMetaEditor(slug, achId) {
   const res = await callApi(
     "update_achievement_meta",
     [slug, achId, aType, aConf, pCur, pTgt, note, true],
-    { silent: true }
+    { onError: showToast, fallbackError: "Ошибка сохранения" }
   );
   if (res.ok && res.data) {
     ACH_CACHE.set(slug, res.data);
@@ -313,8 +424,6 @@ async function saveAchMetaEditor(slug, achId) {
     ACH_UI.editingId = "";
     _rerenderAchTab();
     showToast("Сохранено");
-  } else {
-    showToast(res.message || res.error || "Ошибка сохранения");
   }
 }
 
@@ -325,12 +434,12 @@ async function syncCurrentGameAchievements(sourceMode = null, sourceRef = null) 
   ACH_UI.syncing = true;
   _rerenderAchTab();
   try {
-    const res = await callApi("sync_game_achievements", [slug, sourceMode, sourceRef], { silent: true });
+    const res = await callApi("sync_game_achievements", [slug, sourceMode, sourceRef], { onError: showToast });
     if (res.data) {
       ACH_CACHE.set(slug, res.data);
       _updateGameAchSummary(slug, res.data);
     }
-    showToast(res.message || res.error || "Готово");
+    if (res.ok) showToast(res.message || "Готово");
     await APP_HOOKS.checkNewIntegrationErrors("Ачивки");
   } finally {
     ACH_UI.syncing = false;
@@ -339,7 +448,7 @@ async function syncCurrentGameAchievements(sourceMode = null, sourceRef = null) 
 }
 
 async function toggleAchievementItem(slug, achId, checked) {
-  const res = await callApi("toggle_achievement", [slug, achId, !!checked], { silent: true });
+  const res = await callApi("toggle_achievement", [slug, achId, !!checked], { onError: showToast });
   if (res.ok && res.data) {
     ACH_CACHE.set(slug, res.data);
     _updateGameAchSummary(slug, res.data);
@@ -362,19 +471,20 @@ async function submitCustomAchievement() {
   const tgtEl = document.getElementById("achCustomTarget");
   const aType = typeEl ? typeEl.value : "";
   const pTgt = tgtEl ? Math.max(0, parseInt(tgtEl.value || "0", 10) || 0) : 0;
-  const res = await callApi("add_custom_achievement", [g.meta.slug, name, desc, aType, pTgt], { silent: true });
+  const res = await callApi("add_custom_achievement", [g.meta.slug, name, desc, aType, pTgt], {
+    onError: showToast,
+    fallbackError: "Ошибка добавления",
+  });
   if (res.ok && res.data) {
     ACH_CACHE.set(g.meta.slug, res.data);
     _updateGameAchSummary(g.meta.slug, res.data);
     ACH_UI.showAddForm = false;
     APP_HOOKS.renderMain();
-  } else {
-    showToast(res.message || res.error || "Ошибка добавления");
   }
 }
 
 async function deleteCustomAchievementItem(slug, achId) {
-  const res = await callApi("delete_custom_achievement", [slug, achId], { silent: true });
+  const res = await callApi("delete_custom_achievement", [slug, achId], { onError: showToast });
   if (res.ok && res.data) {
     ACH_CACHE.set(slug, res.data);
     _updateGameAchSummary(slug, res.data);
@@ -386,7 +496,7 @@ function setAchImportFeedback(kind, msg, warnings) {
   const box = document.getElementById("achImportFeedback");
   if (!box) return;
   if (!msg && (!warnings || !warnings.length)) {
-    box.style.display = "none";
+    setHidden(box, true);
     box.innerHTML = "";
     return;
   }
@@ -396,13 +506,13 @@ function setAchImportFeedback(kind, msg, warnings) {
     ok: { bg: "rgba(56,211,159,0.12)", bd: "rgba(56,211,159,0.45)", fg: "var(--green)" },
   };
   const st = colors[kind] || colors.error;
-  box.style.display = "block";
-  box.style.background = st.bg;
-  box.style.border = `1px solid ${st.bd}`;
-  box.style.color = st.fg;
+  setHidden(box, false);
+  setElStyle(box, "background", st.bg);
+  setElStyle(box, "border", `1px solid ${st.bd}`);
+  setElStyle(box, "color", st.fg);
   let htmlOut = `<div>${esc(msg || "")}</div>`;
   if (Array.isArray(warnings) && warnings.length) {
-    htmlOut += `<ul class="csp-u136">${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`;
+    htmlOut += `<ul class="u-m-6px-0-0-18px u-p-0 u-c-amber-soft">${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`;
   }
   box.innerHTML = htmlOut;
 }
@@ -425,7 +535,7 @@ function _applyAchImportResult(slug, res) {
   if (res.cancelled) return;
   const warns = Array.isArray(res.warnings) ? res.warnings : [];
   if (!res.ok) {
-    const errMsg = res.message || res.error || "Не удалось импортировать ачивки.";
+    const errMsg = res.error || "Не удалось импортировать ачивки.";
     setAchImportFeedback("error", errMsg, warns);
     showToast(errMsg);
     return;
@@ -445,17 +555,19 @@ function _applyAchImportResult(slug, res) {
   if (STATE.subtab === "achievements") APP_HOOKS.renderMain();
 }
 
-async function runAchImportFromFile() {
+async function runAchImportFromFile(btnEl = null) {
   const g = currentGame();
   if (!g) return;
   const modeEl = document.getElementById("achImportMode");
   const mode = modeEl ? modeEl.value : "merge";
-  setAchImportFeedback("warn", "Чтение и разбор файла...");
-  const res = await callApi("import_achievements_file", [g.meta.slug, mode], { silent: true });
-  _applyAchImportResult(g.meta.slug, res);
+  await withBusyButton(btnEl, "Импорт...", async () => {
+    setAchImportFeedback("warn", "Чтение и разбор файла...");
+    const res = await callApi("import_achievements_file", [g.meta.slug, mode], { silent: true });
+    _applyAchImportResult(g.meta.slug, res);
+  });
 }
 
-async function runAchImportFromText() {
+async function runAchImportFromText(btnEl = null) {
   const g = currentGame();
   if (!g) return;
   const ta = document.getElementById("achImportText");
@@ -466,8 +578,10 @@ async function runAchImportFromText() {
     setAchImportFeedback("error", "Вставьте CSV, JSON, HTML или список ачивок в поле выше.");
     return;
   }
-  const res = await callApi("import_achievements_text", [g.meta.slug, raw, "", mode], { silent: true });
-  _applyAchImportResult(g.meta.slug, res);
+  await withBusyButton(btnEl, "Импорт...", async () => {
+    const res = await callApi("import_achievements_text", [g.meta.slug, raw, "", mode], { silent: true });
+    _applyAchImportResult(g.meta.slug, res);
+  });
 }
 
 async function openAchSourceModal() {
@@ -486,8 +600,23 @@ async function openAchSourceModal() {
   await searchAchWebSources();
 }
 
+const _achSearchCache = new Map();
+const _ACH_SEARCH_CACHE_MAX = 24;
+
+function _putAchSearchCache(key, value) {
+  if (_achSearchCache.has(key)) _achSearchCache.delete(key);
+  _achSearchCache.set(key, value);
+  while (_achSearchCache.size > _ACH_SEARCH_CACHE_MAX) {
+    const oldest = _achSearchCache.keys().next().value;
+    if (oldest === undefined) break;
+    _achSearchCache.delete(oldest);
+  }
+}
+
 function setAchSearchProvider(prov) {
-  ACH_UI.searchProvider = prov || "steam_web";
+  const nextProv = prov || "steam_web";
+  if (ACH_UI.searchProvider === nextProv) return;
+  ACH_UI.searchProvider = nextProv;
   const sb = document.getElementById("achProvSteamBtn");
   const eb = document.getElementById("achProvEpicBtn");
   const rb = document.getElementById("achProvRaBtn");
@@ -504,24 +633,37 @@ function setAchSearchProvider(prov) {
       inp.placeholder = "Название игры или числовой Steam AppID...";
     }
   }
-  searchAchWebSources();
+  searchAchWebSources(null, { force: false });
 }
 
-async function searchAchWebSources() {
+async function searchAchWebSources(btnEl = null, { force = false } = {}) {
   const g = currentGame();
   if (!g) return;
+  const slug = g.meta.slug;
   const inp = document.getElementById("achSourceSearchInput");
   const locBox = document.getElementById("achLocalSourcesBox");
   const webBox = document.getElementById("achWebCandidatesBox");
   const q = (inp && inp.value || "").trim();
   const prov = ACH_UI.searchProvider || "steam_web";
-  if (webBox) webBox.innerHTML = `<div class="csp-u137">Поиск источников...</div>`;
+  const cacheKey = `${slug}|${prov}|${q.toLowerCase()}`;
 
-  const res = await callApi("search_achievement_sources", [g.meta.slug, q, prov], { silent: true });
-  await APP_HOOKS.checkNewIntegrationErrors("Поиск ачивок");
-  if (!res.ok) {
-    if (webBox) webBox.innerHTML = `<div class="csp-u138">Ошибка поиска источников</div>`;
-    return;
+  let res = null;
+  if (!force && _achSearchCache.has(cacheKey)) {
+    ++_achSearchReqId;
+    res = _achSearchCache.get(cacheKey);
+  } else {
+    const reqId = ++_achSearchReqId;
+    if (webBox) webBox.innerHTML = renderLoadingState("Поиск источников...", { compact: true });
+    res = await withBusyButton(btnEl, "Поиск...", () =>
+      callApi("search_achievement_sources", [slug, q, prov], { silent: true }),
+    );
+    await APP_HOOKS.checkNewIntegrationErrors("Поиск ачивок");
+    if (reqId !== _achSearchReqId || STATE.selectedSlug !== slug) return;
+    if (!res.ok) {
+      if (webBox) webBox.innerHTML = renderErrorBanner(res.error || "Ошибка поиска источников");
+      return;
+    }
+    _putAchSearchCache(cacheKey, res);
   }
 
   const locals = res.local_sources || [];
@@ -533,26 +675,26 @@ async function searchAchWebSources() {
     locBox.innerHTML = `
       <div class="ach-src-opt">
         <div>
-          <div class="csp-u139">Автовыбор</div>
-          <div class="csp-u140">Сначала локальный автопрогресс (Steam / GOG Galaxy), иначе каталог Steam Community</div>
+          <div class="u-fs-13px u-fw-700 u-c-text-strong">Автовыбор</div>
+          <div class="u-fs-12px u-c-text-muted">Сначала локальный автопрогресс (Steam / GOG Galaxy), иначе каталог Steam Community</div>
         </div>
-        <button class="btn btn-primary csp-u141" data-action="ach-pick-mode" data-mode="auto">Выбрать</button>
+        <button class="btn btn-primary u-h-30px u-fs-12px" data-action="ach-pick-mode" data-mode="auto">Выбрать</button>
       </div>
       ${locals.map((ls, idx) => `
         <div class="ach-src-opt ${ls.available ? "" : "disabled"}">
           <div>
-            <div class="csp-u139">${esc(ls.label)} <span class="badge-chip csp-u142">Автопрогресс</span></div>
-            <div class="csp-u140">${esc(ls.hint)}</div>
+            <div class="u-fs-13px u-fw-700 u-c-text-strong">${esc(ls.label)} <span class="badge-chip u-c-green u-fs-10d5px">Автопрогресс</span></div>
+            <div class="u-fs-12px u-c-text-muted">${esc(ls.hint)}</div>
           </div>
-          <button class="btn csp-u141" data-action="ach-pick-local" data-idx="${idx}">Выбрать</button>
+          <button class="btn u-h-30px u-fs-12px" data-action="ach-pick-local" data-idx="${idx}">Выбрать</button>
         </div>
       `).join("")}
       <div class="ach-src-opt">
         <div>
-          <div class="csp-u139">Ручной список</div>
-          <div class="csp-u140">Без загрузки из сети — только ваши отметки и пользовательские ачивки</div>
+          <div class="u-fs-13px u-fw-700 u-c-text-strong">Ручной список</div>
+          <div class="u-fs-12px u-c-text-muted">Без загрузки из сети — только ваши отметки и пользовательские ачивки</div>
         </div>
-        <button class="btn csp-u141" data-action="ach-pick-mode" data-mode="manual">Выбрать</button>
+        <button class="btn u-h-30px u-fs-12px" data-action="ach-pick-mode" data-mode="manual">Выбрать</button>
       </div>
     `;
   }
@@ -560,21 +702,24 @@ async function searchAchWebSources() {
   if (webBox) {
     webBox.innerHTML = cands.length ? cands.map((c, idx) => {
       const safeIcon = isSafeUiUrl(c.icon) ? c.icon : "";
+      const fallbackSvg = prov === "retroachievements"
+        ? _achFallbackSvg("unlocked")
+        : storeIconSvg(prov === "epic_web" ? "epic" : "steam");
       return `
         <div class="ach-src-opt">
-          <div class="csp-u88">
-            ${safeIcon ? `<img class="csp-u143" src="${esc(safeIcon)}" alt="" />` : ""}
-            <div class="csp-u144">
-              <div class="csp-u145">${esc(c.title)}</div>
-              <div class="csp-u146">${esc(c.hint)}</div>
+          <div class="u-d-flex u-items-center u-gap-10px u-minw-0">
+            <div class="ach-src-thumb">${safeIcon ? `<img src="${esc(safeIcon)}" alt="" />` : fallbackSvg}</div>
+            <div class="u-minw-0">
+              <div class="u-fs-13px u-fw-600 u-c-text-strong u-ov-hidden u-to-ellipsis u-ws-nowrap">${esc(c.title)}</div>
+              <div class="u-fs-11d5px u-c-text-muted">${esc(c.hint)}</div>
             </div>
           </div>
-          <button class="btn csp-u147" data-action="ach-pick-web" data-idx="${idx}">Выбрать</button>
+          <button type="button" class="btn u-h-30px u-fs-12px u-shrink-0" data-action="ach-pick-web" data-idx="${idx}">Выбрать</button>
         </div>
       `;
     }).join("") : (res.web_error
-      ? `<div class="csp-u148">${esc(res.web_error)}</div>`
-      : `<div class="csp-u149">${prov === "retroachievements" ? "Ничего не найдено на RetroAchievements. Попробуйте английское название, числовой ID или вставьте ссылку retroachievements.org/game/..." : (prov === "epic_web" ? "Ничего не найдено в Epic Games Store. Попробуйте другое название или вставьте прямую ссылку store.epicgames.com/achievements/..." : "Ничего не найдено в Steam Store. Попробуйте другое название или введите числовой AppID.")}</div>`);
+      ? `<div class="u-fs-12d5px u-c-amber-soft u-bg-rgba-245-158-11-d08 u-bd-1px-solid-rgba-245-1-af2e8 u-br-8px u-p-10px-12px u-lh-1d45">${esc(res.web_error)}</div>`
+      : `<div class="u-fs-12d5px u-c-text-muted u-p-8px-0">${prov === "retroachievements" ? "Ничего не найдено на RetroAchievements. Попробуйте английское название, числовой ID или вставьте ссылку retroachievements.org/game/..." : (prov === "epic_web" ? "Ничего не найдено в Epic Games Store. Попробуйте другое название или вставьте прямую ссылку store.epicgames.com/achievements/..." : "Ничего не найдено в Steam Store. Попробуйте другое название или введите числовой AppID.")}</div>`);
   }
 }
 
@@ -593,6 +738,8 @@ function registerAchievementsActions(reg) {
   reg.onClick("ach-filter", (el) => setAchFilter(el.dataset.filter));
   reg.onChange("ach-type-filter", (el) => setAchTypeFilter(el.value));
   reg.onChange("ach-conf-filter", (el) => setAchConfFilter(el.value));
+  reg.onChange("ach-sort", (el) => setAchSort(el.value));
+  reg.onClick("ach-sort-dir", () => toggleAchSortDir());
   reg.onChange("ach-show-hidden", (el) => toggleAchShowHidden(el.checked));
   reg.onInput("ach-query", (el) => setAchQuery(el.value));
   reg.onChange("ach-toggle", (el) => toggleAchievementItem(el.dataset.slug, el.dataset.id, el.checked));
@@ -602,10 +749,10 @@ function registerAchievementsActions(reg) {
   reg.onClick("ach-meta-save", (el) => saveAchMetaEditor(el.dataset.slug, el.dataset.id));
   reg.onKeydown("ach-meta-save", (el) => saveAchMetaEditor(el.dataset.slug, el.dataset.id));
   reg.onClick("ach-provider", (el) => setAchSearchProvider(el.dataset.provider));
-  reg.onClick("ach-search-web", () => searchAchWebSources());
-  reg.onKeydown("ach-search-web", () => searchAchWebSources());
-  reg.onClick("ach-import-file", () => runAchImportFromFile());
-  reg.onClick("ach-import-text", () => runAchImportFromText());
+  reg.onClick("ach-search-web", (el) => searchAchWebSources(el, { force: true }));
+  reg.onKeydown("ach-search-web", () => searchAchWebSources(null, { force: true }));
+  reg.onClick("ach-import-file", (el) => runAchImportFromFile(el));
+  reg.onClick("ach-import-text", (el) => runAchImportFromText(el));
   reg.onClick("ach-import-clear", () => {
     const ta = document.getElementById("achImportText");
     if (ta) ta.value = "";
@@ -632,28 +779,8 @@ function registerAchievementsActions(reg) {
 }
 
 export {
-  deleteCustomAchievementItem,
   onAchImgError,
-  openAchImportModal,
-  openAchSourceModal,
-  pickAchSource,
   registerAchievementsActions,
   renderAchievementsSubtab,
-  runAchImportFromFile,
-  runAchImportFromText,
-  saveAchMetaEditor,
-  searchAchWebSources,
-  setAchConfFilter,
-  setAchFilter,
-  setAchImportFeedback,
-  setAchQuery,
-  setAchSearchProvider,
-  setAchTypeFilter,
-  stepAchievementCounter,
-  submitCustomAchievement,
-  syncCurrentGameAchievements,
-  toggleAchMetaEditor,
-  toggleAchShowHidden,
-  toggleAchievementItem,
-  toggleAddCustomAchForm,
+  sortAchievementsList,
 };

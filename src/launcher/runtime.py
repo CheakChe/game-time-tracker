@@ -18,12 +18,13 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from tracker.capture import IS_WINDOWS
-from tracker.io_utils import atomic_write_bytes
+from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, rotate_log_file
 
 __all__ = [
     "APP_CONFIG_PATH",
@@ -64,7 +65,7 @@ __all__ = [
     "show_fatal_box",
 ]
 
-APP_VERSION: str = "1.0.0"
+APP_VERSION: str = "1.1.0"
 IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
 
 
@@ -143,6 +144,8 @@ APP_ICON_PNG_PATH: Path = _PATHS["app_icon_png_path"]
 APP_CONFIG_PATH: Path = _PATHS["app_config_path"]
 
 _FAULT_LOG_FH = None
+_BOOT_LOG_HANDLER: Optional[logging.FileHandler] = None
+_BOOT_LOG_LOCK = threading.Lock()
 _SINGLE_INSTANCE_HANDLE = None
 
 
@@ -165,16 +168,80 @@ def get_webview_storage_dir() -> Optional[Path]:
         return None
 
 
-def boot_log(msg: str) -> None:
-    """Пишет диагностическую строку в launcher_boot.log и (если доступен) в stdout."""
-    line = f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {msg}"
+def _rotate_boot_log_locked(max_bytes: int = LOG_MAX_BYTES) -> bool:
+    """
+    Безопасно ротирует BOOT_LOG_PATH под _BOOT_LOG_LOCK (с учётом Windows WinError 32):
+    временно закрывает _BOOT_LOG_HANDLER и _FAULT_LOG_FH, выполняет os.replace() и переоткрывает их.
+    """
+    global _FAULT_LOG_FH
     try:
-        BOOT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with BOOT_LOG_PATH.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-            fh.flush()
+        if not BOOT_LOG_PATH.exists() or BOOT_LOG_PATH.stat().st_size <= max_bytes:
+            return False
     except OSError:
-        pass
+        return False
+
+    had_fault_fh = _FAULT_LOG_FH is not None
+    redirected_stdout = had_fault_fh and (sys.stdout is _FAULT_LOG_FH)
+    redirected_stderr = had_fault_fh and (sys.stderr is _FAULT_LOG_FH)
+
+    if _BOOT_LOG_HANDLER is not None:
+        try:
+            _BOOT_LOG_HANDLER.acquire()
+            _BOOT_LOG_HANDLER.close()
+        except OSError:
+            pass
+        finally:
+            try:
+                _BOOT_LOG_HANDLER.release()
+            except RuntimeError:
+                pass
+
+    if had_fault_fh and _FAULT_LOG_FH is not None:
+        try:
+            faulthandler.disable()
+        except (OSError, RuntimeError):
+            pass
+        try:
+            _FAULT_LOG_FH.flush()
+            _FAULT_LOG_FH.close()
+        except OSError:
+            pass
+        _FAULT_LOG_FH = None
+
+    rotated = rotate_log_file(BOOT_LOG_PATH, max_bytes=max_bytes)
+
+    if had_fault_fh:
+        try:
+            _FAULT_LOG_FH = BOOT_LOG_PATH.open("a", encoding="utf-8")
+            if redirected_stdout:
+                sys.stdout = _FAULT_LOG_FH
+            if redirected_stderr:
+                sys.stderr = _FAULT_LOG_FH
+            faulthandler.enable(file=_FAULT_LOG_FH)
+        except OSError:
+            _FAULT_LOG_FH = None
+
+    if _BOOT_LOG_HANDLER is not None:
+        try:
+            _BOOT_LOG_HANDLER.baseFilename = str(BOOT_LOG_PATH.resolve())
+        except OSError:
+            pass
+
+    return rotated
+
+
+def boot_log(msg: str) -> None:
+    """Пишет диагностическую строку в launcher_boot.log (с ротацией 1 МБ) и (если доступен) в stdout."""
+    line = f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {msg}"
+    with _BOOT_LOG_LOCK:
+        try:
+            BOOT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_boot_log_locked(LOG_MAX_BYTES)
+            with BOOT_LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+        except OSError:
+            pass
     if sys.stdout is not None and sys.stdout is not _FAULT_LOG_FH:
         try:
             print(line, flush=True)
@@ -183,31 +250,126 @@ def boot_log(msg: str) -> None:
 
 
 def init_boot_logging() -> None:
-    """Инициализирует launcher_boot.log, faulthandler и перенаправление stdout/stderr под pythonw.exe."""
-    global _FAULT_LOG_FH
-    try:
-        BOOT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with BOOT_LOG_PATH.open("w", encoding="utf-8"):
+    """Инициализирует launcher_boot.log с ротацией (1 МБ), faulthandler и перенаправлением stdout/stderr под pythonw.exe."""
+    global _FAULT_LOG_FH, _BOOT_LOG_HANDLER
+    with _BOOT_LOG_LOCK:
+        try:
+            BOOT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            if _BOOT_LOG_HANDLER is not None:
+                try:
+                    _BOOT_LOG_HANDLER.close()
+                except OSError:
+                    pass
+                _BOOT_LOG_HANDLER = None
+            if _FAULT_LOG_FH is not None:
+                try:
+                    faulthandler.disable()
+                except (OSError, RuntimeError):
+                    pass
+                try:
+                    _FAULT_LOG_FH.close()
+                except OSError:
+                    pass
+                _FAULT_LOG_FH = None
+            rotate_log_file(BOOT_LOG_PATH, max_bytes=LOG_MAX_BYTES)
+            _FAULT_LOG_FH = BOOT_LOG_PATH.open("a", encoding="utf-8")
+            if sys.stdout is None:
+                sys.stdout = _FAULT_LOG_FH
+            if sys.stderr is None:
+                sys.stderr = _FAULT_LOG_FH
+            faulthandler.enable(file=_FAULT_LOG_FH)
+        except OSError:
             pass
-        _FAULT_LOG_FH = BOOT_LOG_PATH.open("a", encoding="utf-8")
-        if sys.stdout is None:
-            sys.stdout = _FAULT_LOG_FH
-        if sys.stderr is None:
-            sys.stderr = _FAULT_LOG_FH
-        faulthandler.enable(file=_FAULT_LOG_FH)
-    except OSError:
-        pass
-    try:
-        logging.basicConfig(
-            level=logging.DEBUG,
-            format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
-            handlers=[logging.FileHandler(BOOT_LOG_PATH, mode="a", encoding="utf-8")],
-            force=True,
-        )
-    except OSError:
-        pass
+        try:
+            _BOOT_LOG_HANDLER = logging.FileHandler(BOOT_LOG_PATH, mode="a", encoding="utf-8")
+            logging.basicConfig(
+                level=logging.DEBUG,
+                format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+                handlers=[_BOOT_LOG_HANDLER],
+                force=True,
+            )
+        except OSError:
+            pass
     boot_log(f"START version={APP_VERSION} frozen={IS_FROZEN} python={sys.version.splitlines()[0]} exe={sys.executable}")
     boot_log(f"APP_DIR={APP_DIR} BUNDLE_DIR={BUNDLE_DIR} CWD={os.getcwd()} UI_EXISTS={UI_HTML_PATH.exists()}")
+
+
+def _load_win32_user32() -> Any:
+    """Загружает `user32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    lresult_t = ctypes.c_ssize_t
+
+    user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    user32.MessageBoxW.restype = ctypes.c_int
+
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = lresult_t
+
+    user32.IsZoomed.argtypes = [wintypes.HWND]
+    user32.IsZoomed.restype = wintypes.BOOL
+
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    return user32
+
+
+def _load_win32_kernel32() -> Any:
+    """Загружает `kernel32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _load_win32_shell32() -> Any:
+    """Загружает `shell32` через `WinDLL(..., use_last_error=True)` с явной сигнатурой AppUserModelID."""
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+    shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+    return shell32
 
 
 def show_fatal_box(title: str, message: str) -> None:
@@ -215,8 +377,8 @@ def show_fatal_box(title: str, message: str) -> None:
     boot_log(f"FATAL {title}:\n{message}")
     if sys.platform == "win32":
         try:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(0, message[:1800], title, 0x10)
+            user32 = _load_win32_user32()
+            user32.MessageBoxW(0, message[:1800], title, 0x10)
         except (OSError, AttributeError):
             pass
 
@@ -234,8 +396,8 @@ def set_win32_app_id(app_id: str = "GameTimeTracker.Launcher.1") -> None:
     if sys.platform != "win32":
         return
     try:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        shell32 = _load_win32_shell32()
+        shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
     except (OSError, AttributeError) as e:
         boot_log(f"SetCurrentProcessExplicitAppUserModelID failed: {e}")
 
@@ -256,18 +418,21 @@ def ensure_ico_from_png(
         except ValueError:
             pass
     try:
+        import io
         from PIL import Image
         img = Image.open(png_path).convert("RGBA")
+        buf = io.BytesIO()
         img.save(
-            ico_path,
+            buf,
             format="ICO",
             sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
         )
+        atomic_write_bytes(ico_path, buf.getvalue())
         return True
     except (ImportError, OSError, ValueError):
         pass
     try:
-        raw_png = png_path.read_bytes()
+        raw_png = read_bytes_bounded(png_path, max_bytes=16 * 1024 * 1024)
         if len(raw_png) < 24 or raw_png[:8] != b"\x89PNG\r\n\x1a\n":
             return False
         w = int.from_bytes(raw_png[16:20], "big")
@@ -292,8 +457,7 @@ def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> b
     if not ico_path.exists():
         return False
     try:
-        import ctypes
-        user32 = ctypes.windll.user32
+        user32 = _load_win32_user32()
         hwnd = user32.FindWindowW(None, title)
         if not hwnd:
             return False
@@ -322,25 +486,34 @@ def is_win32_window_maximized(title: str) -> Optional[bool]:
     if sys.platform != "win32":
         return None
     try:
-        import ctypes
-        hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        user32 = _load_win32_user32()
+        hwnd = user32.FindWindowW(None, title)
         if hwnd:
-            return bool(ctypes.windll.user32.IsZoomed(hwnd))
+            return bool(user32.IsZoomed(hwnd))
     except (OSError, AttributeError):
         pass
     return None
 
 
-def focus_existing_launcher_window(title: str = "Game Time Tracker") -> bool:
-    """Активирует уже запущенное окно лаунчера (снимает сворачивание и выводит на передний план)."""
+def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray: bool = True) -> bool:
+    """Активирует уже запущенное окно лаунчера (при via_tray=True пробуждает его через системный трей)."""
     if not IS_WINDOWS:
         return False
     try:
-        import ctypes
-        user32 = ctypes.windll.user32
+        user32 = _load_win32_user32()
+        if via_tray:
+            tray_hwnd = user32.FindWindowW("GameTimeTrackerTrayWnd", None)
+            if tray_hwnd:
+                show_msg = user32.RegisterWindowMessageW("GameTimeTracker_ShowWindow")
+                if show_msg:
+                    user32.PostMessageW(tray_hwnd, show_msg, 0, 0)
+                    return True
         hwnd = user32.FindWindowW(None, title)
         if hwnd:
+            sw_show = 5
             sw_restore = 9
+            if not user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, sw_show)
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, sw_restore)
             user32.SetForegroundWindow(hwnd)
@@ -356,10 +529,10 @@ def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
     if IS_WINDOWS:
         try:
             import ctypes
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = _load_win32_kernel32()
             mutex_name = "Local\\GameTimeTrackerLauncher_SingleInstance_v1"
             handle = kernel32.CreateMutexW(None, False, mutex_name)
-            last_err = kernel32.GetLastError()
+            last_err = ctypes.get_last_error()
             if handle and last_err == 183:  # ERROR_ALREADY_EXISTS
                 try:
                     kernel32.CloseHandle(handle)
@@ -400,10 +573,13 @@ def send_win32_wm_close(pids: set[int]) -> int:
     try:
         import ctypes
         from ctypes import wintypes
-        user32 = ctypes.windll.user32
+        user32 = _load_win32_user32()
         wm_close = 0x0010
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_t, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
 
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        @enum_proc_t
         def _enum_cb(hwnd, _lparam):
             nonlocal sent
             pid = wintypes.DWORD(0)
