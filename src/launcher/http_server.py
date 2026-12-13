@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import http.server
 import mimetypes
+import os
 import threading
 import urllib.parse
 from pathlib import Path
@@ -110,6 +111,33 @@ def _app_bundle_root(bundle_root: Path) -> Path:
     return current
 
 
+def _relative_inside(child: Path, parent: Path) -> Optional[Path]:
+    """Путь `child` внутри `parent` после resolve. None, если цель снаружи.
+
+    Сравнение без учёта регистра: на Windows `Path.relative_to` различает `D:` и `d:`.
+    """
+    try:
+        child_r = child.resolve()
+        parent_r = parent.resolve()
+    except OSError:
+        return None
+    child_key = os.path.normcase(str(child_r))
+    parent_key = os.path.normcase(str(parent_r))
+    if child_key == parent_key:
+        return Path(".")
+    try:
+        rel = os.path.relpath(child_key, parent_key)
+    except ValueError:
+        return None
+    rel_path = Path(rel)
+    if not rel_path.parts or rel_path.parts[0] == ".." or os.path.isabs(rel):
+        return None
+    try:
+        return child_r.relative_to(parent_r)
+    except ValueError:
+        return Path(rel)
+
+
 def _follow_bundle_icon_symlink(path: Path, bundle_root: Path) -> Optional[Path]:
     """
     Разворачивает симлинк иконки внутри бандла.
@@ -117,15 +145,25 @@ def _follow_bundle_icon_symlink(path: Path, bundle_root: Path) -> Optional[Path]
     PyInstaller кладёт файл в `Contents/Resources`, а в `Contents/Frameworks` оставляет
     ссылку `app_icon.png -> ../Resources/app_icon.png`. Ссылка принимается только если
     она сама лежит в каталоге бандла, а цель — обычный файл внутри того же `.app`.
+    Цель читается от каталога ссылки, а не через `Path.resolve()` самой ссылки:
+    на Windows относительная цель с `/` иначе не находится, и сервер отдаёт запасную иконку.
     """
     try:
         if not path.is_symlink():
             return None
-        path.parent.resolve().relative_to(bundle_root.resolve())
-        resolved = path.resolve(strict=True)
-        container = _app_bundle_root(bundle_root)
-        rel = resolved.relative_to(container.resolve())
-    except (OSError, ValueError):
+        link_target = path.readlink()
+    except OSError:
+        return None
+    if _relative_inside(path.parent, bundle_root) is None:
+        return None
+    located = link_target if link_target.is_absolute() else path.parent / link_target
+    try:
+        resolved = located.resolve(strict=True)
+    except OSError:
+        return None
+    container = _app_bundle_root(bundle_root)
+    rel = _relative_inside(resolved, container)
+    if rel is None or rel == Path("."):
         return None
     if resolved.is_symlink() or not resolved.is_file():
         return None

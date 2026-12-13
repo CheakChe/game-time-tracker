@@ -533,7 +533,8 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             self.assertEqual(mac_paths["app_dir"], expected)
             self.assertNotIn(".app", str(mac_paths["app_dir"]))
         else:
-            self.assertEqual(mac_paths["app_dir"], mac_exe.parent)
+            # На Windows Path('/Applications/...').resolve() получает букву текущего диска.
+            self.assertEqual(mac_paths["app_dir"], mac_exe.resolve().parent)
 
     def test_bundle_icon_symlink_inside_app_is_served(self):
         """PyInstaller: симлинк Frameworks/app_icon.png → Resources отдаётся, ссылка наружу — нет."""
