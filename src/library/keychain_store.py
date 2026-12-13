@@ -105,7 +105,11 @@ def _as_bytes(data) -> bytes:
 
 
 def store_secret(account: str, plaintext: str) -> None:
-    """Кладёт секрет в связку ключей, заменяя прежнее значение того же имени."""
+    """Кладёт секрет в связку ключей, заменяя прежнее значение того же имени.
+
+    Сначала обновляет существующую запись. Удаление до успешной записи не делается:
+    иначе сбой SecItemAdd стирает прежний ключ, а в конфиг попадает открытый текст.
+    """
     name = _account(account)
     store_fn, _load_fn, _delete_fn = _hooks()
     if store_fn is not None:
@@ -114,11 +118,14 @@ def store_secret(account: str, plaintext: str) -> None:
     import Security
 
     query = _query(Security, name)
-    delete_status = _status(Security.SecItemDelete(query))
-    if delete_status not in (0, _ERR_NOT_FOUND):
-        raise OSError(f"SecItemDelete status {delete_status}")
+    payload = plaintext.encode("utf-8")
+    update_status = _status(Security.SecItemUpdate(query, {Security.kSecValueData: payload}))
+    if update_status == 0:
+        return
+    if update_status != _ERR_NOT_FOUND:
+        raise OSError(f"SecItemUpdate status {update_status}")
     attrs = dict(query)
-    attrs[Security.kSecValueData] = plaintext.encode("utf-8")
+    attrs[Security.kSecValueData] = payload
     add_status = _status(Security.SecItemAdd(attrs, None))
     if add_status != 0:
         raise OSError(f"SecItemAdd status {add_status}")

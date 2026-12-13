@@ -1952,6 +1952,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         from launcher.api import LauncherApi
         from launcher import config as l_cfg
         from launcher.tracking_loop import TrackingController
+        from tracker.platform_gate import SUPPORTS_LIVE_TRACKING
 
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
             root = Path(td1)
@@ -1988,36 +1989,38 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                 finally:
                     api.stop_tracking()
 
-            # 3. В TrackingController._async_loop finalize() удалённого трекера вызывается ВНЕ self._lock и в try/except
-            lock = threading.Lock()
-            ctrl = TrackingController(
-                lib=mock.MagicMock(list_games=mock.MagicMock(return_value=[])),
-                lock=lock,
-                push_log=lambda _m: None,
-                on_history_changed=lambda: None,
-            )
-            lock_state_in_finalize = []
-            stop_evt = threading.Event()
+            # 3. В TrackingController._async_loop finalize() удалённого трекера вызывается ВНЕ self._lock и в try/except.
+            # На macOS этот цикл сразу выходит: учёт запуска идёт через run_launched_time_loop.
+            if SUPPORTS_LIVE_TRACKING:
+                lock = threading.Lock()
+                ctrl = TrackingController(
+                    lib=mock.MagicMock(list_games=mock.MagicMock(return_value=[])),
+                    lock=lock,
+                    push_log=lambda _m: None,
+                    on_history_changed=lambda: None,
+                )
+                lock_state_in_finalize = []
+                stop_evt = threading.Event()
 
-            class _FakeTracker:
-                profile = mock.MagicMock(process_name="removed.exe")
-                is_fast_probe_active = False
+                class _FakeTracker:
+                    profile = mock.MagicMock(process_name="removed.exe")
+                    is_fast_probe_active = False
 
-                def finalize(self):
-                    lock_state_in_finalize.append(lock.locked())
-                    stop_evt.set()
-                    raise OSError("simulated disk error")
+                    def finalize(self):
+                        lock_state_in_finalize.append(lock.locked())
+                        stop_evt.set()
+                        raise OSError("simulated disk error")
 
-            ctrl.trackers["removed_slug"] = _FakeTracker()
-            fake_probe = mock.MagicMock()
-            fake_probe.get_foreground_info.return_value = ("", None)
-            fake_probe.get_running_process_names.return_value = set()
+                ctrl.trackers["removed_slug"] = _FakeTracker()
+                fake_probe = mock.MagicMock()
+                fake_probe.get_foreground_info.return_value = ("", None)
+                fake_probe.get_running_process_names.return_value = set()
 
-            with mock.patch("launcher.tracking_loop.WindowsSystemProbe", return_value=fake_probe):
-                asyncio.run(ctrl._async_loop(stop_evt))
+                with mock.patch("launcher.tracking_loop.WindowsSystemProbe", return_value=fake_probe):
+                    asyncio.run(ctrl._async_loop(stop_evt))
 
-            self.assertEqual(lock_state_in_finalize, [False])
-            self.assertNotIn("removed_slug", ctrl.trackers)
+                self.assertEqual(lock_state_in_finalize, [False])
+                self.assertNotIn("removed_slug", ctrl.trackers)
 
 
     def test_tracking_stop_worker_guard_death_maintenance_and_dialog_prevalidation(self):

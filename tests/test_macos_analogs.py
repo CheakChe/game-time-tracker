@@ -111,6 +111,16 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertIn("ss14.loader.dll", dotnet_names)
 
 
+class TempdirSymlinkTests(unittest.TestCase):
+    def test_temporary_directory_has_no_symlink_component(self) -> None:
+        """Фикстуры tempfile не должны лежать под симлинком /var, иначе проверки пути их отвергают."""
+        from tracker.io_utils import has_symlink_in_path
+
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertFalse(has_symlink_in_path(Path(folder)))
+            self.assertFalse(has_symlink_in_path(Path(tempfile.gettempdir())))
+
+
 class MacosLockTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform != "win32", "flock есть только вне Windows")
     def test_second_instance_does_not_erase_lock_pid(self) -> None:
@@ -282,6 +292,66 @@ class KeychainSecretTests(unittest.TestCase):
             self.assertNotIn("abc", wrapped)
         finally:
             sec.reset_secret_backend()
+            reset_keychain_hooks()
+
+    def test_store_secret_updates_in_place_and_adds_only_when_missing(self) -> None:
+        """Сбой записи не должен стирать уже лежащий секрет: сначала SecItemUpdate, не Delete."""
+        import sys
+        import types
+
+        from library.keychain_store import reset_keychain_hooks, store_secret
+
+        calls: list[str] = []
+
+        def _install(update_status: int, add_status: int = 0) -> types.ModuleType:
+            security = types.ModuleType("Security")
+            security.kSecClass = "class"
+            security.kSecClassGenericPassword = "generic"
+            security.kSecAttrService = "service"
+            security.kSecAttrAccount = "account"
+            security.kSecValueData = "value"
+
+            def _update(_query, attrs):
+                calls.append("update")
+                self.assertEqual(attrs["value"], b"new-secret")
+                return update_status
+
+            def _add(attrs, _result):
+                calls.append("add")
+                self.assertEqual(attrs["value"], b"new-secret")
+                return add_status
+
+            def _delete(_query):
+                calls.append("delete")
+                return 0
+
+            security.SecItemUpdate = _update
+            security.SecItemAdd = _add
+            security.SecItemDelete = _delete
+            return security
+
+        reset_keychain_hooks()
+        previous = sys.modules.get("Security")
+        try:
+            sys.modules["Security"] = _install(0)
+            store_secret("ra_api_key", "new-secret")
+            self.assertEqual(calls, ["update"])
+
+            calls.clear()
+            sys.modules["Security"] = _install(-25300)
+            store_secret("ra_api_key", "new-secret")
+            self.assertEqual(calls, ["update", "add"])
+
+            calls.clear()
+            sys.modules["Security"] = _install(-25293)
+            with self.assertRaises(OSError):
+                store_secret("ra_api_key", "new-secret")
+            self.assertEqual(calls, ["update"])
+        finally:
+            if previous is None:
+                sys.modules.pop("Security", None)
+            else:
+                sys.modules["Security"] = previous
             reset_keychain_hooks()
 
 
