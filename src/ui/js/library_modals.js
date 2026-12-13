@@ -277,26 +277,30 @@ function _renderNetRaKeyStatus(pol) {
   const unreadable = !!pol.ra_api_key_unreadable;
   const protectedKey = !!pol.ra_api_key_protected;
   const dpapiAvail = !!pol.dpapi_available;
+  const mac = !!(STATE.platform && STATE.platform.os === "macos");
+  const secretStore = mac ? "Связку ключей macOS" : "Windows DPAPI";
 
   if (hasKey) {
     if (raInp) raInp.placeholder = "Ключ сохранён — оставьте пустым, чтобы не менять";
     if (stEl) {
       stEl.textContent = protectedKey
-        ? "✓ Ключ сохранён и защищён через Windows DPAPI. Оставьте поле пустым, чтобы не менять."
+        ? `✓ Ключ сохранён и защищён через ${secretStore}. Оставьте поле пустым, чтобы не менять.`
         : "✓ Ключ сохранён. Оставьте поле пустым, чтобы не менять.";
     }
     setHidden(clrBtn, false);
   } else if (unreadable) {
     if (raInp) raInp.placeholder = "Введите новый ключ с retroachievements.org/settings";
     if (stEl) {
-      stEl.textContent = "⚠ Сохранённый DPAPI-ключ не удалось расшифровать (возможно, профиль перенесён с другого ПК). Введите ключ заново или очистите его.";
+      stEl.textContent = mac
+        ? "⚠ Сохранённый ключ не удалось прочитать (возможно, профиль перенесён с другого компьютера). Введите ключ заново или очистите его."
+        : "⚠ Сохранённый DPAPI-ключ не удалось расшифровать (возможно, профиль перенесён с другого ПК). Введите ключ заново или очистите его.";
     }
     setHidden(clrBtn, false);
   } else {
     if (raInp) raInp.placeholder = "Вставьте ключ с retroachievements.org/settings";
     if (stEl) {
       stEl.textContent = dpapiAvail
-        ? "Ключ не задан. При сохранении будет зашифрован через Windows DPAPI."
+        ? `Ключ не задан. При сохранении будет зашифрован через ${secretStore}.`
         : "Ключ не задан.";
     }
     setHidden(clrBtn, true);

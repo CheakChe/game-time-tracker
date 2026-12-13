@@ -14,6 +14,7 @@ __all__ = [
 class GameState(str, Enum):
     NOT_RUNNING = "NOT_RUNNING"
     UNFOCUSED = "UNFOCUSED"
+    FOCUSED = "FOCUSED"  # передний план на macOS, без DXGI/OCR и без чистой игры
     AFK = "AFK"
     CUTSCENE = "CUTSCENE"
     LOADING = "LOADING"

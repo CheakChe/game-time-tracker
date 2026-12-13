@@ -29,6 +29,7 @@ from library.secrets import (
     CONFIG_SECRET_KEYS,
     is_dpapi_available,
     is_protected_secret,
+    forget_config_secret,
     protect_config_secrets,
     unprotect_config_secrets,
 )
@@ -291,6 +292,8 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
         return protected_net
 
     _update_config_section(config_path, "network", _build_disk_network, "network policy")
+    if clear_ra or (has_ra_param and not str(ra_arg or "").strip()):
+        forget_config_secret("ra_api_key")
 
     if clear_ra or has_ra_param:
         _set_secret_status(protected=disk_protected, unreadable=False)

@@ -38,6 +38,7 @@ const STATE_COLORS = {
   SETTINGS: "#e6a23c",
   LOADING: "#686b78",
   AFK: "#e07a5f",
+  FOCUSED: "#6ea8fe",
   UNFOCUSED: "#4c5060",
   DEATH: "#f25f5c",
 };
@@ -261,6 +262,7 @@ function getStateColor(stateName, customStatesList) {
 }
 
 function getStateLabel(stateName, customStatesList) {
+  if (stateName === "FOCUSED") return "В фокусе";
   const cs = getCustomStateMeta(stateName, customStatesList);
   return (cs && cs.label) ? cs.label : String(stateName || "");
 }

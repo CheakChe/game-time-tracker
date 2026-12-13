@@ -13,6 +13,7 @@ from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from ..models import ScannedGame
 from ..network import INTEGRATION_HEALTH
+from .fs_probe import macos_launch_process_names
 
 __all__ = [
     "HorizonStoreScanner",
@@ -154,14 +155,20 @@ def scan_minecraft_games(
                 continue
             seen.add(version_id)
             title = "Minecraft" if len(version_ids) == 1 else f"Minecraft {version_id}"
+            version_dir = data_dir / "versions" / version_id
+            version_proc = proc_name
+            if IS_MACOS:
+                resolved = macos_launch_process_names(str(version_dir), executable, proc_name or "launcher")
+                if resolved:
+                    version_proc = resolved[0]
             games.append(
                 ScannedGame(
                     title=title,
                     store="minecraft",
                     app_id=version_id,
-                    install_dir=str(data_dir / "versions" / version_id),
+                    install_dir=str(version_dir),
                     executable_path=executable,
-                    process_name=proc_name,
+                    process_name=version_proc,
                     launch_uri="",
                     version=version_id,
                 )
@@ -305,6 +312,10 @@ def scan_horizon_games(
             executable = _horizon_launcher_executable(version_dir)
         played, last_upd = _horizon_playtime(launcher_dir)
         proc_name = Path(executable).name if executable else ("Horizon.app" if IS_MACOS else "horizon-launcher.exe")
+        if IS_MACOS:
+            resolved = macos_launch_process_names(str(version_dir), executable, proc_name or "horizon-launcher")
+            if resolved:
+                proc_name = resolved[0]
         games.append(
             ScannedGame(
                 title="Horizon",

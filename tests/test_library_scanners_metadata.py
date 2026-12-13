@@ -887,7 +887,8 @@ class TestScannersAndMetadata(unittest.TestCase):
             self.assertEqual({g.store for g in games}, {"minecraft"})
             self.assertEqual(games[0].title, "Minecraft 1.20.4")
             self.assertEqual(games[0].executable_path, str(launcher))
-            self.assertEqual(games[0].process_name, "launcher")
+            from tracker.platform_gate import IS_MACOS
+            self.assertEqual(games[0].process_name, "1.20.4.jar" if IS_MACOS else "launcher")
 
             horizon_dir = root / "horizon-launcher"
             selected = horizon_dir / "versions" / "nightly-test"
@@ -916,6 +917,56 @@ class TestScannersAndMetadata(unittest.TestCase):
             self.assertEqual(skipped[0].store_playtime_sec, 120.0)
             self.assertEqual(skipped[0].executable_path, str(binary))
             self.assertEqual(skipped[0].last_updated, datetime.fromtimestamp(1700000000).strftime("%Y-%m-%d"))
+
+
+    def test_macos_bundle_process_name_matches_psutil(self):
+        """Бандл без суффикса .app и .app с Mach-O дают имя процесса, а не stardew_valley.exe / Foo.app."""
+        from unittest import mock
+        from library.scanners.fs_probe import _guess_macos_app, macos_launch_process_names
+
+        macho = b"\xcf\xfa\xed\xfe" + b"\x00" * 64
+        plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>StardewValley</string>
+<key>CFBundleName</key><string>Stardew Valley</string>
+</dict></plist>
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Stardew Valley"
+            macos = root / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            (root / "Contents" / "Info.plist").write_text(plist, encoding="utf-8")
+            (macos / "StardewValley").write_text("#!/bin/bash\n", encoding="utf-8")
+            (macos / "Stardew Valley").write_bytes(macho)
+            terraria = Path(td) / "Terraria" / "Terraria.app" / "Contents" / "MacOS"
+            terraria.mkdir(parents=True)
+            (terraria.parent / "Info.plist").write_text(
+                plist.replace("StardewValley", "Terraria").replace("Stardew Valley", "Terraria"),
+                encoding="utf-8",
+            )
+            (terraria / "Terraria").write_text("#!/bin/bash\n", encoding="utf-8")
+            (terraria / "Terraria.bin.osx").write_bytes(macho)
+            with mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+                bundle, proc = _guess_macos_app(str(root), "Stardew Valley")
+                self.assertEqual(Path(bundle).name, "Stardew Valley")
+                self.assertEqual(proc, "Stardew Valley")
+                aliases = macos_launch_process_names(str(root), "", "stardew_valley.exe")
+                self.assertEqual(aliases[0], "Stardew Valley")
+                self.assertIn("StardewValley", aliases)
+                app_bundle, app_proc = _guess_macos_app(str(Path(td) / "Terraria"), "Terraria")
+                self.assertTrue(app_bundle.endswith("Terraria.app"))
+                self.assertEqual(app_proc, "Terraria")
+                app_aliases = macos_launch_process_names(
+                    str(Path(td) / "Terraria"),
+                    str(Path(td) / "Terraria" / "Terraria.app"),
+                    "Terraria.app",
+                )
+                self.assertEqual(app_aliases[0], "Terraria")
+                self.assertIn("Terraria.bin.osx", app_aliases)
+                self.assertIn("Terraria.bin.os", app_aliases)
+                kept = macos_launch_process_names(str(root), "", "Stardew Valley")
+                self.assertEqual(kept, [])
 
 
 if __name__ == "__main__":

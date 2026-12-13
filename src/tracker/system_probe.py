@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import os
+import re
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -617,6 +618,15 @@ class WindowsSystemProbe:
         return bool(ci.flags & self.CURSOR_SHOWING)
 
 
+def _runtime_markers_in_cmdline(cmdline: object, suffix: str) -> set[str]:
+    """Имена jar/dll из командной строки. В журнал и на диск не пишутся."""
+    if not isinstance(cmdline, (list, tuple)) or suffix not in {".jar", ".dll"}:
+        return set()
+    blob = " ".join(str(part) for part in cmdline)
+    pattern = r"([^\\/:\s\"']+\%s)" % suffix
+    return {match.group(1).lower() for match in re.finditer(pattern, blob, flags=re.IGNORECASE)}
+
+
 class PosixProcessProbe:
     """Список запущенных процессов без захвата экрана (macOS и Linux)."""
 
@@ -626,11 +636,23 @@ class PosixProcessProbe:
         names: set[str] = set()
         for proc in psutil.process_iter(["name"]):
             try:
-                name = proc.info.get("name")
+                name = str(proc.info.get("name") or "")
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
-            if name:
-                names.add(str(name).lower())
+            low = name.lower()
+            if low:
+                names.add(low)
+            if low in {"java", "javaw"}:
+                suffix = ".jar"
+            elif low == "dotnet":
+                suffix = ".dll"
+            else:
+                continue
+            try:
+                cmdline = proc.cmdline()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            names.update(_runtime_markers_in_cmdline(cmdline, suffix))
         return names
 
     def is_process_running(self, process_name: str) -> bool:

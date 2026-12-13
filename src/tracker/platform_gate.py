@@ -25,6 +25,9 @@ __all__ = [
     "SUPPORTS_DPAPI",
     "SUPPORTS_WIN32_GUI",
     "SUPPORTS_NATIVE_WINDOW",
+    "SUPPORTS_MENU_BAR",
+    "SUPPORTS_LOGIN_ITEM",
+    "SUPPORTS_KEYCHAIN",
     "platform_capabilities",
     "import_windows_module",
     "feature_unavailable_message",
@@ -46,6 +49,10 @@ SUPPORTS_DPAPI: bool = IS_WINDOWS
 SUPPORTS_WIN32_GUI: bool = IS_WINDOWS
 # pywebview: Edge WebView2 на Windows, Cocoa на macOS.
 SUPPORTS_NATIVE_WINDOW: bool = IS_WINDOWS or IS_MACOS
+# Аналоги Windows-трея, HKCU Run и DPAPI. Сами флаги трея/реестра/DPAPI остаются только Windows.
+SUPPORTS_MENU_BAR: bool = IS_MACOS
+SUPPORTS_LOGIN_ITEM: bool = IS_MACOS
+SUPPORTS_KEYCHAIN: bool = IS_MACOS
 
 
 def platform_capabilities() -> Dict[str, object]:
@@ -68,6 +75,9 @@ def platform_capabilities() -> Dict[str, object]:
         "winrt_ocr": SUPPORTS_WINRT_OCR,
         "dpapi": SUPPORTS_DPAPI,
         "native_window": SUPPORTS_NATIVE_WINDOW,
+        "menu_bar": SUPPORTS_MENU_BAR,
+        "login_item": SUPPORTS_LOGIN_ITEM,
+        "keychain": SUPPORTS_KEYCHAIN,
     }
 
 

@@ -68,6 +68,7 @@ for pkg in (
     "WebKit",
     "Quartz",
     "Cocoa",
+    "Security",
 ):
     p_datas, p_bins, p_hidden = _safe_collect_all(pkg)
     datas.extend(p_datas)

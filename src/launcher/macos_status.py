@@ -1,0 +1,181 @@
+"""Иконка в строке меню macOS — аналог системного трея Windows.
+
+Создаётся в главном потоке до webview.start(). Пункты те же: открыть, учёт запуска, выход.
+Win32-трей остаётся в tray.py и на macOS не запускается.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+from launcher.runtime import boot_log
+
+__all__ = ["MacStatusController", "build_status_menu_labels"]
+
+
+def build_status_menu_labels(tracking_running: bool) -> List[Tuple[str, str]]:
+    """Подписи меню строки меню. Учёт запуска, не живой трекинг Windows."""
+    track = "Остановить учёт запуска" if tracking_running else "Считать время запуска"
+    return [
+        ("open", "Открыть Game Time Tracker"),
+        ("toggle", track),
+        ("quit", "Выход"),
+    ]
+
+
+def _status_delegate_class():
+    import objc
+    from Foundation import NSObject
+
+    class StatusMenuDelegate(NSObject):
+        def init(self):
+            self = objc.super(StatusMenuDelegate, self).init()
+            if self is None:
+                return None
+            self.controller = None
+            return self
+
+        def menuWillOpen_(self, menu) -> None:
+            ctrl = self.controller
+            if ctrl is not None:
+                ctrl.fill_menu(menu)
+
+        def onOpen_(self, _sender) -> None:
+            ctrl = self.controller
+            if ctrl is not None:
+                ctrl.dispatch("open")
+
+        def onToggle_(self, _sender) -> None:
+            ctrl = self.controller
+            if ctrl is not None:
+                ctrl.dispatch("toggle")
+
+        def onQuit_(self, _sender) -> None:
+            ctrl = self.controller
+            if ctrl is not None:
+                ctrl.dispatch("quit")
+
+    return StatusMenuDelegate
+
+
+class MacStatusController:
+    """Держит NSStatusItem, пока приложение работает."""
+
+    def __init__(
+        self,
+        *,
+        on_show: Optional[Callable[[], None]] = None,
+        on_toggle_tracking: Optional[Callable[[], None]] = None,
+        on_quit: Optional[Callable[[], None]] = None,
+        is_tracking_running: Optional[Callable[[], bool]] = None,
+        icon_path: Optional[Path] = None,
+    ) -> None:
+        self._on_show = on_show
+        self._on_toggle_tracking = on_toggle_tracking
+        self._on_quit = on_quit
+        self._is_tracking_running = is_tracking_running
+        self._icon_path = Path(icon_path) if icon_path is not None else None
+        self._item = None
+        self._delegate = None
+        self._active = False
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    def dispatch(self, kind: str) -> bool:
+        """Выполняет пункт меню. Ошибку колбэка пишет в boot-лог и не роняет строку меню."""
+        cb: Optional[Callable[[], None]] = None
+        if kind == "open":
+            cb = self._on_show
+        elif kind == "toggle":
+            cb = self._on_toggle_tracking
+        elif kind == "quit":
+            cb = self._on_quit
+        else:
+            return False
+        if cb is None:
+            return True
+        try:
+            cb()
+        except Exception as exc:
+            boot_log(f"[MENU] Ошибка пункта «{kind}»: {type(exc).__name__}: {exc}")
+        return True
+
+    def fill_menu(self, menu) -> None:
+        """Пересобирает пункты в момент открытия, чтобы подпись учёта была актуальной."""
+        from AppKit import NSMenuItem
+
+        while menu.numberOfItems() > 0:
+            menu.removeItemAtIndex_(0)
+        running = bool(self._is_tracking_running and self._is_tracking_running())
+        actions = {"open": "onOpen:", "toggle": "onToggle:", "quit": "onQuit:"}
+        for kind, title in build_status_menu_labels(running):
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, actions[kind], "")
+            item.setTarget_(self._delegate)
+            item.setEnabled_(True)
+            menu.addItem_(item)
+
+    def start(self) -> bool:
+        """Ставит иконку в строку меню. Вне macOS и без AppKit возвращает False."""
+        if sys.platform != "darwin":
+            return False
+        if self._active and self._item is not None:
+            return True
+        try:
+            from AppKit import NSImage, NSMenu, NSStatusBar, NSVariableStatusItemLength
+        except ImportError as exc:
+            boot_log(f"[MENU] AppKit недоступен, строка меню не создана: {exc}")
+            return False
+        try:
+            # NSApplication уже создан pywebview. Повторный sharedApplication()
+            # до этого момента роняет процесс в _RegisterApplication.
+            delegate = _status_delegate_class().alloc().init()
+            delegate.controller = self
+            menu = NSMenu.alloc().init()
+            menu.setAutoenablesItems_(False)
+            menu.setDelegate_(delegate)
+            item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
+            item.setMenu_(menu)
+            self._apply_icon(item, NSImage)
+            self._delegate = delegate
+            self._item = item
+            self._active = True
+            return True
+        except Exception as exc:
+            boot_log(f"[MENU] Не удалось создать иконку в строке меню: {type(exc).__name__}: {exc}")
+            self._active = False
+            return False
+
+    def stop(self) -> None:
+        """Убирает иконку. Повторный вызов ничего не делает."""
+        item = self._item
+        self._item = None
+        self._delegate = None
+        self._active = False
+        if item is None or sys.platform != "darwin":
+            return
+        try:
+            from AppKit import NSStatusBar
+
+            NSStatusBar.systemStatusBar().removeStatusItem_(item)
+        except (ImportError, OSError, AttributeError, TypeError) as exc:
+            boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")
+
+    def _apply_icon(self, item, image_cls) -> None:
+        button = item.button() if hasattr(item, "button") else None
+        image = None
+        if self._icon_path is not None and self._icon_path.is_file():
+            try:
+                image = image_cls.alloc().initWithContentsOfFile_(str(self._icon_path))
+            except (OSError, AttributeError, TypeError):
+                image = None
+        if image is not None and button is not None:
+            image.setSize_((18, 18))
+            button.setImage_(image)
+        elif button is not None:
+            button.setTitle_("GTT")
+        if button is not None and hasattr(button, "setToolTip_"):
+            button.setToolTip_("Game Time Tracker")

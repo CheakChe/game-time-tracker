@@ -179,7 +179,34 @@ async function runImportAppSettingsJson(btnEl = null) {
   });
 }
 
+function _applyPlatformSettingsCopy() {
+  const mac = !!(STATE.platform && STATE.platform.os === "macos");
+  const title = document.getElementById("appSettingsPlatformTitle");
+  const closeText = document.getElementById("appSettingCloseToTrayText");
+  const startText = document.getElementById("appSettingStartMinText");
+  const autoText = document.getElementById("appSettingAutostartText");
+  if (title) {
+    title.textContent = mac ? "Строка меню и вход в macOS" : "Системный трей и запуск Windows";
+  }
+  if (closeText) {
+    closeText.textContent = mac
+      ? "При закрытии окна оставлять приложение в строке меню"
+      : "Сворачивать в системный трей при закрытии окна (трекер продолжит работу в фоне)";
+  }
+  if (startText) {
+    startText.textContent = mac
+      ? "При автовходе открывать свёрнутым в строку меню"
+      : "Запускать свёрнутым в трей при автозапуске Windows";
+  }
+  if (autoText) {
+    autoText.textContent = mac
+      ? "Запускать автоматически при входе в macOS"
+      : "Запускать автоматически при входе в Windows (HKCU Run)";
+  }
+}
+
 async function refreshAppSettingsModal() {
+  _applyPlatformSettingsCopy();
   if (!isApiReady()) return;
   const res = await callApi("get_app_settings", [], { silent: true });
   if (!res || !res.ok || !res.settings) return;
@@ -188,6 +215,7 @@ async function refreshAppSettingsModal() {
   const startMinCb = document.getElementById("appSettingStartMinCb");
   const autoCb = document.getElementById("appSettingAutostartCb");
   const hintEl = document.getElementById("appSettingsAutostartHint");
+  const mac = !!(STATE.platform && STATE.platform.os === "macos");
 
   const trayOk = res.tray_supported !== false;
   if (closeCb) {
@@ -206,11 +234,17 @@ async function refreshAppSettingsModal() {
     if (!res.autostart_supported) {
       hintEl.textContent = "Автозапуск и системный трей Windows недоступны в текущей ОС.";
     } else if (res.autostart_registered && !res.autostart_path_matches) {
-      hintEl.textContent = "Автозапуск включён в реестре, но указывает на другой путь — нажмите «Сохранить», чтобы обновить команду.";
+      hintEl.textContent = mac
+        ? "Автозапуск указывает на другой путь — нажмите «Сохранить», чтобы обновить команду."
+        : "Автозапуск включён в реестре, но указывает на другой путь — нажмите «Сохранить», чтобы обновить команду.";
     } else if (res.autostart_registered) {
-      hintEl.textContent = "Автозапуск активен (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).";
+      hintEl.textContent = mac
+        ? "Автозапуск активен и сработает при следующем входе в систему."
+        : "Автозапуск активен (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).";
     } else {
-      hintEl.textContent = "При сворачивании в трей открыть окно или выйти можно через иконку в области уведомлений.";
+      hintEl.textContent = mac
+        ? "Закрытое окно остаётся в строке меню. Автозапуск сработает при следующем входе."
+        : "При сворачивании в трей открыть окно или выйти можно через иконку в области уведомлений.";
     }
   }
 }

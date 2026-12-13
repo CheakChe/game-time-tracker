@@ -1,7 +1,8 @@
 """Учёт времени запуска процесса на macOS и Linux.
 
-Этот цикл не читает фокус окна, не снимает экран и не вызывает OCR.
-Живой трекинг Windows остаётся в TrackingController._async_loop.
+Цикл не снимает экран и не вызывает OCR. Живой трекинг Windows остаётся
+в TrackingController._async_loop. На macOS дополнительно отмечается передний
+план и простой: это «в фокусе», без чистой игры.
 """
 
 from __future__ import annotations
@@ -12,11 +13,14 @@ import threading
 import time
 from typing import Dict, List, Optional, Protocol, Set, Tuple
 
+from launcher.macos_presence import current_presence
 from launcher.runtime import boot_log
 from library.manager import GameLibraryManager
+from library.scanners.fs_probe import macos_launch_process_names
 from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
 from tracker.engine import GameTimeTracker
 from tracker.models import GameProfile
+from tracker.platform_gate import IS_MACOS
 from tracker.state import GameState, state_str
 from tracker.system_probe import PosixProcessProbe
 
@@ -49,6 +53,39 @@ class _LaunchedHost(Protocol):
         """Сообщает UI, что журнал сессий изменился."""
 
 
+def _drop_stored_process_name(name: str) -> bool:
+    """Старое имя .exe/.app или лаунчера не должно совпадать с чужим процессом."""
+    low = str(name or "").strip().lower()
+    if low.endswith((".exe", ".app", ".bat", ".cmd")):
+        return True
+    return low in {"launcher", "java", "javaw"} or low.endswith("-launcher") or low.endswith(" launcher")
+
+
+def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
+    """Подменяет .exe / имя .app / лаунчер на процесс игры. Файл профиля не меняется."""
+    names = macos_launch_process_names(
+        str(getattr(meta, "install_dir", "") or ""),
+        str(getattr(meta, "executable_path", "") or ""),
+        prof.process_name,
+    )
+    if not names:
+        return prof
+    updated = copy.copy(prof)
+    updated.process_names = list(prof.process_names or [])
+    old = str(prof.process_name or "").strip()
+    primary = names[0]
+    if primary.lower() != old.lower():
+        updated.process_name = primary
+        if old and not _drop_stored_process_name(old) and old.lower() not in {n.lower() for n in updated.process_names}:
+            updated.process_names.insert(0, old)
+    known = {n.lower() for n in updated.all_process_names()}
+    for name in names:
+        if name.lower() not in known:
+            updated.process_names.append(name)
+            known.add(name.lower())
+    return updated
+
+
 def _enabled_games(host: _LaunchedHost) -> Dict[str, GameProfile]:
     """Возвращает включённые профили. Один process_name — одна игра."""
     cached: Dict[str, GameProfile] = {}
@@ -56,6 +93,8 @@ def _enabled_games(host: _LaunchedHost) -> Dict[str, GameProfile]:
     for meta, prof in host._lib.list_games():
         if not prof.enabled:
             continue
+        if IS_MACOS:
+            prof = _profile_with_macos_names(meta, prof)
         key = str(prof.process_name or "").strip().lower()
         if not key or key in seen_proc:
             continue
@@ -153,7 +192,7 @@ async def _tick_launched_trackers(
     last_states: Dict[str, GameState],
     last_tick_mono: Dict[str, float],
 ) -> bool:
-    """Один тик: процесс запущен — UNFOCUSED, процесс исчез — закрыть интервал."""
+    """Один тик. На macOS метка фокуса ставится до step, без входа в захват экрана."""
     with host._lock:
         active: List[Tuple[str, GameTimeTracker]] = list(host.trackers.items())
     finished: List[str] = []
@@ -161,6 +200,11 @@ async def _tick_launched_trackers(
         if stop_evt.is_set():
             break
         tracker.debug = host.debug_enabled
+        tracker._presence = current_presence(
+            tracker.profile.all_process_names(),
+            running_procs,
+            float(tracker.profile.idle_timeout_sec),
+        )
         state = await tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs=running_procs)
         tick_now = time.monotonic()
         dt = max(0.0, min(5.0, tick_now - last_tick_mono.get(slug, tick_now)))

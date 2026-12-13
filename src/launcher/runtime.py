@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from tracker.capture import IS_WINDOWS
-from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, rotate_log_file
+from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, read_text_bounded, rotate_log_file
 
 __all__ = [
     "APP_CONFIG_PATH",
@@ -552,6 +552,33 @@ def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray
     return False
 
 
+def _activate_locked_macos_instance(lock_path: Path) -> None:
+    """Поднимает уже запущенное окно, если второй экземпляр не получил flock."""
+    if sys.platform != "darwin":
+        return
+    pid = 0
+    try:
+        text = read_text_bounded(lock_path, 64, errors="replace").strip()
+        pid = int(text) if text.isdigit() else 0
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        boot_log(f"Не удалось прочитать pid уже запущенного экземпляра: {type(exc).__name__}")
+        return
+    if pid <= 0 or pid == os.getpid():
+        return
+    try:
+        from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
+    except ImportError as exc:
+        boot_log(f"AppKit недоступен, окно уже запущенной копии не поднято: {exc}")
+        return
+    try:
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is None:
+            return
+        app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+    except (OSError, AttributeError, TypeError) as exc:
+        boot_log(f"Не удалось активировать уже запущенное окно: {type(exc).__name__}")
+
+
 def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
     """Гарантирует максимум 1 запущенный экземпляр лаунчера. Возвращает False, если копия уже работает."""
     global _SINGLE_INSTANCE_HANDLE
@@ -584,6 +611,7 @@ def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 fh.close()
+                _activate_locked_macos_instance(lock_path)
                 return False
             fh.write(str(os.getpid()))
             fh.flush()

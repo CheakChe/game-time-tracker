@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sys
 import threading
 import time
@@ -214,7 +215,7 @@ def _attach_window_events(
     window: Any,
     win_title: str,
     win_state: Dict[str, Any],
-    tray: Optional[TrayController],
+    tray: Any,
     force_quit_event: threading.Event,
     cleanup_once: Callable[[], None],
     need_manual_hide: bool,
@@ -314,6 +315,8 @@ def _attach_window_events(
 
 
 def main() -> None:
+    if IS_MACOS:
+        os.environ.setdefault("GTT_KEYCHAIN", "1")
     argv = sys.argv[1:]
     if "--self-check" in argv:
         sys.exit(run_self_check())
@@ -355,7 +358,7 @@ def main() -> None:
 
     server = None
     api = None
-    tray: Optional[TrayController] = None
+    tray: Any = None
     window = None
     force_quit_event = threading.Event()
     cleanup_lock = threading.Lock()
@@ -409,6 +412,18 @@ def main() -> None:
         if SUPPORTS_SYSTEM_TRAY:
             tray_started = tray.start()
             boot_log(f"TrayController started={tray_started}")
+        elif IS_MACOS:
+            from launcher.macos_status import MacStatusController
+
+            tray = MacStatusController(
+                on_show=tray._on_show,
+                on_toggle_tracking=tray._on_toggle_tracking,
+                on_quit=tray._on_quit,
+                is_tracking_running=tray._is_tracking_running,
+                icon_path=APP_ICON_PNG_PATH,
+            )
+            tray_started = True
+            boot_log("MacStatusController будет создан после окна Cocoa")
         else:
             boot_log("TrayController skipped: системный трей Windows на этой ОС не запускается")
 
@@ -466,6 +481,22 @@ def main() -> None:
             need_manual_hide=need_manual_hide,
             need_manual_maximize=need_manual_maximize,
         )
+        if IS_MACOS and tray is not None and not SUPPORTS_SYSTEM_TRAY:
+            def _install_mac_status() -> None:
+                from PyObjCTools import AppHelper
+
+                def _on_main() -> None:
+                    ok = tray.start()
+                    boot_log(f"MacStatusController started={ok}")
+                    if not ok and start_hidden:
+                        try:
+                            window.show()
+                        except Exception as exc:
+                            boot_log(f"window.show() после сбоя строки меню: {exc}")
+
+                AppHelper.callAfter(_on_main)
+
+            window.events.shown += _install_mac_status
 
         boot_log("Calling webview.start(debug=False)...")
         start_kwargs: Dict[str, Any] = {"debug": False}

@@ -12,9 +12,9 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from launcher.runtime import APP_DIR, IS_FROZEN, boot_log
+from launcher.launch_argv import AUTOSTART_CLI_FLAG, build_autostart_argv
+from launcher.runtime import boot_log
 from tracker.capture import IS_WINDOWS
-from tracker.io_utils import is_unc_or_control_path
 
 __all__ = [
     "AUTOSTART_CLI_FLAG",
@@ -28,7 +28,6 @@ __all__ = [
 
 AUTOSTART_REG_PATH: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME: str = "GameTimeTracker"
-AUTOSTART_CLI_FLAG: str = "--autostart"
 
 
 def _resolve_winreg(winreg_mod: Any = None) -> Any:
@@ -49,17 +48,6 @@ def is_autostart_supported(winreg_mod: Any = None) -> bool:
     return _resolve_winreg(winreg_mod) is not None
 
 
-def _validate_safe_command_path(raw_input: Path | str) -> Path:
-    raw_str = str(raw_input)
-    if not raw_str or is_unc_or_control_path(raw_str) or '"' in raw_str:
-        raise ValueError(f"Небезопасный путь для команды автозапуска: {raw_str!r}")
-    resolved = Path(raw_str).resolve()
-    res_str = str(resolved)
-    if not res_str or is_unc_or_control_path(res_str) or '"' in res_str:
-        raise ValueError(f"Небезопасный путь для команды автозапуска: {res_str!r}")
-    return resolved
-
-
 def build_autostart_command(
     *,
     frozen: Optional[bool] = None,
@@ -73,21 +61,10 @@ def build_autostart_command(
     - Dev (исходники): `"<path>/pythonw.exe" "<app_dir>/launcher.pyw" --autostart`
       (если `pythonw.exe` отсутствует рядом с `sys.executable`, используется сам `sys.executable`).
     """
-    is_frozen = IS_FROZEN if frozen is None else bool(frozen)
-    exe_path = _validate_safe_command_path(executable if executable is not None else sys.executable)
-
-    if is_frozen:
-        return f'"{exe_path}" {AUTOSTART_CLI_FLAG}'
-
-    target_exe = exe_path
-    if exe_path.name.lower() == "python.exe":
-        cand_pythonw = exe_path.with_name("pythonw.exe")
-        if cand_pythonw.is_file():
-            target_exe = _validate_safe_command_path(cand_pythonw)
-
-    root_dir = _validate_safe_command_path(app_dir if app_dir is not None else APP_DIR)
-    launcher_script = _validate_safe_command_path(root_dir / "launcher.pyw")
-    return f'"{target_exe}" "{launcher_script}" {AUTOSTART_CLI_FLAG}'
+    parts = build_autostart_argv(frozen=frozen, executable=executable, app_dir=app_dir)
+    if len(parts) == 2:
+        return f'"{parts[0]}" {parts[1]}'
+    return f'"{parts[0]}" "{parts[1]}" {parts[2]}'
 
 
 def get_autostart_status(
@@ -96,8 +73,18 @@ def get_autostart_status(
     frozen: Optional[bool] = None,
     executable: Optional[Path | str] = None,
     app_dir: Optional[Path | str] = None,
+    agents_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Читает фактическое состояние автозапуска из реестра Windows."""
+    """Читает автозапуск: LaunchAgent на macOS, реестр HKCU Run на Windows."""
+    if winreg_mod is None and sys.platform == "darwin":
+        from launcher.macos_login import get_macos_login_status
+
+        return get_macos_login_status(
+            agents_dir=agents_dir,
+            frozen=frozen,
+            executable=executable,
+            app_dir=app_dir,
+        )
     reg = _resolve_winreg(winreg_mod)
     if reg is None:
         return {
@@ -147,8 +134,19 @@ def set_autostart_enabled(
     frozen: Optional[bool] = None,
     executable: Optional[Path | str] = None,
     app_dir: Optional[Path | str] = None,
+    agents_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Включает или отключает запись автозапуска в `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`."""
+    """Включает автозапуск: LaunchAgent на macOS, HKCU Run на Windows."""
+    if winreg_mod is None and sys.platform == "darwin":
+        from launcher.macos_login import set_macos_login_enabled
+
+        return set_macos_login_enabled(
+            bool(enabled),
+            agents_dir=agents_dir,
+            frozen=frozen,
+            executable=executable,
+            app_dir=app_dir,
+        )
     reg = _resolve_winreg(winreg_mod)
     want = bool(enabled)
     if reg is None:

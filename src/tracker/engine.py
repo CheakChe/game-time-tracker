@@ -22,6 +22,7 @@ from .debug_log import (
 from .input_patterns import ACTIVITY_LABELS, InputPatternClassifier, sleep_with_toggle_poll
 from .io_utils import atomic_write_json
 from .models import GameProfile
+from .presence import presence_reason, presence_state
 from .signals import (
     GameLogTailer,
     TierSignals,
@@ -360,11 +361,12 @@ class GameTimeTracker:
         if not is_running:
             self._uipi_checked_pid = 0
             self._uipi_blocked = False
-        new_state = GameState.UNFOCUSED if is_running else GameState.NOT_RUNNING
-        self.last_decision_reason = "tier0_unfocused" if is_running else "tier0_not_running"
+        presence = str(getattr(self, "_presence", ""))
+        new_state = presence_state(is_running, presence)
+        self.last_decision_reason = presence_reason(is_running, presence)
         self.current_state = self.state_debouncer.update(new_state, immediate=True) or new_state
         self._handle_state_transition(self.current_state)
-        if is_running and self.debug:
+        if is_running and self.debug and new_state == GameState.UNFOCUSED:
             self._log_debug_skip(f"окно не в фокусе (fg={fg_proc or '—'}) — OCR на паузе", min_interval=8.0)
         return self.current_state
 
