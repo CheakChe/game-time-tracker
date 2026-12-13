@@ -185,6 +185,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
 
     def test_modular_ui_http_and_csp(self):
         """Этап 7: модульный UI (ui/index.html, styles.css, js/app.js), CSP-заголовок и удаление game_launcher_ui.html."""
+        import sys
         import urllib.error
         import urllib.request
         from launcher import http_server as l_http
@@ -209,7 +210,10 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                         csp = resp.headers.get("Content-Security-Policy") or ""
                         self.assertIn("default-src 'self'", csp)
                         self.assertIn("script-src 'self'", csp)
-                        self.assertIn("'unsafe-eval'", csp)
+                        if sys.platform == "darwin":
+                            self.assertIn("'unsafe-eval'", csp)
+                        else:
+                            self.assertNotIn("unsafe-eval", csp)
                         body = resp.read().decode("utf-8")
                         self.assertIn("/ui/css/tokens.css", body)
                         self.assertIn("/ui/js/app.js", body)

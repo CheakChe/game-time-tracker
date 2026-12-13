@@ -7,7 +7,7 @@ alwaysApply: true
 Этот файл пересобирается из него при старте сессии, перед каждым сообщением и после сохранения `agents.md`. Не редактируй его вручную.
 Перед правками кода прочитай `agents.md` с диска и следуй его текущему тексту. Если он отличается от копии ниже, верен файл на диске.
 
-<!-- source: agents.md sha256:45c296b96a341c6609e2620186563209a84f0c1f32f5a2a2e0e12102379e35d9 -->
+<!-- source: agents.md sha256:701f34798c6ec1fe869020204568494af6323b92cd166cc30b4830efe1cb7971 -->
 
 ## description: Архитектура, слои, правила разработки, инварианты и чек-лист проверки для Game Time Tracker.
 
@@ -148,7 +148,7 @@ alwaysApply: true
 
 * **Интроспекция `js_api`:** все внутренние атрибуты `LauncherApi` обязаны начинаться с `_` (`_window`, `_lib`, `_lock`, `_trackers` и т. д.). Публичные методы без `_` — только API-методы для фронтенда, возвращающие JSON-сериализуемый `dict` с ключом `"ok": bool`.
 
-* **Локальный HTTP-сервер (`launcher/http_server.py`):** строго проверять заголовок `Host` (`127.0.0.1:<port>` / `localhost:<port>`, без пустого `Host`); отдавать только `/` и `/index.html` → `src/ui/index.html` (с заголовком `Content-Security-Policy: default-src 'self'; script-src 'self'; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`), `ui/*` (`.html`/`.css`/`.js`/`.mjs`/`.svg`/`.png`/`.ico` с явным `Content-Type` и `Cache-Control: no-cache`), `app_icon.*` (`max-age=86400`) и изображения из `games/<slug>/assets/*` (`public, max-age=31536000, immutable`, с проверкой `validate_slug`), плюс `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` и `X-Frame-Options: DENY`; поддержка `HEAD`, явный `405 Method Not Allowed` (`Allow: GET, HEAD`) для прочих методов и лимит размера файла `MAX_STATIC_FILE_BYTES = 32 МБ` (`413`), запрет симлинков (`403`) и потоковую отдачу чанками по 64 КБ. Никакой отдачи `.json` / `.jsonl` по HTTP.
+* **Локальный HTTP-сервер (`launcher/http_server.py`):** строго проверять заголовок `Host` (`127.0.0.1:<port>` / `localhost:<port>`, без пустого `Host`); отдавать только `/` и `/index.html` → `src/ui/index.html` (с заголовком `Content-Security-Policy: default-src 'self'; script-src 'self'; img-src 'self' data:; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'` (на macOS в `script-src` добавляется `'unsafe-eval'`: WKWebView применяет CSP к мосту pywebview, который собирается через `new Function`)), `ui/*` (`.html`/`.css`/`.js`/`.mjs`/`.svg`/`.png`/`.ico` с явным `Content-Type` и `Cache-Control: no-cache`), `app_icon.*` (`max-age=86400`) и изображения из `games/<slug>/assets/*` (`public, max-age=31536000, immutable`, с проверкой `validate_slug`), плюс `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` и `X-Frame-Options: DENY`; поддержка `HEAD`, явный `405 Method Not Allowed` (`Allow: GET, HEAD`) для прочих методов и лимит размера файла `MAX_STATIC_FILE_BYTES = 32 МБ` (`413`), запрет симлинков (`403`) и потоковую отдачу чанками по 64 КБ. Никакой отдачи `.json` / `.jsonl` по HTTP.
 
 * **Закрытие игры:** сначала мягкий `WM_CLOSE` + ожидание до 5 с, принудительное завершение (`force=True`) — только после явного подтверждения.
 

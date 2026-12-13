@@ -828,7 +828,11 @@ class TestScannersAndMetadata(unittest.TestCase):
             (install / "Demo.app").mkdir(parents=True)
             acf = home / "steamapps" / "appmanifest_42.acf"
             acf.write_text('"appid" "42" "name" "Demo Game" "installdir" "Demo"\n', encoding="utf-8")
-            with mock.patch("library.scanners.steam.IS_MACOS", True), mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+            with (
+                mock.patch("library.scanners.steam.IS_MACOS", True),
+                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
+            ):
                 scanned = parse_steam_acf_file(acf)
             self.assertIsNotNone(scanned)
             self.assertEqual(scanned.process_name, "Demo.app")
@@ -847,7 +851,10 @@ class TestScannersAndMetadata(unittest.TestCase):
             conn.commit()
             conn.close()
             (install / "Hollow Knight.app").mkdir()
-            with mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+            with (
+                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+                mock.patch("tracker.io_utils.has_symlink_in_path", return_value=False),
+            ):
                 gog_games = _scan_gog_galaxy_installed(dbp)
             self.assertEqual(len(gog_games), 1)
             self.assertEqual(gog_games[0].title, "Hollow Knight")
@@ -857,16 +864,71 @@ class TestScannersAndMetadata(unittest.TestCase):
             self.assertEqual(gog_games[0].store_playtime_sec, 900)
             self.assertEqual(gog_games[0].process_name, "Hollow Knight.app")
 
-            found_apps = _guess_macos_app(str(install), "Demo Game")
+            with mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+                found_apps = _guess_macos_app(str(install), "Demo Game")
             self.assertEqual(found_apps[1], "Demo.app")
+
+            from library.manager import GameLibraryManager
+            from library.models import GameMeta
+            from library.scanners.fs_probe import is_game_installed
+
+            bundle = install / "Demo.app"
+            installed = GameMeta(
+                slug="demo",
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(bundle),
+                install_dir=str(install),
+            )
+            self.assertTrue(is_game_installed(installed))
+            stale = GameMeta(
+                slug="demo",
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(install / "Old Demo.app"),
+                install_dir=str(install),
+            )
+            self.assertTrue(is_game_installed(stale))
+            empty = home / "empty-install"
+            empty.mkdir()
+            missing = GameMeta(
+                slug="demo",
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(empty / "Missing.app"),
+                install_dir=str(empty),
+            )
+            self.assertFalse(is_game_installed(missing))
+
+            mgr = GameLibraryManager(home / "library")
+            meta, _prof = mgr.add_game(
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(bundle),
+                install_dir=str(install),
+            )
+            with (
+                mock.patch("library.manager.IS_MACOS", True),
+                mock.patch("library.models.IS_WINDOWS", False),
+                mock.patch("library.manager.has_symlink_in_path", return_value=False),
+                mock.patch("library.manager.subprocess.Popen") as popen,
+            ):
+                ok, msg = mgr.launch_game(meta.slug)
+            self.assertTrue(ok, msg)
+            popen.assert_called_once_with(["open", str(bundle)])
 
 
     def test_minecraft_and_horizon_installed_versions(self):
         """Официальный Minecraft берётся по client.jar, Horizon — по выбранной установленной версии."""
         from datetime import datetime
+        from unittest import mock
         from library.scanners.minecraft import scan_horizon_games, scan_minecraft_games
 
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("library.scanners.minecraft.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+        ):
             root = Path(td)
             data_dir = root / "minecraft"
             for version_id, with_jar in (("1.21.1", True), ("1.21.2-snapshot", False)):

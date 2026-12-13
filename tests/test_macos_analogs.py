@@ -111,6 +111,58 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertIn("ss14.loader.dll", dotnet_names)
 
 
+class MacosLockTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform != "win32", "flock есть только вне Windows")
+    def test_second_instance_does_not_erase_lock_pid(self) -> None:
+        """Вторая копия не обнуляет pid в lock-файле, иначе окно первой не поднять."""
+        import subprocess
+        import textwrap
+        import time
+
+        from launcher import runtime as rt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / ".launcher.lock"
+            holder = root / "hold_lock.py"
+            holder.write_text(
+                textwrap.dedent(
+                    f"""
+                    import fcntl
+                    import time
+                    from pathlib import Path
+                    path = Path({str(lock)!r})
+                    handle = open(path, "a+", encoding="utf-8")
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    handle.seek(0)
+                    handle.truncate()
+                    handle.write("424242")
+                    handle.flush()
+                    time.sleep(20)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen([sys.executable, str(holder)])
+            try:
+                for _ in range(50):
+                    if lock.is_file() and lock.read_text(encoding="utf-8").strip() == "424242":
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("держатель блокировки не записал pid")
+                with mock.patch.object(rt, "APP_DIR", root), mock.patch.object(rt, "IS_WINDOWS", False):
+                    self.assertFalse(rt.acquire_single_instance("Game Time Tracker"))
+                self.assertEqual(lock.read_text(encoding="utf-8").strip(), "424242")
+            finally:
+                proc.kill()
+                proc.wait(timeout=5)
+                handle = rt._SINGLE_INSTANCE_HANDLE
+                if handle not in (None, 0) and hasattr(handle, "close"):
+                    handle.close()
+                    rt._SINGLE_INSTANCE_HANDLE = None
+
+
 class MacosLoginAndMenuTests(unittest.TestCase):
     def test_capabilities_keep_windows_flags(self) -> None:
         caps = platform_capabilities()
@@ -213,7 +265,8 @@ class KeychainSecretTests(unittest.TestCase):
         set_keychain_hooks(_store, _load)
         sec.reset_secret_backend()
         try:
-            stored, encrypted = sec.protect_secret("super-secret", account="ra_api_key")
+            with mock.patch("library.secrets.SUPPORTS_DPAPI", False):
+                stored, encrypted = sec.protect_secret("super-secret", account="ra_api_key")
             self.assertTrue(encrypted)
             self.assertEqual(stored, "keychain:ra_api_key")
             self.assertNotIn("super-secret", stored)

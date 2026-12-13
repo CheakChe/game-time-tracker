@@ -496,7 +496,13 @@ def main() -> None:
 
                 AppHelper.callAfter(_on_main)
 
-            window.events.shown += _install_mac_status
+            # Скрытый автовход не шлёт shown, пока окно не откроют, а открыть его
+            # можно только из строки меню. loaded приходит после загрузки страницы
+            # и у скрытого окна тоже.
+            for _event_name in ("loaded", "shown"):
+                _event = getattr(window.events, _event_name, None)
+                if _event is not None:
+                    _event += _install_mac_status
 
         boot_log("Calling webview.start(debug=False)...")
         start_kwargs: Dict[str, Any] = {"debug": False}

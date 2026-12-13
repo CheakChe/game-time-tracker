@@ -1511,6 +1511,10 @@ class TestTrackerCore(unittest.TestCase):
             self.assertTrue(lit)
             self.assertGreater(lit[0]["launched_sec"], 0.0)
             self.assertEqual(lit[0]["real_play_sec"], 0.0)
+            best = launched["habits"]["best_day"]
+            self.assertEqual(best["day"], lit[0]["day"])
+            self.assertGreater(best["launched_sec"], 0.0)
+            self.assertEqual(best["real_play_sec"], 0.0)
 
             real = load_jsonl_analytics([jl], heatmap_color="real_play")
             self.assertEqual(real["habits"]["heatmap_color"], "real_play")

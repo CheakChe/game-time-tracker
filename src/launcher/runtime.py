@@ -605,14 +605,18 @@ def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
         try:
             import fcntl
             lock_path = APP_DIR / ".launcher.lock"
-            # Lock-файл удерживается открытым через fcntl.flock; атомарная замена здесь неприменима
-            fh = open(lock_path, "w", encoding="utf-8")
+            # Lock-файл удерживается открытым через fcntl.flock; атомарная замена здесь неприменима.
+            # "a+" не обнуляет pid уже запущенной копии, если flock не получен: режим "w"
+            # стирал файл до захвата блокировки, и второе окно некого было поднимать.
+            fh = open(lock_path, "a+", encoding="utf-8")
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 fh.close()
                 _activate_locked_macos_instance(lock_path)
                 return False
+            fh.seek(0)
+            fh.truncate()
             fh.write(str(os.getpid()))
             fh.flush()
             _SINGLE_INSTANCE_HANDLE = fh

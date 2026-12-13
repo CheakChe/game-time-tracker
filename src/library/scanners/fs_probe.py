@@ -31,6 +31,7 @@ __all__ = [
     "_guess_last_updated_from_fs",
     "_clean_fs_path",
     "_dir_has_game_exe",
+    "is_macos_app_bundle",
     "is_game_installed",
     "resolve_game_install_dir",
     "_clean_version_string",
@@ -558,6 +559,44 @@ def _clean_fs_path(p_str: str) -> str:
 _UNINSTALLER_EXE_RE = re.compile(r"^(?:unins\d*|uninstall.*|uninst.*)\.exe$", re.IGNORECASE)
 
 
+def is_macos_app_bundle(path: Path) -> bool:
+    """Каталог `.app` или бандл с `Contents/Info.plist`. Симлинк бандлом не считается."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+        if path.name.lower().endswith(".app"):
+            return True
+        info = path / "Contents" / "Info.plist"
+        return info.is_file() and not info.is_symlink()
+    except OSError:
+        return False
+
+
+def _dir_has_macos_app(root: Path, max_depth: int = 2) -> bool:
+    """Есть ли в папке игры бандл macOS не глубже max_depth."""
+    if is_macos_app_bundle(root):
+        return True
+    stack = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        child = Path(entry.path)
+                        if is_macos_app_bundle(child):
+                            return True
+                        if depth < max_depth:
+                            stack.append((child, depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
 def _dir_has_game_exe(root: Path, max_depth: int = 2) -> bool:
     """Быстрая проверка (до глубины max_depth), есть ли в папке хотя бы один .exe (кроме деинсталляторов)."""
     stack = [(root, 0)]
@@ -592,7 +631,8 @@ def is_game_installed(meta: GameMeta) -> bool:
         return True
     if exe_str:
         try:
-            if Path(exe_str).is_file():
+            exe_p = Path(exe_str)
+            if exe_p.is_file() or is_macos_app_bundle(exe_p):
                 return True
         except OSError:
             pass
@@ -601,9 +641,9 @@ def is_game_installed(meta: GameMeta) -> bool:
             dp = Path(dir_str)
             if dp.is_dir():
                 if exe_str:
-                    # exe по старому пути исчез (возможно, игра обновилась в другую подпапку,
-                    # либо была удалена с остатками конфигов) — проверяем наличие .exe внутри папки
-                    return _dir_has_game_exe(dp, max_depth=2)
+                    # Старый путь к бинарнику исчез — игра ещё установлена, если в папке
+                    # остался .exe (Windows) или бандл .app (macOS).
+                    return _dir_has_game_exe(dp, max_depth=2) or _dir_has_macos_app(dp, max_depth=2)
                 with os.scandir(dp) as it:
                     for _ in it:
                         return True

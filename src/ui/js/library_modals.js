@@ -158,7 +158,7 @@ async function openScanModal() {
     });
     if (!st.ok) {
       setHidden(progBox, true);
-      if (stEl) stEl.textContent = st.error || st.message || "Не удалось запустить сканирование";
+      if (stEl) stEl.textContent = st.error || "Не удалось запустить сканирование";
       return;
     }
     clearInterval(_scanPollTimer);
@@ -187,7 +187,7 @@ async function openScanModal() {
     const res = await callApi("scan_installed_games");
     if (!res || res.ok === false) {
       setHidden(progBox, true);
-      if (stEl) stEl.textContent = (res && (res.error || res.message)) || "Не удалось запустить сканирование";
+      if (stEl) stEl.textContent = (res && res.error) || "Не удалось запустить сканирование";
       return;
     }
     renderScannedList(res.games || []);

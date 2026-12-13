@@ -542,8 +542,14 @@ def _compute_streaks_and_heatmap(
 
     best_day_entry = None
     if by_day:
-        bd_k, bd_v = max(by_day.items(), key=lambda kv: kv[1]["real_play_sec"])
-        best_day_entry = {"day": bd_k, "real_play_sec": round(bd_v["real_play_sec"], 1), "deaths": int(bd_v["deaths"])}
+        best_metric = "launched_sec" if color_by == "launched" else "real_play_sec"
+        bd_k, bd_v = max(by_day.items(), key=lambda kv: float(kv[1].get(best_metric, 0.0)))
+        best_day_entry = {
+            "day": bd_k,
+            "real_play_sec": round(float(bd_v.get("real_play_sec", 0.0)), 1),
+            "launched_sec": round(float(bd_v.get("launched_sec", 0.0)), 1),
+            "deaths": int(bd_v["deaths"]),
+        }
 
     parsed_from = _parse_iso_day(date_from)
     parsed_to = _parse_iso_day(date_to)

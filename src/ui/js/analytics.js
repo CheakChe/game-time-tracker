@@ -330,7 +330,7 @@ function renderHeatmapAndDaily(habits, byDayObj, dFrom, dTo) {
       <div class="card">
         <div class="u-d-flex u-justify-space-between u-items-center u-gap-8px u-flex-wrap">
           <div class="card-title u-m-0">${esc(hmTitle)}</div>
-          ${habits.best_day ? `<span class="u-fs-11d5px u-c-text-dim">Рекорд: ${esc(habits.best_day.day)} (${fmtDur(habits.best_day.real_play_sec)})</span>` : ""}
+          ${habits.best_day ? `<span class="u-fs-11d5px u-c-text-dim">Рекорд: ${esc(habits.best_day.day)} (${fmtDur(habits.heatmap_color === "launched" ? (habits.best_day.launched_sec ?? habits.best_day.real_play_sec) : habits.best_day.real_play_sec)})</span>` : ""}
         </div>
         <div class="heatmap-container">
           <div class="heatmap-weekdays" aria-hidden="true">

@@ -82,6 +82,7 @@ from .network import (
     is_source_enabled,
 )
 from .scanners import normalize_title_key
+from .scanners.fs_probe import is_macos_app_bundle
 from .storage_maintenance import (
     inspect_storage as _storage_inspect,
     optimize_storage as _storage_optimize,
@@ -773,9 +774,7 @@ class GameLibraryManager:
                 exe_p = Path(meta.executable_path)
                 if has_symlink_in_path(exe_p):
                     return False, f"Символическая ссылка в пути к исполняемому файлу запрещена: {meta.executable_path}"
-                if not exe_p.is_file():
-                    return False, f"Исполняемый файл не найден: {meta.executable_path}"
-                cmd = [str(exe_p)]
+                parsed_args: List[str] = []
                 if meta.launch_args.strip():
                     try:
                         parsed_args = [
@@ -784,19 +783,28 @@ class GameLibraryManager:
                         ]
                     except ValueError:
                         parsed_args = meta.launch_args.strip().split()
-                    cmd.extend(parsed_args)
-                safe_idir = (
-                    meta.install_dir
-                    if (
+                if exe_p.is_file():
+                    cmd = [str(exe_p), *parsed_args]
+                    safe_idir = (
                         meta.install_dir
-                        and is_safe_local_dir_path(meta.install_dir)
-                        and not has_symlink_in_path(Path(meta.install_dir))
-                        and Path(meta.install_dir).is_dir()
+                        if (
+                            meta.install_dir
+                            and is_safe_local_dir_path(meta.install_dir)
+                            and not has_symlink_in_path(Path(meta.install_dir))
+                            and Path(meta.install_dir).is_dir()
+                        )
+                        else ""
                     )
-                    else ""
-                )
-                cwd = safe_idir or str(Path(meta.executable_path).parent)
-                subprocess.Popen(cmd, cwd=cwd)
+                    cwd = safe_idir or str(Path(meta.executable_path).parent)
+                    subprocess.Popen(cmd, cwd=cwd)
+                elif IS_MACOS and is_macos_app_bundle(exe_p):
+                    cmd = ["open", str(exe_p)]
+                    if parsed_args:
+                        cmd.append("--args")
+                        cmd.extend(parsed_args)
+                    subprocess.Popen(cmd)
+                else:
+                    return False, f"Исполняемый файл не найден: {meta.executable_path}"
             else:
                 return False, "Не указан путь к .exe или URI запуска. Укажите .exe в настройках игры."
 

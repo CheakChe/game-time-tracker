@@ -32,6 +32,7 @@ from launcher.runtime import (
 from library.models import validate_slug
 from library.network import INTEGRATION_HEALTH
 from tracker.io_utils import has_symlink_in_path
+from tracker.platform_gate import IS_MACOS
 
 __all__ = [
     "MAX_STATIC_FILE_BYTES",
@@ -61,12 +62,13 @@ STATIC_MIME_TYPES: Dict[str, str] = {
 }
 
 
-# 'unsafe-eval' нужен мосту pywebview: на macOS WKWebView применяет CSP
+# 'unsafe-eval' нужен мосту pywebview только на macOS: WKWebView применяет CSP
 # и к скриптам, вставленным через evaluateJavaScript, а API собирается через
-# new Function. Без этого window.pywebview.api остаётся пустым и сканер
-# показывает «игры не найдены», хотя Python так и не вызывался.
+# new Function. Без этого window.pywebview.api остаётся пустым. На Windows
+# WebView2 этот заголовок к вставленному мосту не применяет, CSP остаётся строгим.
+_SCRIPT_SRC = "script-src 'self' 'unsafe-eval'" if IS_MACOS else "script-src 'self'"
 UI_CONTENT_SECURITY_POLICY: str = (
-    "default-src 'self'; script-src 'self' 'unsafe-eval'; img-src 'self' data:; "
+    f"default-src 'self'; {_SCRIPT_SRC}; img-src 'self' data:; "
     "style-src 'self'; object-src 'none'; "
     "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 )
