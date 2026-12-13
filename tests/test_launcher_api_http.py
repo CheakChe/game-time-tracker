@@ -209,6 +209,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                         csp = resp.headers.get("Content-Security-Policy") or ""
                         self.assertIn("default-src 'self'", csp)
                         self.assertIn("script-src 'self'", csp)
+                        self.assertIn("'unsafe-eval'", csp)
                         body = resp.read().decode("utf-8")
                         self.assertIn("/ui/css/tokens.css", body)
                         self.assertIn("/ui/js/app.js", body)
@@ -508,6 +509,75 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_macos_app_bundle_stores_user_data_outside_bundle(self):
+        """macOS .app не пишет games/ и логи в Contents/MacOS. Портативный .exe по-прежнему рядом с бинарником."""
+        import sys
+
+        import launcher.runtime as l_rt
+
+        win_exe = Path("/tmp/GameTimeTracker/GameTimeTracker.exe")
+        win_paths = l_rt.resolve_runtime_paths(frozen=True, executable=win_exe, meipass=win_exe.parent / "_internal")
+        self.assertEqual(win_paths["app_dir"], win_exe.resolve().parent)
+
+        mac_exe = Path("/Applications/GameTimeTracker.app/Contents/MacOS/GameTimeTracker")
+        mac_bundle = Path("/Applications/GameTimeTracker.app/Contents/Frameworks")
+        mac_paths = l_rt.resolve_runtime_paths(frozen=True, executable=mac_exe, meipass=mac_bundle)
+        self.assertEqual(mac_paths["bundle_dir"], mac_bundle.resolve())
+        if sys.platform == "darwin":
+            expected = Path.home() / "Library" / "Application Support" / "GameTimeTracker"
+            self.assertEqual(mac_paths["app_dir"], expected)
+            self.assertNotIn(".app", str(mac_paths["app_dir"]))
+        else:
+            self.assertEqual(mac_paths["app_dir"], mac_exe.parent)
+
+    def test_bundle_icon_symlink_inside_app_is_served(self):
+        """PyInstaller: симлинк Frameworks/app_icon.png → Resources отдаётся, ссылка наружу — нет."""
+        import urllib.error
+        import urllib.request
+
+        import launcher.http_server as icon_http
+        from launcher.http_server import start_local_asset_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "GameTimeTracker.app"
+            frameworks = app / "Contents" / "Frameworks"
+            resources = app / "Contents" / "Resources"
+            data_dir = root / "data"
+            games = root / "games"
+            frameworks.mkdir(parents=True)
+            resources.mkdir()
+            data_dir.mkdir()
+            games.mkdir()
+            payload = b"\x89PNG\r\n\x1a\nBUNDLEICON"
+            (resources / "app_icon.png").write_bytes(payload)
+            (frameworks / "app_icon.png").symlink_to("../Resources/app_icon.png")
+            outside = root / "secret.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\nSECRET")
+            (data_dir / "app_icon.png").symlink_to(outside)
+
+            srv, port = start_local_asset_server(data_dir, games, bundle_dir=frameworks)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/app_icon.png", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), payload)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            (frameworks / "app_icon.png").unlink()
+            (frameworks / "app_icon.png").symlink_to(outside)
+            (data_dir / "app_icon.png").unlink()
+            with mock.patch.object(icon_http, "APP_ICON_PNG_PATH", data_dir / "missing.png"):
+                srv, port = start_local_asset_server(data_dir, games, bundle_dir=frameworks)
+                try:
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}/app_icon.png", timeout=3)
+                    self.assertEqual(ctx.exception.code, 403)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
     def test_release_self_check_and_packaging_version_consistency(self):
         """Проверка согласованности версий pyproject.toml <-> APP_VERSION, packaging/build_release.py и --self-check."""

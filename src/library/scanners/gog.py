@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from tracker.io_utils import open_sqlite_readonly
+from tracker.io_utils import loads_json_bounded, open_sqlite_readonly
 
 from ..models import IS_WINDOWS, ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .base import find_gog_galaxy_db
-from .fs_probe import guess_game_executable
+from .fs_probe import _guess_macos_app, guess_game_executable
 
 __all__ = [
     "GogStoreScanner",
     "_load_gog_galaxy_playtimes",
+    "_scan_gog_galaxy_installed",
     "scan_gog_games",
 ]
+
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 
@@ -56,11 +61,164 @@ def _load_gog_galaxy_playtimes(db_path_override: Optional[Path] = None) -> Dict[
     return out
 
 
-def scan_gog_games() -> List[ScannedGame]:
-    """Сканирует установленные игры GOG через реестр Windows."""
-    if not IS_WINDOWS:
+def _quote_sql_ident(name: str) -> str:
+    if not _SQL_IDENT_RE.match(name):
+        raise ValueError(f"Недопустимое имя SQL: {name}")
+    return f'"{name}"'
+
+
+def _gog_sqlite_tables(conn: sqlite3.Connection) -> Dict[str, str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    return {str(row[0]).lower(): str(row[0]) for row in rows if row and row[0]}
+
+
+def _gog_sqlite_columns(conn: sqlite3.Connection, table: str) -> Dict[str, str]:
+    rows = conn.execute(f"PRAGMA table_info({_quote_sql_ident(table)})").fetchall()
+    return {str(row[1]).lower(): str(row[1]) for row in rows if row and row[1]}
+
+
+def _gog_title_map(conn: sqlite3.Connection, tables: Dict[str, str]) -> Dict[str, str]:
+    """Возвращает {productId: title} из LimitedDetails или GamePieces."""
+    titles: Dict[str, str] = {}
+    limited = tables.get("limiteddetails")
+    if limited:
+        cols = _gog_sqlite_columns(conn, limited)
+        if "productid" in cols and "title" in cols:
+            sql = (
+                f"SELECT {_quote_sql_ident(cols['productid'])}, {_quote_sql_ident(cols['title'])} "
+                f"FROM {_quote_sql_ident(limited)}"
+            )
+            for pid, title in conn.execute(sql):
+                name = str(title or "").strip()
+                if pid is not None and name:
+                    titles[str(pid)] = name
+    if titles:
+        return titles
+    pieces = tables.get("gamepieces")
+    piece_types = tables.get("gamepiecetypes")
+    if not pieces or not piece_types:
+        return titles
+    gp_cols = _gog_sqlite_columns(conn, pieces)
+    gpt_cols = _gog_sqlite_columns(conn, piece_types)
+    if not {"releasekey", "gamepiecetypeid", "value"} <= set(gp_cols) or not {"id", "type"} <= set(gpt_cols):
+        return titles
+    sql = (
+        f"SELECT gp.{_quote_sql_ident(gp_cols['releasekey'])}, gp.{_quote_sql_ident(gp_cols['value'])} "
+        f"FROM {_quote_sql_ident(pieces)} gp "
+        f"JOIN {_quote_sql_ident(piece_types)} gpt "
+        f"ON gp.{_quote_sql_ident(gp_cols['gamepiecetypeid'])} = gpt.{_quote_sql_ident(gpt_cols['id'])} "
+        f"WHERE lower(gpt.{_quote_sql_ident(gpt_cols['type'])}) = ?"
+    )
+    for release_key, raw in conn.execute(sql, ("title",)):
+        rk = str(release_key or "")
+        if not rk.lower().startswith("gog_"):
+            continue
+        pid = rk.split("_", 1)[1]
+        if not pid or pid in titles or not isinstance(raw, str):
+            continue
+        try:
+            parsed = loads_json_bounded(raw, max_bytes=1024 * 1024, max_depth=8)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            name = str(parsed.get("title") or "").strip()
+            if name:
+                titles[pid] = name
+    return titles
+
+
+def _gog_installed_rows(conn: sqlite3.Connection, tables: Dict[str, str]) -> List[Tuple[str, str]]:
+    table = tables.get("installedbaseproducts")
+    if not table:
         return []
-    gog_playtimes = _load_gog_galaxy_playtimes()
+    cols = _gog_sqlite_columns(conn, table)
+    if "productid" not in cols:
+        return []
+    path_col = cols.get("installationpath") or cols.get("installpath") or cols.get("path")
+    id_sql = _quote_sql_ident(cols["productid"])
+    table_sql = _quote_sql_ident(table)
+    rows: List[Tuple[str, str]] = []
+    if path_col:
+        sql = f"SELECT {id_sql}, {_quote_sql_ident(path_col)} FROM {table_sql}"
+        for pid, path in conn.execute(sql):
+            if pid is None:
+                continue
+            rows.append((str(pid), str(path or "").strip()))
+    else:
+        for (pid,) in conn.execute(f"SELECT {id_sql} FROM {table_sql}"):
+            if pid is not None:
+                rows.append((str(pid), ""))
+    return rows
+
+
+def _scan_gog_galaxy_installed(db_path_override: Optional[Path] = None) -> List[ScannedGame]:
+    """Сканирует установленные игры GOG Galaxy по таблице InstalledBaseProducts."""
+    playtimes = _load_gog_galaxy_playtimes(db_path_override)
+    games: List[ScannedGame] = []
+    seen = set()
+    for dbp in find_gog_galaxy_db(db_path_override):
+        if not dbp.is_file():
+            continue
+        conn = None
+        try:
+            conn = open_sqlite_readonly(dbp, timeout=1.5)
+            tables = _gog_sqlite_tables(conn)
+            titles = _gog_title_map(conn, tables)
+            installed = _gog_installed_rows(conn, tables)
+        except (sqlite3.Error, OSError, ValueError) as e:
+            msg = str(e)
+            cat = "db_locked" if "locked" in msg.lower() else ("schema_changed" if "no such" in msg.lower() else "local_io")
+            INTEGRATION_HEALTH.record_error("gog_local", cat, f"Ошибка чтения установленных игр GOG Galaxy: {msg}", context=str(dbp))
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        for game_id, install_dir in installed:
+            if not game_id or game_id in seen:
+                continue
+            seen.add(game_id)
+            title = titles.get(game_id) or (Path(install_dir).name if install_dir else "") or f"GOG {game_id}"
+            exe_path, proc_name = "", ""
+            if install_dir:
+                exe_path, proc_name = _guess_macos_app(install_dir, title)
+                if not proc_name:
+                    exe_path, proc_name = guess_game_executable(install_dir, title)
+            if not proc_name:
+                proc_name = f"{slugify(title)}.exe"
+            games.append(
+                ScannedGame(
+                    title=title,
+                    store="gog",
+                    app_id=game_id,
+                    install_dir=install_dir,
+                    executable_path=exe_path,
+                    process_name=proc_name,
+                    launch_uri=f"goggalaxy://openGameView/{game_id}",
+                    size_bytes=0,
+                    version="",
+                    last_updated="",
+                    store_playtime_sec=float(playtimes.get(f"gog_{game_id}".lower()) or playtimes.get(game_id.lower()) or 0.0),
+                )
+            )
+        if games:
+            INTEGRATION_HEALTH.record_ok("gog_local", f"installed ({len(games)})")
+            break
+    return games
+
+
+def scan_gog_games(db_path_override: Optional[Path] = None) -> List[ScannedGame]:
+    """Сканирует установленные игры GOG: реестр Windows или база Galaxy на macOS."""
+    if not IS_WINDOWS:
+        return _scan_gog_galaxy_installed(db_path_override)
+    return _scan_gog_registry(db_path_override)
+
+
+def _scan_gog_registry(db_path_override: Optional[Path] = None) -> List[ScannedGame]:
+    """Сканирует установленные игры GOG через реестр Windows."""
+    gog_playtimes = _load_gog_galaxy_playtimes(db_path_override)
     games: List[ScannedGame] = []
     seen = set()
     try:

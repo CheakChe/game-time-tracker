@@ -18,6 +18,7 @@ from launcher.api_helpers import (
     validate_dialog_path,
 )
 from launcher.autostart import get_autostart_status, set_autostart_enabled
+from tracker.platform_gate import SUPPORTS_SYSTEM_TRAY
 from launcher.config import (
     CONFIG_MAX_BYTES,
     apply_portable_app_settings,
@@ -485,6 +486,7 @@ class SystemApiMixin:
             autostart_supported=bool(auto_status.get("supported", False)),
             autostart_registered=bool(auto_status.get("enabled", False)),
             autostart_path_matches=bool(auto_status.get("path_matches", False)),
+            tray_supported=SUPPORTS_SYSTEM_TRAY,
         )
 
     def set_app_settings(self, settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -517,5 +519,6 @@ class SystemApiMixin:
             autostart_supported=bool(auto_status.get("supported", False)),
             autostart_registered=bool(auto_status.get("enabled", False)),
             autostart_path_matches=bool(auto_status.get("path_matches", False)),
+            tray_supported=SUPPORTS_SYSTEM_TRAY,
             message="Настройки приложения сохранены.",
         )

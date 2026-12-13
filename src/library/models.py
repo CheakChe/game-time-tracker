@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import sys
 import urllib.parse
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -13,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from tracker.analytics_reports import PLAY_STATUS_LABELS_RU as _PLAY_STATUS_LABELS_RU
 from tracker.io_utils import is_unc_or_control_path
+from tracker.platform_gate import IS_WINDOWS
 
 __all__ = [
     "IS_WINDOWS",
@@ -38,8 +38,6 @@ __all__ = [
     "GameMeta",
     "ScannedGame",
 ]
-
-IS_WINDOWS = sys.platform == "win32"
 
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
@@ -281,7 +279,7 @@ class GameMeta:
     slug: str
     title: str
     process_name: str
-    store: str = "manual"           # steam | epic | gog | manual
+    store: str = "manual"           # steam | epic | gog | minecraft | horizon | manual
     app_id: str = ""                # Steam appid / Epic AppName / GOG gameID
     install_dir: str = ""
     executable_path: str = ""

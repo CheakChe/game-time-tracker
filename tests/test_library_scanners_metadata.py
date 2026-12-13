@@ -797,5 +797,126 @@ class TestScannersAndMetadata(unittest.TestCase):
             lib_net.set_network_policy(**prev)
 
 
+    def test_macos_store_locations_and_gog_galaxy_installed(self):
+        """macOS: Steam/Epic/GOG ищутся в Application Support, установленные игры GOG читаются из galaxy-2.0.db."""
+        from unittest import mock
+        from library.scanners.base import find_gog_galaxy_db, find_steam_roots
+        from library.scanners.epic import _discover_epic_paths
+        from library.scanners.fs_probe import _guess_macos_app
+        from library.scanners.gog import _scan_gog_galaxy_installed
+        from library.scanners.steam import parse_steam_acf_file
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            steam = home / "Library" / "Application Support" / "Steam"
+            steam.mkdir(parents=True)
+            with mock.patch("library.scanners.base.IS_MACOS", True), mock.patch("library.scanners.base.IS_WINDOWS", False), mock.patch("library.scanners.base.Path.home", return_value=home):
+                self.assertEqual(find_steam_roots(), [steam])
+                dbs = find_gog_galaxy_db()
+            self.assertIn(home / "Library" / "Application Support" / "GOG.com" / "Galaxy" / "storage" / "galaxy-2.0.db", dbs)
+            self.assertIn(Path("/Users/Shared/GOG.com/Galaxy/storage/galaxy-2.0.db"), dbs)
+            self.assertIn(Path("/Users/Shared/GOG.com/Galaxy/Storage/galaxy-2.0.db"), dbs)
+
+            with mock.patch("library.scanners.epic.IS_MACOS", True), mock.patch("library.scanners.epic.Path.home", return_value=home):
+                manifest_dirs, dat_files = _discover_epic_paths()
+            support = home / "Library" / "Application Support" / "Epic"
+            self.assertIn(support / "EpicGamesLauncher" / "Data" / "Manifests", manifest_dirs)
+            self.assertIn(support / "Epic Games Launcher" / "Data" / "Manifests", manifest_dirs)
+            self.assertIn(support / "EpicGamesLauncher" / "Data" / "LauncherInstalled.dat", dat_files)
+
+            install = home / "steamapps" / "common" / "Demo"
+            (install / "Demo.app").mkdir(parents=True)
+            acf = home / "steamapps" / "appmanifest_42.acf"
+            acf.write_text('"appid" "42" "name" "Demo Game" "installdir" "Demo"\n', encoding="utf-8")
+            with mock.patch("library.scanners.steam.IS_MACOS", True), mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+                scanned = parse_steam_acf_file(acf)
+            self.assertIsNotNone(scanned)
+            self.assertEqual(scanned.process_name, "Demo.app")
+            self.assertEqual(scanned.launch_uri, "steam://rungameid/42")
+
+            app_dir = home / "Library" / "Application Support" / "GOG.com" / "Galaxy" / "storage"
+            app_dir.mkdir(parents=True)
+            dbp = app_dir / "galaxy-2.0.db"
+            conn = sqlite3.connect(dbp)
+            conn.execute("CREATE TABLE LimitedDetails (productId INTEGER, title TEXT)")
+            conn.execute("CREATE TABLE InstalledBaseProducts (productId INTEGER, installationPath TEXT)")
+            conn.execute("CREATE TABLE GameTimes (releaseKey TEXT, minutesInGame INTEGER)")
+            conn.execute("INSERT INTO LimitedDetails VALUES (77, 'Hollow Knight')")
+            conn.execute("INSERT INTO InstalledBaseProducts VALUES (77, ?)", (str(install),))
+            conn.execute("INSERT INTO GameTimes VALUES ('gog_77', 15)")
+            conn.commit()
+            conn.close()
+            (install / "Hollow Knight.app").mkdir()
+            with mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+                gog_games = _scan_gog_galaxy_installed(dbp)
+            self.assertEqual(len(gog_games), 1)
+            self.assertEqual(gog_games[0].title, "Hollow Knight")
+            self.assertEqual(gog_games[0].store, "gog")
+            self.assertEqual(gog_games[0].app_id, "77")
+            self.assertEqual(gog_games[0].launch_uri, "goggalaxy://openGameView/77")
+            self.assertEqual(gog_games[0].store_playtime_sec, 900)
+            self.assertEqual(gog_games[0].process_name, "Hollow Knight.app")
+
+            found_apps = _guess_macos_app(str(install), "Demo Game")
+            self.assertEqual(found_apps[1], "Demo.app")
+
+
+    def test_minecraft_and_horizon_installed_versions(self):
+        """Официальный Minecraft берётся по client.jar, Horizon — по выбранной установленной версии."""
+        from datetime import datetime
+        from library.scanners.minecraft import scan_horizon_games, scan_minecraft_games
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "minecraft"
+            for version_id, with_jar in (("1.21.1", True), ("1.21.2-snapshot", False)):
+                ver = data_dir / "versions" / version_id
+                ver.mkdir(parents=True)
+                (ver / f"{version_id}.json").write_text("{}", encoding="utf-8")
+                if with_jar:
+                    (ver / f"{version_id}.jar").write_bytes(b"jar")
+            extra = data_dir / "versions" / "1.20.4"
+            extra.mkdir()
+            (extra / "1.20.4.jar").write_bytes(b"jar")
+            launcher = root / "Minecraft.app" / "Contents" / "MacOS" / "launcher"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"bin")
+
+            games = scan_minecraft_games(data_dir, launcher)
+            self.assertEqual([g.app_id for g in games], ["1.20.4", "1.21.1"])
+            self.assertEqual({g.store for g in games}, {"minecraft"})
+            self.assertEqual(games[0].title, "Minecraft 1.20.4")
+            self.assertEqual(games[0].executable_path, str(launcher))
+            self.assertEqual(games[0].process_name, "launcher")
+
+            horizon_dir = root / "horizon-launcher"
+            selected = horizon_dir / "versions" / "nightly-test"
+            selected.mkdir(parents=True)
+            (selected / ".installed").write_bytes(b"")
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / ".installed").write_bytes(b"")
+            (horizon_dir / "settings.json").write_text(
+                json.dumps({"selected": "../outside"}),
+                encoding="utf-8",
+            )
+            (horizon_dir / "instances.json").write_text(
+                json.dumps({"instances": {"horizon": {"played_secs": 120, "last_played": 1700000000}}}),
+                encoding="utf-8",
+            )
+            binary = root / "Horizon.app" / "Contents" / "MacOS" / "horizon-launcher"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"bin")
+
+            skipped = scan_horizon_games(horizon_dir, binary)
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(skipped[0].app_id, "nightly-test")
+            self.assertEqual(skipped[0].store, "horizon")
+            self.assertEqual(skipped[0].title, "Horizon")
+            self.assertEqual(skipped[0].store_playtime_sec, 120.0)
+            self.assertEqual(skipped[0].executable_path, str(binary))
+            self.assertEqual(skipped[0].last_updated, datetime.fromtimestamp(1700000000).strftime("%Y-%m-%d"))
+
+
 if __name__ == "__main__":
     unittest.main()

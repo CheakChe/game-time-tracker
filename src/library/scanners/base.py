@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import List, Optional, Protocol, runtime_checkable
 
 from tracker.io_utils import has_symlink_in_path, read_text_bounded
+from tracker.platform_gate import IS_MACOS
 from ..models import IS_WINDOWS, ScannedGame
 
 __all__ = [
@@ -81,6 +82,10 @@ def find_steam_roots(steam_root_override: Optional[Path] = None) -> List[Path]:
         for fallback in (Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")):
             if fallback.exists() and fallback not in roots:
                 roots.append(fallback)
+    if IS_MACOS:
+        mac_root = Path.home() / "Library" / "Application Support" / "Steam"
+        if mac_root.is_dir() and mac_root not in roots:
+            roots.append(mac_root)
     return roots
 
 
@@ -99,6 +104,15 @@ def find_gog_galaxy_db(db_path_override: Optional[Path] = None) -> List[Path]:
     default_db = Path(r"C:\ProgramData\GOG.com\Galaxy\storage\galaxy-2.0.db")
     if default_db not in candidates:
         candidates.append(default_db)
+    if IS_MACOS:
+        home_db = Path.home() / "Library" / "Application Support" / "GOG.com" / "Galaxy" / "storage" / "galaxy-2.0.db"
+        shared_variants = (
+            Path("/Users/Shared/GOG.com/Galaxy/storage/galaxy-2.0.db"),
+            Path("/Users/Shared/GOG.com/Galaxy/Storage/galaxy-2.0.db"),
+        )
+        for mac_db in (home_db, *shared_variants):
+            if mac_db not in candidates:
+                candidates.append(mac_db)
     return candidates
 
 

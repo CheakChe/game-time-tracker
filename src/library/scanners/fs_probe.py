@@ -24,6 +24,7 @@ __all__ = [
     "_GENERIC_PE_COMPANIES",
     "_UNINSTALLER_EXE_RE",
     "guess_game_executable",
+    "_guess_macos_app",
     "_compute_dir_size_bytes",
     "_guess_last_updated_from_fs",
     "_clean_fs_path",
@@ -106,6 +107,50 @@ def guess_game_executable(install_dir: str, game_title: str = "") -> Tuple[str, 
     best = candidates[0][1]
     return str(best), best.name
 
+
+def _guess_macos_app(install_dir: str, game_title: str = "") -> Tuple[str, str]:
+    """Ищет бандл .app в корне установки или на один уровень глубже."""
+    clean_dir = _clean_fs_path(install_dir)
+    if not clean_dir:
+        return "", ""
+    root = Path(clean_dir)
+    if has_symlink_in_path(root) or not root.is_dir():
+        return "", ""
+    title_tokens = set(re.findall(r"[a-z0-9]{3,}", (game_title or "").lower()))
+    found: List[Tuple[int, Path]] = []
+
+    def _consider(app: Path, *, at_root: bool) -> None:
+        if app.suffix.lower() != ".app" or not app.is_dir() or app.is_symlink():
+            return
+        low = app.stem.lower()
+        if any(tok in low for tok in IGNORED_EXE_TOKENS):
+            return
+        score = 20 if at_root else 0
+        stem_tokens = set(re.findall(r"[a-z0-9]{3,}", low))
+        score += 35 * len(title_tokens & stem_tokens)
+        found.append((score, app))
+
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return "", ""
+    for child in children:
+        if child.suffix.lower() == ".app":
+            _consider(child, at_root=True)
+            continue
+        if not child.is_dir() or child.is_symlink() or child.name.lower() in IGNORED_DIRS:
+            continue
+        try:
+            nested = list(child.iterdir())
+        except OSError:
+            continue
+        for app in nested:
+            _consider(app, at_root=False)
+    if not found:
+        return "", ""
+    found.sort(key=lambda item: item[0], reverse=True)
+    best = found[0][1]
+    return str(best), best.name
 
 
 def _compute_dir_size_bytes(path_str: str, max_seconds: float = 2.0) -> int:

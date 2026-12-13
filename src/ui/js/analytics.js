@@ -341,7 +341,10 @@ function renderHeatmapAndDaily(habits, byDayObj, dFrom, dTo) {
             <div class="heatmap-wrap">
               ${hm.map((c) => {
                 if (c.in_range === false) return `<div class="hm-cell hm-out"></div>`;
-                return `<div class="hm-cell ${c.level ? "hm-l" + c.level : ""}" title="${esc(c.day)}: ${fmtDur(c.real_play_sec)}${c.deaths ? ", Смерти: " + c.deaths : ""}"></div>`;
+                const shownSec = habits.heatmap_color === "launched" && c.launched_sec != null
+                  ? c.launched_sec
+                  : c.real_play_sec;
+                return `<div class="hm-cell ${c.level ? "hm-l" + c.level : ""}" title="${esc(c.day)}: ${fmtDur(shownSec)}${c.deaths ? ", Смерти: " + c.deaths : ""}"></div>`;
               }).join("")}
             </div>
           </div>

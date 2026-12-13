@@ -56,6 +56,7 @@ from library.scanners import is_game_installed
 from tracker.analytics import load_annotation_detail
 from tracker.timeline_cache import load_timeline_totals_cached
 from tracker.capture import IS_WINDOWS
+from tracker.platform_gate import platform_capabilities
 from tracker.engine import GameTimeTracker
 from tracker.io_utils import BoundedStatCache, file_stat_sig, has_symlink_in_path, is_unc_or_control_path
 from tracker.models import GameProfile
@@ -476,6 +477,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
             available_ocr=self._available_ocr,
             ui_prefs=load_ui_prefs(config_path=self._config_path),
             network_policy=get_public_network_policy(),
+            platform=platform_capabilities(),
         )
 
     def _list_games_for_live_state(self, now_mono: float) -> List[Tuple[GameMeta, GameProfile]]:

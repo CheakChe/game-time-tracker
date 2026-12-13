@@ -13,7 +13,7 @@ dependencies = [
     "psutil>=6.0,<8",
     "numpy>=2.0,<3",
     "opencv-python>=4.10,<6",
-    "dxcam>=0.3.0,<1",
+    "dxcam>=0.3.0,<1; sys_platform == 'win32'",
     "pillow>=10.0,<13",
     "winrt-runtime>=3.0,<5; sys_platform == 'win32'",
     "winrt-Windows.Foundation>=3.0; sys_platform == 'win32'",

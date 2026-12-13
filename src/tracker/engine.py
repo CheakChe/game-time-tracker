@@ -976,6 +976,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    from .platform_gate import SUPPORTS_LIVE_TRACKING
+    if not SUPPORTS_LIVE_TRACKING:
+        raise SystemExit("Живой трекинг поддерживается только на Windows.")
     args = parse_args()
     if args.profile and args.profile.exists():
         profile = GameProfile.from_json(args.profile, process_override=args.process)

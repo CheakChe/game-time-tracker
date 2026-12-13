@@ -7,10 +7,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from tracker.platform_gate import IS_MACOS
+
 from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .base import _read_text_bounded, find_steam_roots
-from .fs_probe import guess_game_executable
+from .fs_probe import _guess_macos_app, guess_game_executable
 
 __all__ = [
     "SteamStoreScanner",
@@ -75,7 +77,11 @@ def parse_steam_acf_file(acf_path: Path) -> Optional[ScannedGame]:
         return None
 
     full_install = acf_path.parent / "common" / installdir
-    exe_path, proc_name = guess_game_executable(str(full_install), name)
+    exe_path, proc_name = "", ""
+    if IS_MACOS:
+        exe_path, proc_name = _guess_macos_app(str(full_install), name)
+    if not proc_name:
+        exe_path, proc_name = guess_game_executable(str(full_install), name)
     if not proc_name:
         proc_name = f"{slugify(name)}.exe"
 

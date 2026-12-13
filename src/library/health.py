@@ -224,6 +224,8 @@ INTEGRATION_SPECS: Dict[str, Tuple[str, str]] = {
     "ubisoft_local": ("Ubisoft Connect локально", "local"),
     "ea_local": ("EA App / Origin локально", "local"),
     "itch_local": ("Itch.io (butler.db) локально", "local"),
+    "minecraft_local": ("Minecraft Launcher локально", "local"),
+    "horizon_local": ("Horizon локально", "local"),
     "emulators_local": ("Эмуляторы (RetroArch / RPCS3 / PCSX2)", "local"),
     "local_scan": ("Автоподхват управления (конфиги игр)", "local"),
     "secrets_dpapi": ("Хранилище секретов (Windows DPAPI)", "local"),

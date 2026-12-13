@@ -13,11 +13,7 @@ try:
 except ImportError:
     cv2 = None
 
-try:
-    import dxcam
-except ImportError:
-    dxcam = None
-
+from .platform_gate import IS_WINDOWS, import_windows_module
 from .models import _is_safe_template_path
 from .signals import (
     compute_frame_phash,
@@ -27,7 +23,6 @@ from .signals import (
 )
 from .state import GameState, _BUILTIN_STATE_VALUES
 from .system_probe import (
-    IS_WINDOWS,
     WindowsSystemProbe,
     clamp_region,
     extract_gamepad_roles,
@@ -39,6 +34,8 @@ from .system_probe import (
 if TYPE_CHECKING:
     from .classifier import TextStateClassifier
     from .models import GameProfile
+
+dxcam = import_windows_module("dxcam")
 
 __all__ = [
     "IS_WINDOWS",
@@ -437,6 +434,8 @@ class ScreenAnalyzer:
         enhance_dark: bool = False,
     ):
         """Готовит SoftwareBitmap (BGRA8) из BGR-кадра для WinRT OcrEngine."""
+        if not IS_WINDOWS:
+            raise RuntimeError("WinRT OCR доступен только в Windows.")
         from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
         from winrt.windows.storage.streams import DataWriter
 

@@ -123,6 +123,7 @@ def _build_extended_analytics(
     cs_map: Dict[str, Dict[str, bool]],
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    heatmap_color: str = "real_play",
 ) -> Tuple[Dict, Dict, Dict, Dict]:
     """Вычисляет расширенную аналитику: efficiency, sessions_summary, deaths_analytics, habits."""
     sorted_chron = sorted(recent_records, key=lambda x: x["sort_key"])
@@ -253,7 +254,11 @@ def _build_extended_analytics(
     sessions_summary = _aggregate_sessions_summary(sess_map)
     tilt_bursts = _compute_tilt_bursts(death_events_chron)
     current_streak, longest_streak, best_day_entry, heatmap = _compute_streaks_and_heatmap(
-        by_day, datetime.now().date(), date_from=date_from, date_to=date_to
+        by_day,
+        datetime.now().date(),
+        date_from=date_from,
+        date_to=date_to,
+        color_by=heatmap_color,
     )
     real_hours = total_real / 3600.0
     loading_sec = float(breakdown.get(GameState.LOADING.value, 0.0))
@@ -306,6 +311,7 @@ def _build_extended_analytics(
         "best_day": best_day_entry,
         "heatmap": heatmap,
         "heatmap_meta": _build_heatmap_meta(heatmap),
+        "heatmap_color": "launched" if heatmap_color == "launched" else "real_play",
     }
     return efficiency, sessions_summary, deaths_analytics, habits
 
@@ -361,6 +367,8 @@ def load_jsonl_analytics(
     exclude_session_ids: Optional[set[str]] = None,
     custom_states_map: Optional[Dict[str, Dict[str, bool]]] = None,
     game_key_by_path: Optional[Dict[Path, str]] = None,
+    *,
+    heatmap_color: str = "real_play",
 ) -> Dict:
     inv_map, cut_map, cs_map = _normalize_state_maps(
         count_inventory_map, count_cutscenes_map, custom_states_map
@@ -549,7 +557,7 @@ def load_jsonl_analytics(
     merged_records = _merge_adjacent_recent_records(recent_records)
     efficiency, sessions_summary, deaths_analytics, habits = _build_extended_analytics(
         recent_records, by_day, breakdown, total_launched, total_focused, total_real, total_deaths,
-        inv_map, cut_map, cs_map, date_from=date_from, date_to=date_to,
+        inv_map, cut_map, cs_map, date_from=date_from, date_to=date_to, heatmap_color=heatmap_color,
     )
     return {
         "totals": {

@@ -138,6 +138,8 @@ function storeLabel(st) {
     ubisoft: "Ubisoft Connect",
     ea: "EA App",
     itch: "Itch.io",
+    minecraft: "Minecraft",
+    horizon: "Horizon",
     emulator: "Эмулятор",
     manual: "Вручную",
   }[st] || st;

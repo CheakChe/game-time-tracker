@@ -43,6 +43,7 @@ from launcher.runtime import (
     show_fatal_box,
 )
 from launcher.tray import TrayController
+from tracker.platform_gate import IS_MACOS, SUPPORTS_LIVE_TRACKING, SUPPORTS_SYSTEM_TRAY, platform_capabilities
 
 __all__ = ["main", "run_self_check", "should_minimize_to_tray"]
 
@@ -320,6 +321,7 @@ def main() -> None:
 
     init_boot_logging()
     boot_log(f"Entered main() (autostart={launched_from_autostart})")
+    boot_log(f"Platform capabilities: {platform_capabilities()}")
     set_win32_app_id("GameTimeTracker.Launcher.1")
     if not acquire_single_instance("Game Time Tracker"):
         boot_log("Another instance is already running — focused existing window and exiting.")
@@ -386,6 +388,9 @@ def main() -> None:
         boot_log("Initializing LauncherApi...")
         api = LauncherApi(BASE_DIR, port, webview_mod=webview)
         boot_log("LauncherApi initialized OK")
+        if not SUPPORTS_LIVE_TRACKING:
+            boot_log("Starting launched-time accounting...")
+            boot_log(f"Launched-time accounting: {api.start_tracking()}")
 
         win_state = load_window_state()
         app_settings = load_app_settings()
@@ -400,8 +405,12 @@ def main() -> None:
             cleanup_once=_cleanup_once,
             win_state=win_state,
         )
-        tray_started = tray.start()
-        boot_log(f"TrayController started={tray_started}")
+        tray_started = False
+        if SUPPORTS_SYSTEM_TRAY:
+            tray_started = tray.start()
+            boot_log(f"TrayController started={tray_started}")
+        else:
+            boot_log("TrayController skipped: системный трей Windows на этой ОС не запускается")
 
         start_hidden = bool(
             launched_from_autostart
@@ -460,6 +469,8 @@ def main() -> None:
 
         boot_log("Calling webview.start(debug=False)...")
         start_kwargs: Dict[str, Any] = {"debug": False}
+        if IS_MACOS:
+            start_kwargs["gui"] = "cocoa"
         storage_dir = get_webview_storage_dir()
         if storage_dir is not None:
             start_kwargs["storage_path"] = str(storage_dir)

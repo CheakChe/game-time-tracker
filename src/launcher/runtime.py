@@ -83,6 +83,26 @@ def _resolve_icon_path(filename: str, app_dir: Path, bundle_dir: Path) -> Path:
     return app_dir / filename
 
 
+def _is_macos_app_bundle(exe_path: Path) -> bool:
+    """True, если исполняемый файл лежит в `Something.app/Contents/MacOS`."""
+    if exe_path.suffix:
+        return False
+    parts = exe_path.parts
+    if "Contents" not in parts or "MacOS" not in parts:
+        return False
+    return any(part.endswith(".app") for part in parts)
+
+
+def _frozen_user_data_dir(exe_path: Path) -> Path:
+    """Папка данных frozen-сборки. Внутри `.app` это Application Support, чтобы не писать в бандл."""
+    if sys.platform == "darwin" and _is_macos_app_bundle(exe_path):
+        override = os.environ.get("GTT_APP_DIR", "").strip()
+        if override:
+            return Path(override).expanduser()
+        return Path.home() / "Library" / "Application Support" / "GameTimeTracker"
+    return exe_path.parent
+
+
 def resolve_runtime_paths(
     *,
     frozen: Optional[bool] = None,
@@ -94,16 +114,17 @@ def resolve_runtime_paths(
     Вычисляет канонические пути приложения для source- и frozen-режимов (PyInstaller).
 
     - `app_dir` (`base_dir`): каталог пользовательских данных (`games/`, `logs/`, `app_config.json`).
-      В frozen-режиме — папка, в которой лежит `.exe`.
+      В Windows frozen-режиме — папка, в которой лежит `.exe`.
+      В macOS `.app` — `~/Library/Application Support/GameTimeTracker` (не `Contents/MacOS`).
     - `bundle_dir`: каталог read-only ресурсов сборки (`src/ui/`, встроенные иконки).
       В frozen-режиме — `sys._MEIPASS` (например, `_internal/` при `--onedir`).
     """
     is_frozen = IS_FROZEN if frozen is None else bool(frozen)
     if is_frozen:
         exe_path = Path(executable if executable is not None else sys.executable).resolve()
-        app_dir = exe_path.parent
+        app_dir = _frozen_user_data_dir(exe_path)
         raw_meipass = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
-        bundle_dir = Path(raw_meipass).resolve() if raw_meipass else app_dir
+        bundle_dir = Path(raw_meipass).resolve() if raw_meipass else exe_path.parent
     else:
         src_origin = Path(source_file if source_file is not None else __file__).resolve()
         app_dir = src_origin.parent.parent.parent
@@ -296,6 +317,8 @@ def init_boot_logging() -> None:
 
 def _load_win32_user32() -> Any:
     """Загружает `user32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
+    if sys.platform != "win32":
+        raise OSError("user32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -350,6 +373,8 @@ def _load_win32_user32() -> Any:
 
 def _load_win32_kernel32() -> Any:
     """Загружает `kernel32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
+    if sys.platform != "win32":
+        raise OSError("kernel32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -363,6 +388,8 @@ def _load_win32_kernel32() -> Any:
 
 def _load_win32_shell32() -> Any:
     """Загружает `shell32` через `WinDLL(..., use_last_error=True)` с явной сигнатурой AppUserModelID."""
+    if sys.platform != "win32":
+        raise OSError("shell32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -384,9 +411,11 @@ def show_fatal_box(title: str, message: str) -> None:
 
 
 def open_path_in_os(target: Path) -> None:
-    """Открывает файл или папку средствами ОС (Windows Explorer / xdg-open)."""
+    """Открывает файл или папку средствами ОС (Windows Explorer / macOS open / xdg-open)."""
     if IS_WINDOWS or sys.platform == "win32":
         os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
     else:
         subprocess.Popen(["xdg-open", str(target)])
 

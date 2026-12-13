@@ -78,6 +78,8 @@ def build_tray_menu_items(tracking_running: bool) -> List[Tuple[int, str]]:
 
 def _build_win32_bindings() -> Dict[str, Any]:
     """Инициализирует 64-bit Win32 структуры и argtypes/restype для трея."""
+    if not IS_WINDOWS or sys.platform != "win32":
+        raise OSError("Системный трей Win32 доступен только в Windows.")
     from ctypes import wintypes
 
     lresult_t = ctypes.c_ssize_t

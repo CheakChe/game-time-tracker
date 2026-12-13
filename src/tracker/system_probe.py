@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import os
-import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -15,6 +14,7 @@ except ImportError:
     psutil = None
 
 from .input_patterns import KEY_TOKEN_TO_VK, InputSample
+from .platform_gate import IS_WINDOWS
 
 __all__ = [
     "IS_WINDOWS",
@@ -24,9 +24,8 @@ __all__ = [
     "is_gamepad_active_sample",
     "extract_gamepad_roles",
     "WindowsSystemProbe",
+    "PosixProcessProbe",
 ]
-
-IS_WINDOWS = sys.platform == "win32"
 
 
 def clamp_region(
@@ -616,5 +615,38 @@ class WindowsSystemProbe:
         if not self._user32.GetCursorInfo(ctypes.byref(ci)):
             return False
         return bool(ci.flags & self.CURSOR_SHOWING)
+
+
+class PosixProcessProbe:
+    """Список запущенных процессов без захвата экрана (macOS и Linux)."""
+
+    def get_running_process_names(self) -> set[str]:
+        if psutil is None:
+            return set()
+        names: set[str] = set()
+        for proc in psutil.process_iter(["name"]):
+            try:
+                name = proc.info.get("name")
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            if name:
+                names.add(str(name).lower())
+        return names
+
+    def is_process_running(self, process_name: str) -> bool:
+        return str(process_name or "").lower() in self.get_running_process_names()
+
+    def get_foreground_info(self) -> Tuple[Optional[str], Optional[Tuple[int, int, int, int]]]:
+        """Фокус окна на этих ОС не читаем: запущенная игра учитывается и в фоне."""
+        return None, None
+
+    def get_foreground_window_meta(self) -> Dict[str, object]:
+        return {}
+
+    def get_monitors_with_names(self) -> List[Tuple[str, Tuple[int, int, int, int]]]:
+        return []
+
+    def clear_latched_tokens(self) -> None:
+        return None
 
 

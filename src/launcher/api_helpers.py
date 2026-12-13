@@ -614,6 +614,8 @@ _STORE_DISPLAY_RU = {
     "ubisoft": "Ubisoft Connect",
     "ea": "EA App",
     "itch": "Itch.io",
+    "minecraft": "Minecraft",
+    "horizon": "Horizon",
     "emulator": "Эмулятор",
     "manual": "Вручную (локальная установка)",
 }

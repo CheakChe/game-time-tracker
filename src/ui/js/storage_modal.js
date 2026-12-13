@@ -189,8 +189,15 @@ async function refreshAppSettingsModal() {
   const autoCb = document.getElementById("appSettingAutostartCb");
   const hintEl = document.getElementById("appSettingsAutostartHint");
 
-  if (closeCb) closeCb.checked = !!cfg.close_to_tray;
-  if (startMinCb) startMinCb.checked = !!cfg.start_minimized_to_tray;
+  const trayOk = res.tray_supported !== false;
+  if (closeCb) {
+    closeCb.checked = !!cfg.close_to_tray;
+    closeCb.disabled = !trayOk;
+  }
+  if (startMinCb) {
+    startMinCb.checked = !!cfg.start_minimized_to_tray;
+    startMinCb.disabled = !trayOk;
+  }
   if (autoCb) {
     autoCb.checked = !!cfg.autostart;
     autoCb.disabled = !res.autostart_supported;

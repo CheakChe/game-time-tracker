@@ -63,6 +63,7 @@ from .emulators import (
     scan_rpcs3_games,
 )
 from .itch import ItchStoreScanner, find_itch_butler_db, scan_itch_games
+from .minecraft import HorizonStoreScanner, MinecraftStoreScanner, scan_horizon_games, scan_minecraft_games
 from .ubisoft import UbisoftStoreScanner, build_ubisoft_scanned_game, scan_ubisoft_games
 from .xbox import XboxStoreScanner, parse_xbox_microsoft_game_config, scan_xbox_games
 from .steam import (
@@ -87,6 +88,8 @@ __all__ = [
     "UbisoftStoreScanner",
     "EaStoreScanner",
     "ItchStoreScanner",
+    "MinecraftStoreScanner",
+    "HorizonStoreScanner",
     "EmulatorRomScanner",
     "EMULATOR_ROM_EXTS",
     "parse_xbox_microsoft_game_config",
@@ -98,6 +101,8 @@ __all__ = [
     "scan_ea_games",
     "find_itch_butler_db",
     "scan_itch_games",
+    "scan_minecraft_games",
+    "scan_horizon_games",
     "parse_retroarch_playlist",
     "scan_rpcs3_games",
     "scan_pcsx2_roms",

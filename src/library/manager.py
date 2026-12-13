@@ -26,6 +26,7 @@ from tracker.io_utils import (
     read_json_file_bounded,
 )
 from tracker.models import GameProfile
+from tracker.platform_gate import IS_MACOS
 
 from .achievements import (
     add_custom_achievement_in_doc,
@@ -762,8 +763,10 @@ class GameLibraryManager:
                     return False, f"Недопустимый URI запуска (разрешены только игровые схемы, например steam://): {meta.launch_uri}"
                 if IS_WINDOWS:
                     os.startfile(meta.launch_uri)  # type: ignore[attr-defined]
+                elif IS_MACOS:
+                    subprocess.Popen(["open", meta.launch_uri])
                 else:
-                    return False, f"URI-запуск ({meta.launch_uri}) поддерживается только на Windows."
+                    return False, f"URI-запуск ({meta.launch_uri}) поддерживается только на Windows и macOS."
             elif meta.executable_path:
                 if not is_safe_local_executable_path(meta.executable_path):
                     return False, f"Небезопасный путь к исполняемому файлу (UNC и скрипты запрещены): {meta.executable_path}"

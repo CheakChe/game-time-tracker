@@ -75,6 +75,17 @@ const STATE = {
   selectedSlug: null,
   trackingRunning: false,
   trackingAutoStarted: false,
+  platform: {
+    os: "",
+    live_tracking: true,
+    launched_tracking: false,
+    system_tray: true,
+    autostart: true,
+    dxgi_capture: true,
+    winrt_ocr: true,
+    dpapi: true,
+    native_window: true,
+  },
   debugEnabled: false,
   networkPolicy: {
     offline_mode: false,

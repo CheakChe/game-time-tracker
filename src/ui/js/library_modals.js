@@ -107,7 +107,7 @@ function renderScannedList(games) {
         </div>
       </div>`;
     } else {
-      stEl.textContent = "Установленные игры в Steam / Epic / GOG не найдены.";
+      stEl.textContent = "Установленные игры в Steam, Epic, GOG, Minecraft и Horizon не найдены.";
     }
   }
   const listEl = document.getElementById("scanList");
@@ -141,7 +141,7 @@ async function openScanModal() {
   openModal("scanModal");
   const stEl = document.getElementById("scanStatus");
   const listEl = document.getElementById("scanList");
-  if (stEl) stEl.textContent = "Сканирую Steam, Epic Games и GOG...";
+  if (stEl) stEl.textContent = "Сканирую Steam, Epic, GOG, Minecraft и Horizon...";
   if (listEl) listEl.innerHTML = "";
   const progBox = document.getElementById("scanProgBox");
   if (progBox) {
@@ -156,7 +156,11 @@ async function openScanModal() {
       onError: showToast,
       fallbackError: "Сканирование уже идёт",
     });
-    if (!st.ok) return;
+    if (!st.ok) {
+      setHidden(progBox, true);
+      if (stEl) stEl.textContent = st.error || st.message || "Не удалось запустить сканирование";
+      return;
+    }
     clearInterval(_scanPollTimer);
     _scanPollTimer = setInterval(async () => {
       try {
@@ -181,7 +185,12 @@ async function openScanModal() {
     }, 220);
   } else {
     const res = await callApi("scan_installed_games");
-    renderScannedList((res && res.games) || []);
+    if (!res || res.ok === false) {
+      setHidden(progBox, true);
+      if (stEl) stEl.textContent = (res && (res.error || res.message)) || "Не удалось запустить сканирование";
+      return;
+    }
+    renderScannedList(res.games || []);
     await APP_HOOKS.checkNewIntegrationErrors("Сканирование ПК");
   }
 }

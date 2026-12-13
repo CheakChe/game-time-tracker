@@ -61,8 +61,12 @@ STATIC_MIME_TYPES: Dict[str, str] = {
 }
 
 
+# 'unsafe-eval' нужен мосту pywebview: на macOS WKWebView применяет CSP
+# и к скриптам, вставленным через evaluateJavaScript, а API собирается через
+# new Function. Без этого window.pywebview.api остаётся пустым и сканер
+# показывает «игры не найдены», хотя Python так и не вызывался.
 UI_CONTENT_SECURITY_POLICY: str = (
-    "default-src 'self'; script-src 'self'; img-src 'self' data:; "
+    "default-src 'self'; script-src 'self' 'unsafe-eval'; img-src 'self' data:; "
     "style-src 'self'; object-src 'none'; "
     "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 )
@@ -92,17 +96,82 @@ def _resolve_ui_root(base_root: Path, bundle_root: Path, ui_dir: Optional[Path])
     return (base_root / "src" / "ui").resolve()
 
 
-def _resolve_icon_asset(filename: str, base_root: Path, bundle_root: Path, fallback: Path) -> Path:
-    """Ищет иконку приложения в пользовательской папке, затем в ресурсах сборки."""
-    for cand in (
+def _app_bundle_root(bundle_root: Path) -> Path:
+    """Корень `.app`, если каталог бандла лежит внутри него. Иначе сам этот каталог."""
+    try:
+        current = bundle_root.resolve()
+    except OSError:
+        return bundle_root
+    for candidate in (current, *current.parents):
+        if candidate.name.endswith(".app"):
+            return candidate
+    return current
+
+
+def _follow_bundle_icon_symlink(path: Path, bundle_root: Path) -> Optional[Path]:
+    """
+    Разворачивает симлинк иконки внутри бандла.
+
+    PyInstaller кладёт файл в `Contents/Resources`, а в `Contents/Frameworks` оставляет
+    ссылку `app_icon.png -> ../Resources/app_icon.png`. Ссылка принимается только если
+    она сама лежит в каталоге бандла, а цель — обычный файл внутри того же `.app`.
+    """
+    try:
+        if not path.is_symlink():
+            return None
+        path.parent.resolve().relative_to(bundle_root.resolve())
+        resolved = path.resolve(strict=True)
+        container = _app_bundle_root(bundle_root)
+        rel = resolved.relative_to(container.resolve())
+    except (OSError, ValueError):
+        return None
+    if resolved.is_symlink() or not resolved.is_file():
+        return None
+    if has_symlink_in_path(rel, stop_at=container):
+        return None
+    return resolved
+
+
+def _resolve_icon_asset(
+    filename: str,
+    base_root: Path,
+    bundle_root: Path,
+    fallback: Path,
+) -> Tuple[Optional[Path], bool]:
+    """Ищет иконку. Второй флаг — встретился симлинк, который отдавать нельзя."""
+    rejected = False
+    candidates = (
         base_root / filename,
         base_root / "assets" / filename,
         bundle_root / filename,
         bundle_root / "assets" / filename,
-    ):
-        if cand.is_file():
-            return cand
-    return fallback
+        fallback,
+    )
+    seen: Set[Path] = set()
+    for cand in candidates:
+        try:
+            key = cand.absolute()
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            is_link = cand.is_symlink()
+        except OSError:
+            continue
+        if is_link:
+            followed = _follow_bundle_icon_symlink(cand, bundle_root)
+            if followed is not None:
+                return followed, False
+            rejected = True
+            continue
+        try:
+            if cand.is_file():
+                return cand, False
+        except OSError:
+            continue
+    return None, rejected
 
 
 def start_local_asset_server(
@@ -196,14 +265,15 @@ def start_local_asset_server(
                 if target.is_symlink() or _icon_has_symlink(target):
                     self.send_error(403)
                     return
-            elif rel == "app_icon.png":
-                target = _resolve_icon_asset("app_icon.png", base_root, bundle_root, APP_ICON_PNG_PATH)
-                if _icon_has_symlink(target):
-                    self.send_error(403)
+            elif rel in ("app_icon.png", "app_icon.ico"):
+                icon_name = "app_icon.png" if rel == "app_icon.png" else "app_icon.ico"
+                icon_fallback = APP_ICON_PNG_PATH if rel == "app_icon.png" else APP_ICON_ICO_PATH
+                target, rejected_link = _resolve_icon_asset(
+                    icon_name, base_root, bundle_root, icon_fallback
+                )
+                if target is None:
+                    self.send_error(403 if rejected_link else 404)
                     return
-                cache_control = "public, max-age=86400"
-            elif rel == "app_icon.ico":
-                target = _resolve_icon_asset("app_icon.ico", base_root, bundle_root, APP_ICON_ICO_PATH)
                 if _icon_has_symlink(target):
                     self.send_error(403)
                     return

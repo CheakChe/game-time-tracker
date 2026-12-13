@@ -18,6 +18,7 @@ from launcher.api_helpers import (
     validate_api_slug,
 )
 from tracker.analytics import load_annotation_detail, load_jsonl_analytics, load_session_detail
+from tracker.platform_gate import SUPPORTS_LIVE_TRACKING
 from tracker.analytics_reports import (
     build_nested_annotations_comparison,
     build_period_summary,
@@ -234,6 +235,7 @@ class TimelineApiMixin:
                 annotations=anns,
                 exclude_tests=bool(exclude_tests),
                 custom_states_map=cs_play_map,
+                heatmap_color="real_play" if SUPPORTS_LIVE_TRACKING else "launched",
             )
             data["annotations"] = anns
             data["custom_states"] = list(prof.custom_states or [])
@@ -306,6 +308,7 @@ class TimelineApiMixin:
             exclude_tests=bool(exclude_tests),
             custom_states_map=cs_play_map,
             game_key_by_path=game_key_by_path,
+            heatmap_color="real_play" if SUPPORTS_LIVE_TRACKING else "launched",
         )
         data["custom_states"] = all_custom_states
         meta_by_slug: Dict[str, Any] = {m.slug: m for m, _ in games}

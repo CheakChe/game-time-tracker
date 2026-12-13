@@ -894,5 +894,45 @@ class TestPythonArchitectureInvariants(unittest.TestCase):
         self.assertEqual(issues, [], "Нарушения гигиены импортов в tests/ (ruff F401/F811/F841):\n" + "\n".join(issues))
 
 
+class PlatformGateTests(unittest.TestCase):
+    def test_windows_only_modules_stay_unimported_off_windows(self) -> None:
+        import sys
+
+        from tracker.platform_gate import (
+            IS_MACOS,
+            IS_WINDOWS,
+            SUPPORTS_LIVE_TRACKING,
+            SUPPORTS_NATIVE_WINDOW,
+            import_windows_module,
+            platform_capabilities,
+        )
+
+        caps = platform_capabilities()
+        if sys.platform == "win32":
+            self.assertTrue(IS_WINDOWS)
+            self.assertTrue(SUPPORTS_LIVE_TRACKING)
+            self.assertTrue(caps["live_tracking"])
+            self.assertTrue(caps["native_window"])
+            self.assertEqual(caps["os"], "windows")
+            return
+
+        self.assertFalse(IS_WINDOWS)
+        self.assertFalse(SUPPORTS_LIVE_TRACKING)
+        self.assertIsNone(import_windows_module("dxcam"))
+        self.assertIsNone(import_windows_module("winrt.windows.media.ocr"))
+        self.assertFalse(caps["system_tray"])
+        self.assertFalse(caps["autostart"])
+        self.assertFalse(caps["dxgi_capture"])
+        self.assertFalse(caps["winrt_ocr"])
+        self.assertFalse(caps["dpapi"])
+        if sys.platform == "darwin":
+            self.assertTrue(IS_MACOS)
+            self.assertTrue(SUPPORTS_NATIVE_WINDOW)
+            self.assertEqual(caps["os"], "macos")
+        else:
+            self.assertFalse(IS_MACOS)
+            self.assertFalse(SUPPORTS_NATIVE_WINDOW)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -511,8 +511,13 @@ def _compute_streaks_and_heatmap(
     today_date: date,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    color_by: str = "real_play",
 ) -> Tuple[int, int, Optional[Dict], List[Dict]]:
-    """Считает текущий/максимальный стрик по дням, лучший день и календарь активности по неделям (Пн–Вс)."""
+    """Считает стрики, лучший день и календарь по неделям (Пн–Вс).
+
+    color_by="real_play" — интенсивность клеток по чистой игре (Windows).
+    color_by="launched" — по времени, пока процесс был запущен (macOS).
+    """
     active_days = sorted(d for d, v in by_day.items() if v["real_play_sec"] >= 60.0 or v["launched_sec"] >= 60.0)
     longest_streak = 0
     cur_streak = 0
@@ -562,8 +567,14 @@ def _compute_streaks_and_heatmap(
 
     start_iso = range_start.strftime("%Y-%m-%d")
     end_iso = range_end.strftime("%Y-%m-%d")
-    max_day_real = max(
-        (float(v["real_play_sec"]) for d_k, v in by_day.items() if start_iso <= d_k <= end_iso),
+    color_launched = color_by == "launched"
+    metric_key = "launched_sec" if color_launched else "real_play_sec"
+    max_day_metric = max(
+        (
+            float(v.get(metric_key, 0.0) if color_launched else v["real_play_sec"])
+            for d_k, v in by_day.items()
+            if start_iso <= d_k <= end_iso
+        ),
         default=0.0,
     )
     heatmap: List[Dict] = []
@@ -575,25 +586,31 @@ def _compute_streaks_and_heatmap(
         if in_range:
             dv = by_day.get(d_str)
             rsec = float(dv["real_play_sec"]) if dv else 0.0
+            lsec = float(dv.get("launched_sec", 0.0)) if dv else 0.0
             dths = int(dv["deaths"]) if dv else 0
-            if rsec <= 0:
+            shown = lsec if color_launched else rsec
+            if shown <= 0:
                 lvl = 0
-            elif max_day_real <= 0:
+            elif max_day_metric <= 0:
                 lvl = 1
             else:
-                ratio = rsec / max_day_real
+                ratio = shown / max_day_metric
                 lvl = 1 if ratio < 0.25 else (2 if ratio < 0.5 else (3 if ratio < 0.8 else 4))
         else:
             rsec = 0.0
+            lsec = 0.0
             dths = 0
             lvl = 0
-        heatmap.append({
+        cell = {
             "day": d_str,
             "real_play_sec": round(rsec, 1),
             "deaths": dths,
             "level": lvl,
             "in_range": in_range,
-        })
+        }
+        if color_launched:
+            cell["launched_sec"] = round(lsec, 1)
+        heatmap.append(cell)
 
     return current_streak, longest_streak, best_day_entry, heatmap
 

@@ -10,11 +10,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from tracker.io_utils import has_symlink_in_path, loads_json_bounded, read_bytes_bounded, read_text_bounded
+from tracker.platform_gate import IS_MACOS
 from ..models import IS_WINDOWS, ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .fs_probe import (
     _compute_dir_size_bytes,
     _guess_last_updated_from_fs,
+    _guess_macos_app,
     _guess_version_from_path,
     _pick_newer_version,
     guess_game_executable,
@@ -83,7 +85,11 @@ def parse_epic_manifest_file(item_path: Path) -> Optional[ScannedGame]:
         exe_path = str(cand)
         proc_name = cand.name
     if (not exe_path or not Path(exe_path).exists()) and install_dir:
-        g_exe, g_proc = guess_game_executable(install_dir, title)
+        g_exe, g_proc = ("", "")
+        if IS_MACOS:
+            g_exe, g_proc = _guess_macos_app(install_dir, title)
+        if not g_exe:
+            g_exe, g_proc = guess_game_executable(install_dir, title)
         if g_exe:
             exe_path, proc_name = g_exe, g_proc
     if not proc_name:
@@ -119,7 +125,7 @@ def _discover_epic_paths(
     manifests_dir_override: Optional[Path] = None,
     launcher_dat_override: Optional[Path] = None,
 ) -> Tuple[List[Path], List[Path]]:
-    """Находит все возможные папки Manifests и файлы LauncherInstalled.dat на Windows."""
+    """Находит папки Manifests и файлы LauncherInstalled.dat на Windows и macOS."""
     manifest_dirs: List[Path] = []
     dat_files: List[Path] = []
 
@@ -183,6 +189,14 @@ def _discover_epic_paths(
         _add_dir(la / "EpicGamesLauncher" / "Saved" / "Manifests")
         _add_dat(la / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat")
 
+    if IS_MACOS:
+        support = Path.home() / "Library" / "Application Support" / "Epic"
+        for launcher_name in ("EpicGamesLauncher", "Epic Games Launcher"):
+            data = support / launcher_name / "Data"
+            _add_dir(data / "Manifests")
+            _add_dat(data / "LauncherInstalled.dat")
+        _add_dat(support / "UnrealEngineLauncher" / "LauncherInstalled.dat")
+
     return manifest_dirs, dat_files
 
 
@@ -200,6 +214,10 @@ def _load_epic_catcache_titles(prog_data: Optional[Path] = None) -> Dict[str, st
         if os.environ.get("PROGRAMDATA"):
             candidates.append(Path(os.environ["PROGRAMDATA"]) / "Epic" / "EpicGamesLauncher" / "Data" / "Catalog" / "catcache.bin")
         candidates.append(Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Catalog\catcache.bin"))
+        if IS_MACOS:
+            support = Path.home() / "Library" / "Application Support" / "Epic"
+            for launcher_name in ("EpicGamesLauncher", "Epic Games Launcher"):
+                candidates.append(support / launcher_name / "Data" / "Catalog" / "catcache.bin")
 
     for cpath in candidates:
         if not cpath.exists() or has_symlink_in_path(cpath):
@@ -328,7 +346,11 @@ def parse_epic_launcher_installed_dat(
             else:
                 title = cleaned_folder or app_name
 
-        exe_path, proc_name = guess_game_executable(install_loc, title)
+        exe_path, proc_name = "", ""
+        if IS_MACOS:
+            exe_path, proc_name = _guess_macos_app(install_loc, title)
+        if not proc_name:
+            exe_path, proc_name = guess_game_executable(install_loc, title)
         if not proc_name:
             proc_name = f"{slugify(title)}.exe"
 

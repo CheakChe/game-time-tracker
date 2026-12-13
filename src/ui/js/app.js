@@ -99,11 +99,23 @@ let _liveTickCount = 0;
 function updateTopChrome() {
   const btn = document.getElementById("trackToggleBtn");
   if (btn) {
-    if (STATE.trackingRunning) {
-      btn.textContent = STATE.trackingAutoStarted ? "Остановить трекинг (авто)" : "Остановить трекинг";
+    const plat = STATE.platform;
+    const fullTrack = !plat || plat.live_tracking !== false;
+    const canTrack = fullTrack || !!(plat && plat.launched_tracking);
+    btn.disabled = !canTrack;
+    if (!canTrack) {
+      btn.textContent = "Трекинг только в Windows";
+      btn.title = "Захват экрана, OCR и опрос окна доступны только в Windows.";
+      btn.classList.remove("btn-track-on");
+    } else if (STATE.trackingRunning) {
+      btn.textContent = fullTrack
+        ? (STATE.trackingAutoStarted ? "Остановить трекинг (авто)" : "Остановить трекинг")
+        : "Остановить учёт запуска";
+      btn.title = fullTrack ? "" : "Считает, сколько времени процесс игры был запущен.";
       btn.classList.add("btn-track-on");
     } else {
-      btn.textContent = "Запустить трекинг";
+      btn.textContent = fullTrack ? "Запустить трекинг" : "Считать время запуска";
+      btn.title = fullTrack ? "" : "Считает, сколько времени процесс игры был запущен.";
       btn.classList.remove("btn-track-on");
     }
   }
@@ -199,8 +211,8 @@ async function renderMain() {
     if (STATE.games.length === 0) {
       main.innerHTML = renderEmptyState({
         title: "Добро пожаловать в Game Time Tracker",
-        subtitle: "Просканируйте установленные игры из Steam, Epic Games и GOG или добавьте .exe вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.",
-        actionHtml: `<button class="btn btn-primary" data-action="scan-open">Сканировать Steam / Epic / GOG</button>
+        subtitle: "Просканируйте установленные игры из Steam, Epic, GOG, Minecraft и Horizon или добавьте игру вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.",
+        actionHtml: `<button class="btn btn-primary" data-action="scan-open">Сканировать игры</button>
           <button class="btn" data-action="manual-open">+ Добавить .exe вручную</button>`,
       });
     } else {
@@ -283,6 +295,9 @@ async function bootstrap() {
   STATE.games = data.games || [];
   STATE.trackingRunning = !!data.tracking_running;
   STATE.trackingAutoStarted = !!data.tracking_auto_started;
+  if (data.platform && typeof data.platform === "object") {
+    STATE.platform = data.platform;
+  }
   STATE.debugEnabled = !!data.debug_enabled;
   if (Array.isArray(data.debug_lines) && data.debug_lines.length && !STATE.debugLines.length) {
     STATE.debugLines = data.debug_lines.slice(-500);

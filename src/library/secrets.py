@@ -11,9 +11,10 @@ from __future__ import annotations
 import base64
 import binascii
 import ctypes
-import sys
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from tracker.platform_gate import SUPPORTS_DPAPI
 
 from .network import INTEGRATION_HEALTH
 
@@ -157,7 +158,7 @@ def _get_backend() -> Tuple[Optional[Callable[[bytes], bytes]], Optional[Callabl
     with _SECRET_BACKEND_LOCK:
         if _CUSTOM_PROTECT_FN is not None and _CUSTOM_UNPROTECT_FN is not None:
             return _CUSTOM_PROTECT_FN, _CUSTOM_UNPROTECT_FN
-    if sys.platform == "win32":
+    if SUPPORTS_DPAPI:
         return _win32_dpapi_protect, _win32_dpapi_unprotect
     return None, None
 

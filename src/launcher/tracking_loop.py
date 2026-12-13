@@ -17,10 +17,12 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from launcher.launched_time import run_launched_time_loop
 from launcher.runtime import boot_log
 from library.manager import GameLibraryManager
 from library.models import GameMeta
-from tracker.capture import IS_WINDOWS, ScreenAnalyzer, WindowsSystemProbe
+from tracker.capture import ScreenAnalyzer, WindowsSystemProbe
+from tracker.platform_gate import SUPPORTS_LIVE_TRACKING
 from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
 from tracker.input_patterns import sleep_with_toggle_poll
 from tracker.engine import GameTimeTracker
@@ -258,8 +260,6 @@ class TrackingController:
                 self.auto_started = False
                 return True, "Трекинг переведён в ручной режим."
             return True, "Трекинг уже запущен."
-        if not IS_WINDOWS:
-            return False, "Живой трекинг поддерживается только на Windows."
         games = [(m, p) for m, p in self._lib.list_games() if p.enabled]
         if not games:
             return False, "Нет включённых игр для отслеживания."
@@ -276,7 +276,9 @@ class TrackingController:
             daemon=False,
         )
         self._worker_thread.start()
-        return True, "Трекинг запущен."
+        if SUPPORTS_LIVE_TRACKING:
+            return True, "Трекинг запущен."
+        return True, "Учёт времени запуска включён."
 
     def is_worker_alive(self) -> bool:
         """Возвращает True, если фоновый поток трекинга ещё не завершился."""
@@ -305,7 +307,10 @@ class TrackingController:
 
     def _run_worker(self, stop_evt: threading.Event) -> None:
         try:
-            asyncio.run(self._async_loop(stop_evt))
+            if SUPPORTS_LIVE_TRACKING:
+                asyncio.run(self._async_loop(stop_evt))
+            else:
+                asyncio.run(run_launched_time_loop(self, stop_evt))
         except Exception as e:
             tb = traceback.format_exc()
             boot_log(f"WORKER ERROR:\n{tb}")
@@ -323,7 +328,11 @@ class TrackingController:
         - Не читает диск на каждом тике (кэш профилей обновляется по флагу games_dirty или раз в 10 с).
         - Создаёт GameTimeTracker и инициализирует DXGI/OCR лениво только при появлении процесса игры.
         - На каждом тике обновляет tr.accumulator.add(st, dt) для живого счётчика секунд.
+
+        Только Windows: фокус окна, DXGI и OCR. На остальных ОС worker вызывает run_launched_time_loop.
         """
+        if not SUPPORTS_LIVE_TRACKING:
+            return
         probe = WindowsSystemProbe()
         screen: Optional[ScreenAnalyzer] = None
 
