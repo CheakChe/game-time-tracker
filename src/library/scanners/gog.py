@@ -13,7 +13,7 @@ from tracker.io_utils import loads_json_bounded, open_sqlite_readonly
 from ..models import IS_WINDOWS, ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .base import find_gog_galaxy_db
-from .fs_probe import _guess_macos_app, guess_game_executable
+from .fs_probe import guess_game_executable
 
 __all__ = [
     "GogStoreScanner",
@@ -183,9 +183,7 @@ def _scan_gog_galaxy_installed(db_path_override: Optional[Path] = None) -> List[
             title = titles.get(game_id) or (Path(install_dir).name if install_dir else "") or f"GOG {game_id}"
             exe_path, proc_name = "", ""
             if install_dir:
-                exe_path, proc_name = _guess_macos_app(install_dir, title)
-                if not proc_name:
-                    exe_path, proc_name = guess_game_executable(install_dir, title)
+                exe_path, proc_name = guess_game_executable(install_dir, title)
             if not proc_name:
                 proc_name = f"{slugify(title)}.exe"
             games.append(

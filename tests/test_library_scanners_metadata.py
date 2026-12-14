@@ -829,7 +829,7 @@ class TestScannersAndMetadata(unittest.TestCase):
             acf = home / "steamapps" / "appmanifest_42.acf"
             acf.write_text('"appid" "42" "name" "Demo Game" "installdir" "Demo"\n', encoding="utf-8")
             with (
-                mock.patch("library.scanners.steam.IS_MACOS", True),
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
                 mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
                 mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
             ):
@@ -852,6 +852,7 @@ class TestScannersAndMetadata(unittest.TestCase):
             conn.close()
             (install / "Hollow Knight.app").mkdir()
             with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
                 mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
                 mock.patch("tracker.io_utils.has_symlink_in_path", return_value=False),
             ):
@@ -916,6 +917,39 @@ class TestScannersAndMetadata(unittest.TestCase):
                 ok, msg = mgr.launch_game(meta.slug)
             self.assertTrue(ok, msg)
             popen.assert_called_once_with(["open", str(bundle)])
+
+
+    def test_guess_game_executable_resolves_macos_bundle(self):
+        """На macOS общий резолв предпочитает бандл .app, без macOS остаётся .exe."""
+        from unittest import mock
+        from library.scanners.fs_probe import guess_game_executable
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Demo"
+            root.mkdir()
+            (root / "Demo.app").mkdir()
+            (root / "Demo.exe").write_bytes(b"MZ" + b"0" * 1024)
+            exe_only = Path(td) / "ExeOnly"
+            exe_only.mkdir()
+            (exe_only / "Game.exe").write_bytes(b"MZ" + b"0" * 2048)
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+            ):
+                app_path, app_proc = guess_game_executable(str(root), "Demo")
+                exe_path, exe_proc = guess_game_executable(str(exe_only), "Game")
+            self.assertTrue(app_path.endswith("Demo.app"), app_path)
+            self.assertEqual(app_proc, "Demo.app")
+            self.assertTrue(exe_path.endswith("Game.exe"), exe_path)
+            self.assertEqual(exe_proc, "Game.exe")
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", False),
+                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+            ):
+                win_path, win_proc = guess_game_executable(str(root), "Demo")
+            self.assertTrue(win_path.endswith("Demo.exe"), win_path)
+            self.assertEqual(win_proc, "Demo.exe")
 
 
     def test_minecraft_and_horizon_installed_versions(self):

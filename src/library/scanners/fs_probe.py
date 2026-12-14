@@ -1,8 +1,9 @@
 """Локальные FS-эвристики, определение .exe и чтение PE-версий игр (слой library).
 
-Поиск бандла macOS и имена процессов Minecraft/Horizon живут в macos_bundle.py
-и store_clients.py. Публичные имена реэкспортируются отсюда, чтобы сканеры
-и лаунчер не меняли точку импорта.
+Поиск бандла macOS живёт в macos_bundle.py. guess_game_executable() на macOS
+сначала вызывает его, поэтому сканеры не дублируют ветку IS_MACOS.
+Имена процессов Minecraft/Horizon — в store_clients.py.
+Публичные имена реэкспортируются отсюда, чтобы сканеры и лаунчер не меняли точку импорта.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from tracker.io_utils import (
     loads_json_bounded,
     read_text_bounded,
 )
+from tracker.platform_gate import IS_MACOS
 from ..models import GameMeta
 from .base import IGNORED_DIRS, IGNORED_EXE_TOKENS, _clean_fs_path, _read_text_bounded
 from .macos_bundle import (
@@ -55,9 +57,15 @@ __all__ = [
 
 def guess_game_executable(install_dir: str, game_title: str = "") -> Tuple[str, str]:
     """
-    Ищет наиболее вероятный игровой .exe внутри install_dir.
+    Ищет наиболее вероятный игровой процесс внутри install_dir.
+    На macOS сначала бандл .app или папка с Contents/Info.plist, затем .exe.
     Возвращает (full_path, process_name).
     """
+    if IS_MACOS:
+        app_path, proc_name = _guess_macos_app(install_dir, game_title)
+        if app_path and proc_name:
+            return app_path, proc_name
+
     clean_dir = _clean_fs_path(install_dir)
     if not clean_dir:
         return "", ""

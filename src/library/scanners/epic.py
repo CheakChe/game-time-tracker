@@ -16,7 +16,6 @@ from ..network import INTEGRATION_HEALTH
 from .fs_probe import (
     _compute_dir_size_bytes,
     _guess_last_updated_from_fs,
-    _guess_macos_app,
     _guess_version_from_path,
     _pick_newer_version,
     guess_game_executable,
@@ -85,11 +84,7 @@ def parse_epic_manifest_file(item_path: Path) -> Optional[ScannedGame]:
         exe_path = str(cand)
         proc_name = cand.name
     if (not exe_path or not Path(exe_path).exists()) and install_dir:
-        g_exe, g_proc = ("", "")
-        if IS_MACOS:
-            g_exe, g_proc = _guess_macos_app(install_dir, title)
-        if not g_exe:
-            g_exe, g_proc = guess_game_executable(install_dir, title)
+        g_exe, g_proc = guess_game_executable(install_dir, title)
         if g_exe:
             exe_path, proc_name = g_exe, g_proc
     if not proc_name:
@@ -346,11 +341,7 @@ def parse_epic_launcher_installed_dat(
             else:
                 title = cleaned_folder or app_name
 
-        exe_path, proc_name = "", ""
-        if IS_MACOS:
-            exe_path, proc_name = _guess_macos_app(install_loc, title)
-        if not proc_name:
-            exe_path, proc_name = guess_game_executable(install_loc, title)
+        exe_path, proc_name = guess_game_executable(install_loc, title)
         if not proc_name:
             proc_name = f"{slugify(title)}.exe"
 
