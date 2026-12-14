@@ -200,7 +200,10 @@ def _build_win32_bindings() -> Dict[str, Any]:
 
 
 class TrayController:
-    """Управляет иконкой приложения в системном трее Windows и контекстным меню."""
+    """Управляет иконкой приложения в системном трее Windows и контекстным меню.
+
+    Вместе с MacStatusController удовлетворяет StatusController: start, stop, is_active.
+    """
 
     def __init__(
         self,

@@ -7,7 +7,7 @@ FOCUSED и AFK увеличивают «в фокусе», но не «чист�
 
 from __future__ import annotations
 
-from tracker.state import GameState
+from .state import GameState
 
 __all__ = ["presence_reason", "presence_state"]
 

@@ -830,7 +830,7 @@ class TestScannersAndMetadata(unittest.TestCase):
             acf.write_text('"appid" "42" "name" "Demo Game" "installdir" "Demo"\n', encoding="utf-8")
             with (
                 mock.patch("library.scanners.steam.IS_MACOS", True),
-                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
                 mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
             ):
                 scanned = parse_steam_acf_file(acf)
@@ -852,7 +852,7 @@ class TestScannersAndMetadata(unittest.TestCase):
             conn.close()
             (install / "Hollow Knight.app").mkdir()
             with (
-                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
                 mock.patch("tracker.io_utils.has_symlink_in_path", return_value=False),
             ):
                 gog_games = _scan_gog_galaxy_installed(dbp)
@@ -864,7 +864,7 @@ class TestScannersAndMetadata(unittest.TestCase):
             self.assertEqual(gog_games[0].store_playtime_sec, 900)
             self.assertEqual(gog_games[0].process_name, "Hollow Knight.app")
 
-            with mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+            with mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False):
                 found_apps = _guess_macos_app(str(install), "Demo Game")
             self.assertEqual(found_apps[1], "Demo.app")
 
@@ -922,12 +922,14 @@ class TestScannersAndMetadata(unittest.TestCase):
         """Официальный Minecraft берётся по client.jar, Horizon — по выбранной установленной версии."""
         from datetime import datetime
         from unittest import mock
-        from library.scanners.minecraft import scan_horizon_games, scan_minecraft_games
+        from library.scanners.horizon import scan_horizon_games
+        from library.scanners.minecraft import scan_minecraft_games
 
         with (
             tempfile.TemporaryDirectory() as td,
             mock.patch("library.scanners.minecraft.has_symlink_in_path", return_value=False),
-            mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
         ):
             root = Path(td)
             data_dir = root / "minecraft"
@@ -985,7 +987,7 @@ class TestScannersAndMetadata(unittest.TestCase):
         """Битый settings.json / instances.json пишется в INTEGRATION_HEALTH и не затирается record_ok."""
         from unittest import mock
         from library.network import INTEGRATION_HEALTH
-        from library.scanners.minecraft import scan_horizon_games
+        from library.scanners.horizon import scan_horizon_games
 
         def _health() -> dict:
             for item in INTEGRATION_HEALTH.get_summary()["integrations"]:
@@ -1010,7 +1012,8 @@ class TestScannersAndMetadata(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as td,
             mock.patch("library.scanners.minecraft.has_symlink_in_path", return_value=False),
-            mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
         ):
             root = Path(td)
             try:
@@ -1097,7 +1100,10 @@ class TestScannersAndMetadata(unittest.TestCase):
             )
             (terraria / "Terraria").write_text("#!/bin/bash\n", encoding="utf-8")
             (terraria / "Terraria.bin.osx").write_bytes(macho)
-            with mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False):
+            with (
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
+            ):
                 bundle, proc = _guess_macos_app(str(root), "Stardew Valley")
                 self.assertEqual(Path(bundle).name, "Stardew Valley")
                 self.assertEqual(proc, "Stardew Valley")

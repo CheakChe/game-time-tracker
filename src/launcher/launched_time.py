@@ -212,7 +212,7 @@ async def _tick_launched_trackers(
     last_states: Dict[str, GameState],
     last_tick_mono: Dict[str, float],
 ) -> bool:
-    """Один тик. На macOS метка фокуса ставится до step, без входа в захват экрана."""
+    """Один тик. На macOS метка фокуса передаётся в step и не пишет поле на трекер."""
     with host._lock:
         active: List[Tuple[str, GameTimeTracker]] = list(host.trackers.items())
     finished: List[str] = []
@@ -220,12 +220,16 @@ async def _tick_launched_trackers(
         if stop_evt.is_set():
             break
         tracker.debug = host.debug_enabled
-        tracker._presence = current_presence(
-            tracker.profile.all_process_names(),
-            running_procs,
-            float(tracker.profile.idle_timeout_sec),
+        state = await tracker.step(
+            fg_proc="",
+            bounds=(0, 0, 0, 0),
+            running_procs=running_procs,
+            presence=current_presence(
+                tracker.profile.all_process_names(),
+                running_procs,
+                float(tracker.profile.idle_timeout_sec),
+            ),
         )
-        state = await tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs=running_procs)
         tick_now = time.monotonic()
         dt = max(0.0, min(5.0, tick_now - last_tick_mono.get(slug, tick_now)))
         last_tick_mono[slug] = tick_now

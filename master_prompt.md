@@ -20,6 +20,7 @@
 1. **Каскад состояний:**
    - `NOT_RUNNING` — процесс `.exe` не запущен.
    - `UNFOCUSED` — игра запущена, но окно не в фокусе (Alt-Tab).
+   - `FOCUSED` — только macOS: процесс игры на переднем плане, без DXGI и без OCR. Это не чистая игра и не состояние для `keywords`. Профиль Windows его не выбирает.
    - `DEATH`, `LOADING`, `PAUSE`, `MENU`, `SETTINGS`, `INVENTORY`, `CUTSCENE`, `GAMEPLAY` (и опциональные `custom_states`) — определяются по WinRT OCR: побеждает состояние с **наибольшим счётом** (порог срабатывания ≥ 2), а порядок `DEATH > LOADING > PAUSE > MENU > SETTINGS > INVENTORY > CUTSCENE > GAMEPLAY` работает как тай-брейкер при равенстве счёта.
    - `CUTSCENE` — определяется либо по OCR-подсказкам (`keywords.CUTSCENE`, например `"пропустить"`, `"hold to skip"`), либо автоматически без ввода дольше `idle_timeout_sec` при движении кадра (`motion_mad >= motion_diff_threshold`) или кинематографичных чёрных полосах 21:9 (letterbox), с удержанием на медленных планах до 12 с и склейкой коротких фейдов в чёрный (< 5 с), максимум `max_cutscene_sec`, далее переходит в `AFK`.
    - `AFK` — нет ввода дольше `idle_timeout_sec` и кадр статичен.

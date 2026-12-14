@@ -62,8 +62,9 @@ from .emulators import (
     scan_pcsx2_roms,
     scan_rpcs3_games,
 )
+from .horizon import HorizonStoreScanner, scan_horizon_games
 from .itch import ItchStoreScanner, find_itch_butler_db, scan_itch_games
-from .minecraft import HorizonStoreScanner, MinecraftStoreScanner, scan_horizon_games, scan_minecraft_games
+from .minecraft import MinecraftStoreScanner, scan_minecraft_games
 from .ubisoft import UbisoftStoreScanner, build_ubisoft_scanned_game, scan_ubisoft_games
 from .xbox import XboxStoreScanner, parse_xbox_microsoft_game_config, scan_xbox_games
 from .steam import (

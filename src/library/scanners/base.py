@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import List, Optional, Protocol, runtime_checkable
 
-from tracker.io_utils import has_symlink_in_path, read_text_bounded
+from tracker.io_utils import has_symlink_in_path, is_unc_or_control_path, read_text_bounded
 from tracker.platform_gate import IS_MACOS
 from ..models import IS_WINDOWS, ScannedGame
 
@@ -15,6 +15,7 @@ __all__ = [
     "StoreScannerProtocol",
     "IGNORED_EXE_TOKENS",
     "IGNORED_DIRS",
+    "_clean_fs_path",
     "_read_text_bounded",
     "_read_reg_str",
     "find_steam_roots",
@@ -41,6 +42,14 @@ def _read_text_bounded(path: Path, max_bytes: int = 65536, encoding: str = "utf-
     if has_symlink_in_path(path):
         raise OSError(f"Символическая ссылка запрещена: {path}")
     return read_text_bounded(path, max_bytes=max_bytes, encodings=(encoding,), errors="ignore")
+
+
+def _clean_fs_path(p_str: str) -> str:
+    """Убирает кавычки и отклоняет UNC-пути и управляющие символы."""
+    cleaned = str(p_str or "").strip().strip('"').strip("'").strip()
+    if not cleaned or is_unc_or_control_path(cleaned):
+        return ""
+    return cleaned
 
 
 def _read_reg_str(hive: int, subkey: str, value_name: str) -> Optional[str]:

@@ -49,22 +49,34 @@ class MacosPresenceTests(unittest.TestCase):
             )
             tracker = GameTimeTracker(prof, probe=object(), screen=object())
             try:
-                tracker._presence = "front"
                 front = asyncio.run(
-                    tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs={"horizon-launcher"})
+                    tracker.step(
+                        fg_proc="",
+                        bounds=(0, 0, 0, 0),
+                        running_procs={"horizon-launcher"},
+                        presence="front",
+                    )
                 )
                 self.assertEqual(front, GameState.FOCUSED)
                 self.assertEqual(tracker.last_decision_reason, "tier0_front")
 
-                tracker._presence = "idle"
                 idle = asyncio.run(
-                    tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs={"horizon-launcher"})
+                    tracker.step(
+                        fg_proc="",
+                        bounds=(0, 0, 0, 0),
+                        running_procs={"horizon-launcher"},
+                        presence="idle",
+                    )
                 )
                 self.assertEqual(idle, GameState.AFK)
 
-                tracker._presence = ""
                 away = asyncio.run(
-                    tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs={"horizon-launcher"})
+                    tracker.step(
+                        fg_proc="",
+                        bounds=(0, 0, 0, 0),
+                        running_procs={"horizon-launcher"},
+                        presence="",
+                    )
                 )
                 self.assertEqual(away, GameState.UNFOCUSED)
                 self.assertEqual(tracker.last_decision_reason, "tier0_unfocused")
@@ -81,9 +93,13 @@ class MacosPresenceTests(unittest.TestCase):
             )
             tracker = GameTimeTracker(prof, probe=object(), screen=object())
             try:
-                tracker._presence = "front"
                 state = asyncio.run(
-                    tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs={"horizon-launcher"})
+                    tracker.step(
+                        fg_proc="",
+                        bounds=(0, 0, 0, 0),
+                        running_procs={"horizon-launcher"},
+                        presence="front",
+                    )
                 )
                 self.assertEqual(state, GameState.NOT_RUNNING)
             finally:
@@ -753,7 +769,9 @@ class ProcessResolveTests(unittest.TestCase):
             )
             prof = GameProfile(process_name="horizon-launcher")
             with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
-                "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+                "library.scanners.macos_bundle.has_symlink_in_path", return_value=False
+            ), mock.patch(
+                "library.scanners.store_clients.has_symlink_in_path", return_value=False
             ):
                 _label, running_client = compute_live_game_status(prof, None, False, {"horizonclient"}, meta)
                 _label, running_launcher = compute_live_game_status(prof, None, False, {"horizon-launcher"}, meta)
@@ -785,7 +803,7 @@ class ProcessResolveTests(unittest.TestCase):
             proc = self._proc(short, pid=15)
             fake = self._psutil([proc])
             with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
-                "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+                "library.scanners.macos_bundle.has_symlink_in_path", return_value=False
             ), mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch("tracker.system_probe.psutil", fake):
                 enabled = launched_time._enabled_games(host)
                 cached = runtime_match_profile(meta, prof)
@@ -841,7 +859,9 @@ class ProcessResolveTests(unittest.TestCase):
             host = mock.Mock()
             host._lib.list_games.return_value = rows
             with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
-                "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+                "library.scanners.macos_bundle.has_symlink_in_path", return_value=False
+            ), mock.patch(
+                "library.scanners.store_clients.has_symlink_in_path", return_value=False
             ):
                 enabled = launched_time._enabled_games(host)
         self.assertEqual(set(enabled), {"mc_1204", "mc_1214"})
@@ -880,8 +900,10 @@ class ProcessResolveTests(unittest.TestCase):
                 fake = self._psutil([java, finder])
                 with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
                     "launcher.process_match.IS_WINDOWS", False
-                ), mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch(
-                    "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+                ), mock.patch("launcher.api_helpers.IS_WINDOWS", False                ), mock.patch(
+                    "library.scanners.macos_bundle.has_symlink_in_path", return_value=False
+                ), mock.patch(
+                    "library.scanners.store_clients.has_symlink_in_path", return_value=False
                 ), mock.patch("tracker.system_probe.psutil", fake):
                     live = api.get_live_state()
                     boot = api.get_bootstrap()

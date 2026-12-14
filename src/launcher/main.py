@@ -15,7 +15,7 @@ import threading
 import time
 import traceback
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from launcher.api import LauncherApi
 from launcher.autostart import AUTOSTART_CLI_FLAG
@@ -42,6 +42,7 @@ from launcher.runtime import (
     set_win32_app_id,
     show_fatal_box,
 )
+from launcher.status_controller import StatusController
 from launcher.tray import TrayController
 from library.secrets import enable_keychain_backend
 from tracker.platform_gate import IS_MACOS, SUPPORTS_SYSTEM_TRAY, platform_capabilities
@@ -153,7 +154,7 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
     return 0 if report["ok"] else 1
 
 
-def _build_tray_controller(
+def _status_callbacks(
     *,
     win_title: str,
     api: LauncherApi,
@@ -161,8 +162,8 @@ def _build_tray_controller(
     force_quit_event: threading.Event,
     cleanup_once: Callable[[], None],
     win_state: Optional[Dict[str, Any]] = None,
-) -> TrayController:
-    """Создаёт TrayController с безопасными колбэками для окна и трекинга."""
+) -> Tuple[Callable[[], None], Callable[[], None], Callable[[], None], Callable[[], bool]]:
+    """Колбэки окна и трекинга. Их получает тот контроллер, который реально показывается."""
 
     def _show_window() -> None:
         win = get_window()
@@ -200,14 +201,69 @@ def _build_tray_controller(
                 boot_log(f"[TRAY] window.destroy() failed: {exc}")
         cleanup_once()
 
+    return _show_window, _toggle_tracking, _quit_app, lambda: bool(api._tracking_running)
+
+
+def _build_tray_controller(
+    *,
+    win_title: str,
+    api: LauncherApi,
+    get_window: Callable[[], Any],
+    force_quit_event: threading.Event,
+    cleanup_once: Callable[[], None],
+    win_state: Optional[Dict[str, Any]] = None,
+) -> TrayController:
+    """Windows-трей с теми же колбэками, что и строка меню macOS."""
+    on_show, on_toggle, on_quit, is_running = _status_callbacks(
+        win_title=win_title,
+        api=api,
+        get_window=get_window,
+        force_quit_event=force_quit_event,
+        cleanup_once=cleanup_once,
+        win_state=win_state,
+    )
     return TrayController(
         tooltip=win_title,
         ico_path=APP_ICON_ICO_PATH,
-        on_show=_show_window,
-        on_toggle_tracking=_toggle_tracking,
-        on_quit=_quit_app,
-        is_tracking_running=lambda: bool(api._tracking_running),
+        on_show=on_show,
+        on_toggle_tracking=on_toggle,
+        on_quit=on_quit,
+        is_tracking_running=is_running,
     )
+
+
+def _create_status_controller(
+    *,
+    win_title: str,
+    api: LauncherApi,
+    get_window: Callable[[], Any],
+    force_quit_event: threading.Event,
+    cleanup_once: Callable[[], None],
+    win_state: Optional[Dict[str, Any]] = None,
+) -> Optional[StatusController]:
+    """Один контроллер строки состояния для текущей ОС. Чужие поля не читаются."""
+    kwargs = dict(
+        win_title=win_title,
+        api=api,
+        get_window=get_window,
+        force_quit_event=force_quit_event,
+        cleanup_once=cleanup_once,
+        win_state=win_state,
+    )
+    if SUPPORTS_SYSTEM_TRAY:
+        return _build_tray_controller(**kwargs)
+    if IS_MACOS:
+        from launcher.macos_status import MacStatusController
+
+        on_show, on_toggle, on_quit, is_running = _status_callbacks(**kwargs)
+        return MacStatusController(
+            on_show=on_show,
+            on_toggle_tracking=on_toggle,
+            on_quit=on_quit,
+            is_tracking_running=is_running,
+            icon_path=APP_ICON_PNG_PATH,
+        )
+    return None
 
 
 def _attach_window_events(
@@ -397,7 +453,7 @@ def main() -> None:
         boot_log(f"Loaded window state: {win_state}; app settings: {app_settings}")
 
         win_title = "Game Time Tracker"
-        tray = _build_tray_controller(
+        tray = _create_status_controller(
             win_title=win_title,
             api=api,
             get_window=lambda: window,
@@ -406,23 +462,14 @@ def main() -> None:
             win_state=win_state,
         )
         tray_started = False
-        if SUPPORTS_SYSTEM_TRAY:
+        if tray is not None and SUPPORTS_SYSTEM_TRAY:
             tray_started = tray.start()
             boot_log(f"TrayController started={tray_started}")
-        elif IS_MACOS:
-            from launcher.macos_status import MacStatusController
-
-            tray = MacStatusController(
-                on_show=tray._on_show,
-                on_toggle_tracking=tray._on_toggle_tracking,
-                on_quit=tray._on_quit,
-                is_tracking_running=tray._is_tracking_running,
-                icon_path=APP_ICON_PNG_PATH,
-            )
+        elif tray is not None:
             tray_started = True
             boot_log("MacStatusController будет создан после окна Cocoa")
         else:
-            boot_log("TrayController skipped: системный трей Windows на этой ОС не запускается")
+            boot_log("Строка состояния пропущена: на этой ОС нет трея Windows и меню macOS")
 
         start_hidden = bool(
             launched_from_autostart

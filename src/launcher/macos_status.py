@@ -78,7 +78,10 @@ def _status_delegate_class():
 
 
 class MacStatusController:
-    """Держит NSStatusItem, пока приложение работает."""
+    """Держит NSStatusItem, пока приложение работает.
+
+    Вместе с TrayController удовлетворяет StatusController: start, stop, is_active.
+    """
 
     def __init__(
         self,
