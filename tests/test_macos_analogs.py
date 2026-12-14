@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import sys
 import tempfile
 import threading
@@ -14,7 +15,7 @@ from unittest import mock
 
 from launcher.api_helpers import close_game_processes, compute_live_game_status
 from launcher.launched_time import advance_auto_stop, run_launched_time_loop
-from launcher.process_match import snapshot_running_process_names
+from launcher.process_match import runtime_match_profile, snapshot_running_process_names
 from launcher.tracking_loop import TrackingController
 from library.models import GameMeta
 from tracker.analytics_segments import _is_real_state
@@ -22,6 +23,7 @@ from tracker.engine import GameTimeTracker
 from tracker.models import GameProfile
 from tracker.platform_gate import platform_capabilities
 from tracker.state import GameState
+from tracker.storage import JsonlSessionLogger
 from tracker.system_probe import PosixProcessProbe
 
 
@@ -786,12 +788,70 @@ class ProcessResolveTests(unittest.TestCase):
                 "library.scanners.fs_probe.has_symlink_in_path", return_value=False
             ), mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch("tracker.system_probe.psutil", fake):
                 enabled = launched_time._enabled_games(host)
+                cached = runtime_match_profile(meta, prof)
                 _label, is_run = compute_live_game_status(prof, None, False, {short.lower()}, meta)
                 closed = close_game_processes(meta, prof)
-        self.assertIn(short.lower(), enabled["game"].all_process_names())
+                log_path = Path(tmp) / "timeline.jsonl"
+                recorded = JsonlSessionLogger(log_path, enabled["game"].process_name).log_interval(
+                    GameState.FOCUSED, "2026-01-01T00:00:00", "2026-01-01T00:00:01", 1.0
+                )
+        match_names = enabled["game"].all_process_names()
+        self.assertEqual(enabled["game"].process_name, "game.exe")
+        self.assertEqual(recorded["process"], "game.exe")
+        self.assertIn(short.lower(), match_names)
+        self.assertNotIn("game.exe", match_names)
+        self.assertEqual(cached.process_name, "game.exe")
+        self.assertIn(short.lower(), cached.all_process_names())
+        self.assertNotIn("game.exe", cached.all_process_names())
+        cloned = copy.deepcopy(enabled["game"])
+        self.assertEqual(cloned.process_name, "game.exe")
+        self.assertIn(short.lower(), cloned.all_process_names())
+        self.assertNotIn("game.exe", cloned.all_process_names())
+        self.assertNotIn("_omit_primary_from_match", enabled["game"].to_dict())
+        self.assertEqual(prof.process_name, "game.exe")
+        self.assertEqual(prof.process_names, [])
+        self.assertIn("game.exe", prof.all_process_names())
         self.assertTrue(is_run)
         self.assertTrue(closed["ok"], closed)
         proc.terminate.assert_called_once()
+
+    def test_shared_client_jar_keeps_each_slug(self) -> None:
+        """Две версии с client.jar остаются в учёте, process_name для журнала берётся из профиля."""
+        import launcher.launched_time as launched_time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = []
+            for version, slug, enabled_flag in (
+                ("1.20.4", "mc_1204", True),
+                ("1.21.4", "mc_1214", True),
+                ("1.21.5", "mc_1215", False),
+            ):
+                ver = root / version
+                ver.mkdir()
+                (ver / "client.jar").write_bytes(b"PK")
+                meta = GameMeta(
+                    slug=slug,
+                    title=f"Minecraft {version}",
+                    process_name="Minecraft.app",
+                    install_dir=str(ver),
+                )
+                prof = GameProfile(process_name="Minecraft.app", enabled=enabled_flag)
+                rows.append((meta, prof))
+            host = mock.Mock()
+            host._lib.list_games.return_value = rows
+            with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+                "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+            ):
+                enabled = launched_time._enabled_games(host)
+        self.assertEqual(set(enabled), {"mc_1204", "mc_1214"})
+        for slug in ("mc_1204", "mc_1214"):
+            resolved = enabled[slug]
+            self.assertEqual(resolved.process_name, "Minecraft.app")
+            self.assertIn("client.jar", resolved.all_process_names())
+            self.assertNotIn("minecraft.app", resolved.all_process_names())
+        self.assertEqual(rows[0][1].process_name, "Minecraft.app")
+        self.assertEqual(rows[0][1].process_names, [])
 
     def test_live_state_and_close_see_minecraft_jar_while_tracking_off(self) -> None:
         """Выключенный трекинг и «Закрыть игру» видят Minecraft по jar внутри java."""

@@ -64,18 +64,18 @@ class _LaunchedHost(Protocol):
 
 
 def _enabled_games(host: _LaunchedHost) -> Dict[str, GameProfile]:
-    """Возвращает включённые профили с эффективными именами процессов. Один process_name — одна игра."""
+    """Включённые профили с именами для матчинга. Одна игра — один slug.
+
+    Общий рантайм (две версии Minecraft с client.jar) не выкидывает вторую игру.
+    """
     cached: Dict[str, GameProfile] = {}
-    seen_proc: Set[str] = set()
     for meta, prof in host._lib.list_games():
         if not prof.enabled:
             continue
-        prof = runtime_match_profile(meta, prof)
-        key = str(prof.process_name or "").strip().lower()
-        if not key or key in seen_proc:
+        slug = str(getattr(meta, "slug", "") or "").strip()
+        if not slug or slug in cached:
             continue
-        seen_proc.add(key)
-        cached[meta.slug] = prof
+        cached[slug] = runtime_match_profile(meta, prof)
     return cached
 
 

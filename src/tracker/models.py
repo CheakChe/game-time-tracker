@@ -394,10 +394,19 @@ class GameProfile:
     custom_states: List[Dict] = field(default_factory=list)
 
     def all_process_names(self) -> List[str]:
-        """Возвращает полный нормализованный список процессов игры (основной + дополнительные, lower)."""
+        """Имена для матчинга: каноническое и дополнительные, в нижнем регистре.
+
+        Копия профиля для macOS может исключить каноническое имя
+        (_omit_primary_from_match): в timeline.jsonl остаётся process_name
+        из profile.json, а совпадение идёт по process_names.
+        """
         out: List[str] = []
         seen: set[str] = set()
-        for raw in [self.process_name, *(self.process_names or [])]:
+        raw_names: List[str] = []
+        if not getattr(self, "_omit_primary_from_match", False):
+            raw_names.append(self.process_name)
+        raw_names.extend(self.process_names or [])
+        for raw in raw_names:
             low = str(raw or "").strip().lower()
             if low and low not in seen:
                 seen.add(low)

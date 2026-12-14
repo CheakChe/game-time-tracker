@@ -73,6 +73,8 @@
 
 * **Безопасность при активном трекинге:** перед любой внешней записью или перезаписью `timeline.jsonl` под `self._lock` и `tr.jsonl_logger.io_lock` (строгий порядок блокировок: `self._lock` → `tr.jsonl_logger.io_lock`, никогда не захватывать во время DXGI/OCR) обязательно вызывать `tr.jsonl_logger.close_in_place_interval()`, чтобы не повредить смещение открытого in-place интервала. Если изменение касается текущей живой сессии (`session_id == tr.jsonl_logger.session_id`), синхронизировать `tr.accumulator`.
 
+* **Канонический `process` в JSONL:** `JsonlSessionLogger` пишет `GameProfile.process_name` как в `profile.json`. `runtime_match_profile()` на macOS это поле не подменяет: Mach-O, jar, dll и усечённый comm дописываются только в `process_names` копии для матчинга, а `.exe` / `.app` / имя лаунчера из матчинга исключаются (`_omit_primary_from_match`, в файл не пишется). `_enabled_games()` оставляет каждую включённую игру по `slug`, даже если рантайм общий (`client.jar`).
+
 * **События и обратная совместимость:**
 
   * Имя события смерти в JSONL — `"event": "death"` (в парсерах сравнивать регистронезависимо: `str(rec.get("event") or "").lower() == "death"`).

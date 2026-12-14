@@ -1,8 +1,9 @@
 """Единый резолв запущенных процессов и эффективных имён игры.
 
 Учёт запуска, живой статус и «Закрыть игру» смотрят сюда: на macOS профиль
-с .exe, именем .app или лаунчером сопоставляется реальному процессу, а список
-процессов на macOS и Linux включает .jar и .dll из командной строки.
+с .exe, именем .app или лаунчером сопоставляется реальному процессу через
+process_names. Канонический process_name не меняется — его пишет timeline.jsonl.
+Список процессов на macOS и Linux включает .jar и .dll из командной строки.
 """
 
 from __future__ import annotations
@@ -25,8 +26,9 @@ __all__ = [
 _RESOLVE_TTL_SEC = 10.0
 _RESOLVE_CACHE_MAX = 256
 _ResolveKey = tuple[str, str, str, tuple[str, ...]]
-_ResolveNames = tuple[str, tuple[str, ...]]
-_RESOLVE_CACHE: dict[_ResolveKey, tuple[float, _ResolveNames | None]] = {}
+# process_names копии и флаг «не матчить канонический process_name».
+_ResolveExtra = tuple[tuple[str, ...], bool]
+_RESOLVE_CACHE: dict[_ResolveKey, tuple[float, _ResolveExtra | None]] = {}
 _RESOLVE_LOCK = threading.Lock()
 
 
@@ -39,7 +41,12 @@ def _drop_stored_process_name(name: str) -> bool:
 
 
 def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
-    """Подменяет .exe / имя .app / лаунчер на процесс игры. Файл профиля не меняется."""
+    """Дописывает имена процесса macOS в process_names. Канонический process_name не меняется.
+
+    JsonlSessionLogger пишет process_name в timeline.jsonl. .exe, .app и имя лаунчера
+    остаются в профиле, но не участвуют в матчинге: иначе совпадёт чужой процесс.
+    Файл профиля не меняется.
+    """
     names = macos_launch_process_names(
         str(getattr(meta, "install_dir", "") or ""),
         str(getattr(meta, "executable_path", "") or ""),
@@ -47,19 +54,24 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
     )
     if not names:
         return prof
-    updated = copy.copy(prof)
-    updated.process_names = list(prof.process_names or [])
-    old = str(prof.process_name or "").strip()
-    primary = names[0]
-    if primary.lower() != old.lower():
-        updated.process_name = primary
-        if old and not _drop_stored_process_name(old) and old.lower() not in {n.lower() for n in updated.process_names}:
-            updated.process_names.insert(0, old)
-    known = {n.lower() for n in updated.all_process_names()}
+    primary = str(prof.process_name or "").strip()
+    omit_primary = bool(primary) and _drop_stored_process_name(primary)
+    extras = list(prof.process_names or [])
+    known = {str(item).strip().lower() for item in extras if str(item).strip()}
+    if not omit_primary and primary:
+        known.add(primary.lower())
     for name in names:
-        if name.lower() not in known:
-            updated.process_names.append(name)
-            known.add(name.lower())
+        low = name.lower()
+        if low in known:
+            continue
+        extras.append(name)
+        known.add(low)
+    if not omit_primary and extras == list(prof.process_names or []):
+        return prof
+    updated = copy.copy(prof)
+    updated.process_names = extras
+    if omit_primary:
+        updated._omit_primary_from_match = True
     return updated
 
 
@@ -72,17 +84,18 @@ def _resolve_key(meta: object, prof: GameProfile) -> _ResolveKey:
     )
 
 
-def _apply_resolved_names(prof: GameProfile, names: _ResolveNames) -> GameProfile:
+def _apply_resolved_names(prof: GameProfile, extra: _ResolveExtra) -> GameProfile:
     updated = copy.copy(prof)
-    updated.process_name = names[0]
-    updated.process_names = list(names[1])
+    updated.process_names = list(extra[0])
+    if extra[1]:
+        updated._omit_primary_from_match = True
     return updated
 
 
-def _remember_resolved(key: _ResolveKey, names: _ResolveNames | None) -> None:
+def _remember_resolved(key: _ResolveKey, extra: _ResolveExtra | None) -> None:
     now = time.monotonic()
     with _RESOLVE_LOCK:
-        _RESOLVE_CACHE[key] = (now, names)
+        _RESOLVE_CACHE[key] = (now, extra)
         if len(_RESOLVE_CACHE) <= _RESOLVE_CACHE_MAX:
             return
         oldest = min(_RESOLVE_CACHE, key=lambda item: _RESOLVE_CACHE[item][0])
@@ -92,9 +105,11 @@ def _remember_resolved(key: _ResolveKey, names: _ResolveNames | None) -> None:
 def runtime_match_profile(meta: object | None, prof: GameProfile, *, fresh: bool = False) -> GameProfile:
     """Профиль с именами процесса, по которым игра видна в списке процессов.
 
-    На macOS .exe, имя бандла и лаунчер заменяются на Mach-O, jar или dll,
-    включая усечение comm до 15–16 символов. Файл профиля не меняется.
-    Повторный разбор папки игры кэшируется на 10 с; ``fresh=True`` читает диск сразу.
+    Канонический process_name не меняется: его пишет JsonlSessionLogger.
+    На macOS Mach-O, jar, dll и усечённый comm (15–16 символов) дописываются
+    в process_names. .exe, .app и имя лаунчера в матчинг не входят.
+    Файл профиля не меняется. Повторный разбор папки кэшируется на 10 с;
+    ``fresh=True`` читает диск сразу.
     """
     if not IS_MACOS or meta is None:
         return prof
@@ -111,7 +126,10 @@ def runtime_match_profile(meta: object | None, prof: GameProfile, *, fresh: bool
     if resolved is prof:
         _remember_resolved(key, None)
         return prof
-    _remember_resolved(key, (resolved.process_name, tuple(resolved.process_names or [])))
+    _remember_resolved(
+        key,
+        (tuple(resolved.process_names or []), bool(getattr(resolved, "_omit_primary_from_match", False))),
+    )
     return resolved
 
 
