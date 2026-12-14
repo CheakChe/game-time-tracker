@@ -26,6 +26,8 @@ __all__ = [
 
 _RESOLVE_TTL_SEC = 10.0
 _RESOLVE_CACHE_MAX = 256
+# psutil на macOS отдаёт comm не длиннее 15–16 символов. Jar/dll из cmdline не режутся.
+_COMM_LIMITS = (15, 16)
 _ResolveKey = tuple[str, str, str, tuple[str, ...]]
 # process_names копии и флаг «не матчить канонический process_name».
 _ResolveExtra = tuple[tuple[str, ...], bool]
@@ -33,11 +35,59 @@ _RESOLVE_CACHE: dict[_ResolveKey, tuple[float, _ResolveExtra | None]] = {}
 _RESOLVE_LOCK = threading.Lock()
 
 
+def _comm_alias_source(name: str) -> bool:
+    """Имя, которое psutil может обрезать: не .exe/.app, не лаунчер и не jar/dll из cmdline."""
+    text = str(name or "").strip()
+    if not text or stored_name_needs_macos_resolve(text):
+        return False
+    return not text.lower().endswith((".jar", ".dll"))
+
+
+def _append_comm_aliases(extras: list[str], known: set[str], raw: str) -> None:
+    text = str(raw or "").strip()
+    if not _comm_alias_source(text):
+        return
+    for limit in _COMM_LIMITS:
+        if len(text) <= limit:
+            continue
+        short = text[:limit]
+        low = short.lower()
+        if low in known:
+            continue
+        extras.append(short)
+        known.add(low)
+
+
+def _apply_comm_aliases(prof: GameProfile) -> GameProfile:
+    """Дописывает усечённый comm в process_names копии. Каноническое имя не меняется."""
+    primary = str(prof.process_name or "").strip()
+    omit = bool(getattr(prof, "_omit_primary_from_match", False))
+    extras = list(prof.process_names or [])
+    known = {str(item).strip().lower() for item in extras if str(item).strip()}
+    sources: list[str] = []
+    if not omit and primary:
+        known.add(primary.lower())
+        sources.append(primary)
+    sources.extend(extras)
+    before = list(extras)
+    for item in sources:
+        _append_comm_aliases(extras, known, item)
+    if extras == before:
+        return prof
+    updated = copy.copy(prof)
+    updated.process_names = extras
+    if omit:
+        updated._omit_primary_from_match = True
+    return updated
+
+
 def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
     """Дописывает имена процесса macOS в process_names. Канонический process_name не меняется.
 
     JsonlSessionLogger пишет process_name в timeline.jsonl. .exe, .app и имя лаунчера
     остаются в профиле, но не участвуют в матчинге: иначе совпадёт чужой процесс.
+    Уже резолвленное длинное имя Mach-O всё равно получает усечённый comm:
+    сканер пишет полное имя, а psutil видит 15–16 символов.
     Файл профиля не меняется.
     """
     names = macos_launch_process_names(
@@ -46,7 +96,7 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
         prof.process_name,
     )
     if not names:
-        return prof
+        return _apply_comm_aliases(prof)
     primary = str(prof.process_name or "").strip()
     omit_primary = bool(primary) and stored_name_needs_macos_resolve(primary)
     extras = list(prof.process_names or [])
@@ -60,12 +110,12 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
         extras.append(name)
         known.add(low)
     if not omit_primary and extras == list(prof.process_names or []):
-        return prof
+        return _apply_comm_aliases(prof)
     updated = copy.copy(prof)
     updated.process_names = extras
     if omit_primary:
         updated._omit_primary_from_match = True
-    return updated
+    return _apply_comm_aliases(updated)
 
 
 def _resolve_key(meta: object, prof: GameProfile) -> _ResolveKey:
@@ -100,7 +150,8 @@ def runtime_match_profile(meta: object | None, prof: GameProfile, *, fresh: bool
 
     Канонический process_name не меняется: его пишет JsonlSessionLogger.
     На macOS Mach-O, jar, dll и усечённый comm (15–16 символов) дописываются
-    в process_names. .exe, .app и имя лаунчера в матчинг не входят.
+    в process_names, в том числе если в профиле уже лежит полное имя бинарника.
+    .exe, .app и имя лаунчера в матчинг не входят.
     Файл профиля не меняется. Повторный разбор папки кэшируется на 10 с;
     ``fresh=True`` читает диск сразу.
     """

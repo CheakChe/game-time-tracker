@@ -26,6 +26,7 @@ __all__ = [
     "extract_gamepad_roles",
     "WindowsSystemProbe",
     "PosixProcessProbe",
+    "runtime_markers_for_name",
 ]
 
 
@@ -627,6 +628,17 @@ def _runtime_suffix(name_low: str) -> str:
     return ""
 
 
+def runtime_markers_for_name(process_name: str, cmdline: object) -> set[str]:
+    """Имена jar/dll из cmdline именно этого процесса. Для прочих имён пусто.
+
+    В журнал и на диск не пишутся: сравнение только с именами профиля в RAM.
+    """
+    suffix = _runtime_suffix(str(process_name or "").strip().lower())
+    if not suffix:
+        return set()
+    return _runtime_markers_in_cmdline(cmdline, suffix)
+
+
 def _runtime_markers_in_cmdline(cmdline: object, suffix: str) -> set[str]:
     """Имена jar/dll из командной строки. В журнал и на диск не пишутся."""
     if not isinstance(cmdline, (list, tuple)) or suffix not in {".jar", ".dll"}:
@@ -651,14 +663,13 @@ class PosixProcessProbe:
             low = name.lower()
             if low:
                 names.add(low)
-            suffix = _runtime_suffix(low)
-            if not suffix:
+            if not _runtime_suffix(low):
                 continue
             try:
                 cmdline = proc.cmdline()
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
-            names.update(_runtime_markers_in_cmdline(cmdline, suffix))
+            names.update(runtime_markers_for_name(low, cmdline))
         return names
 
     def iter_matching_processes(self, names: set[str]) -> list[object]:
@@ -678,14 +689,13 @@ class PosixProcessProbe:
             if low and low in wanted:
                 matched.append(proc)
                 continue
-            suffix = _runtime_suffix(low)
-            if not suffix:
+            if not _runtime_suffix(low):
                 continue
             try:
                 cmdline = proc.cmdline()
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
-            if _runtime_markers_in_cmdline(cmdline, suffix) & wanted:
+            if runtime_markers_for_name(low, cmdline) & wanted:
                 matched.append(proc)
         return matched
 

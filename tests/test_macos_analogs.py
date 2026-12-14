@@ -38,6 +38,29 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(describe_presence(names, running, 30, "Finder", 0), "")
         self.assertEqual(describe_presence(names, set(), 30, "horizon-launcher", 0), "")
         self.assertFalse(_is_real_state("FOCUSED", "horizon-launcher", {}, {}, {}))
+
+    def test_java_front_uses_only_that_process_jar(self) -> None:
+        """Minecraft в фокусе, если jar есть в cmdline передней java, а не любой java в системе."""
+        from launcher.macos_presence import _frontmost_runtime_markers, describe_presence
+
+        names = ["1.20.4.jar"]
+        running = {"java", "1.20.4.jar", "gson.jar"}
+        self.assertEqual(describe_presence(names, running, 30, "java", 1, ["1.20.4.jar", "gson.jar"]), "front")
+        self.assertEqual(describe_presence(names, running, 30, "java", 40, ["1.20.4.jar"]), "idle")
+        self.assertEqual(describe_presence(names, running, 30, "java", 1, ["idea.jar"]), "")
+        self.assertEqual(describe_presence(names, running, 30, "java", 1), "")
+
+        proc = mock.Mock()
+        proc.cmdline.return_value = ["/usr/bin/java", "/Games/1.20.4/1.20.4.jar", "/libs/gson.jar"]
+        fake = mock.Mock()
+        fake.Process.return_value = proc
+        fake.Error = type("PsutilError", (Exception,), {})
+        with mock.patch("launcher.macos_presence.psutil", fake):
+            markers = _frontmost_runtime_markers("java", 42)
+            ignored = _frontmost_runtime_markers("Finder", 42)
+        fake.Process.assert_called_once_with(42)
+        self.assertEqual(markers, {"1.20.4.jar", "gson.jar"})
+        self.assertEqual(ignored, set())
         self.assertFalse(_is_real_state("AFK", "horizon-launcher", {}, {}, {}))
 
     def test_presence_mark_changes_state_without_capture(self) -> None:
@@ -807,6 +830,32 @@ class ProcessResolveTests(unittest.TestCase):
                 _label, running_launcher = compute_live_game_status(prof, None, False, {"horizon-launcher"}, meta)
         self.assertTrue(running_client)
         self.assertFalse(running_launcher)
+
+    def test_stored_macho_name_matches_truncated_comm(self) -> None:
+        """Полное имя бинарника в профиле совпадает с comm, который psutil обрезал."""
+        full = "SuperLongProcessName"
+        meta = GameMeta(slug="game", title="Game", process_name=full)
+        prof = GameProfile(process_name=full)
+        with mock.patch("launcher.process_match.IS_MACOS", True):
+            resolved = runtime_match_profile(meta, prof, fresh=True)
+        self.assertEqual(resolved.process_name, full)
+        self.assertFalse(getattr(resolved, "_omit_primary_from_match", False))
+        self.assertEqual(prof.process_names, [])
+        match_names = resolved.all_process_names()
+        self.assertIn(full.lower(), match_names)
+        self.assertIn(full[:15].lower(), match_names)
+        self.assertIn(full[:16].lower(), match_names)
+        self.assertNotIn("_omit_primary_from_match", resolved.to_dict())
+
+    def test_jar_name_is_not_cut_to_comm(self) -> None:
+        """Имя jar сравнивается целиком: усечённый comm от него не появляется."""
+        jar = "fabric-loader-0.16.9.jar"
+        meta = GameMeta(slug="game", title="Game", process_name=jar)
+        prof = GameProfile(process_name=jar)
+        with mock.patch("launcher.process_match.IS_MACOS", True):
+            resolved = runtime_match_profile(meta, prof, fresh=True)
+        self.assertEqual(resolved.all_process_names(), [jar])
+        self.assertEqual(prof.process_names, [])
 
     def test_exe_profile_matches_truncated_macho_name(self) -> None:
         """Профиль .exe совпадает с comm, который psutil на macOS обрезал до 15 символов."""
