@@ -499,30 +499,39 @@ print("ok")
         self.assertIn("ok", proc.stdout)
 
 
+class _MemoryKeychain:
+    """Тестовый бэкенд связки ключей: тот же протокол, без Security."""
+
+    def __init__(self) -> None:
+        self.box: dict[str, str] = {}
+
+    def protect(self, plaintext: str, *, account: str) -> str:
+        name = account.strip() or "secret"
+        self.box[name] = plaintext
+        return f"keychain:{name}"
+
+    def unprotect(self, stored: str) -> str:
+        account = stored.split(":", 1)[1]
+        if account not in self.box:
+            raise OSError("missing")
+        return self.box[account]
+
+    def delete(self, account: str) -> None:
+        self.box.pop(account, None)
+
+
 class KeychainSecretTests(unittest.TestCase):
     def test_keychain_reference_hides_secret_and_dpapi_backend_still_wins(self) -> None:
         import library.secrets as sec
-        from library.keychain_store import reset_keychain_hooks, set_keychain_hooks
 
-        box: dict[str, str] = {}
-
-        def _store(account: str, plaintext: str) -> None:
-            box[account] = plaintext
-
-        def _load(account: str) -> str:
-            if account not in box:
-                raise OSError("missing")
-            return box[account]
-
-        set_keychain_hooks(_store, _load)
-        sec.reset_secret_backend()
+        memory = _MemoryKeychain()
+        sec.set_secret_backend(memory)
         try:
-            with mock.patch("library.secrets.SUPPORTS_DPAPI", False):
-                stored, encrypted = sec.protect_secret("super-secret", account="ra_api_key")
+            stored, encrypted = sec.protect_secret("super-secret", account="ra_api_key")
             self.assertTrue(encrypted)
             self.assertEqual(stored, "keychain:ra_api_key")
             self.assertNotIn("super-secret", stored)
-            self.assertEqual(box["ra_api_key"], "super-secret")
+            self.assertEqual(memory.box["ra_api_key"], "super-secret")
             plain, was_protected, failed = sec.unprotect_secret(stored)
             self.assertEqual((plain, was_protected, failed), ("super-secret", True, False))
             self.assertTrue(sec.is_protected_secret(stored))
@@ -534,14 +543,64 @@ class KeychainSecretTests(unittest.TestCase):
             self.assertNotIn("abc", wrapped)
         finally:
             sec.reset_secret_backend()
-            reset_keychain_hooks()
+
+    def test_keychain_reference_is_not_read_until_backend_is_enabled(self) -> None:
+        """Чужой keychain: в app_config.json не вызывает SecItemCopyMatching, пока бэкенд выключен."""
+        import sys
+        import types
+
+        import library.secrets as sec
+
+        calls: list[str] = []
+        security = types.ModuleType("Security")
+        security.kSecClass = "class"
+        security.kSecClassGenericPassword = "generic"
+        security.kSecAttrService = "service"
+        security.kSecAttrAccount = "account"
+        security.kSecReturnData = "return"
+        security.kSecMatchLimit = "limit"
+        security.kSecMatchLimitOne = "one"
+
+        def _copy(*_args: object, **_kwargs: object) -> int:
+            calls.append("copy")
+            raise OSError("SecItemCopyMatching")
+
+        security.SecItemCopyMatching = _copy
+        sec.reset_secret_backend()
+        sec.disable_keychain_backend()
+        try:
+            with mock.patch.dict(sys.modules, {"Security": security}):
+                plain, was_protected, failed = sec.unprotect_secret("keychain:ra_api_key")
+                decrypted, _needs_migration, unreadable = sec.unprotect_config_secrets(
+                    {"ra_api_key": "keychain:ra_api_key"}
+                )
+            self.assertEqual(calls, [])
+            self.assertEqual((plain, was_protected, failed), ("", True, True))
+            self.assertEqual(decrypted["ra_api_key"], "")
+            self.assertEqual(unreadable, ["ra_api_key"])
+
+            if sys.platform != "darwin":
+                return
+            sec.enable_keychain_backend()
+            with mock.patch.dict(sys.modules, {"Security": security}):
+                plain, was_protected, failed = sec.unprotect_secret("keychain:ra_api_key")
+            self.assertEqual(calls, ["copy"])
+            self.assertEqual((plain, was_protected, failed), ("", True, True))
+        finally:
+            sec.disable_keychain_backend()
+            sec.reset_secret_backend()
+            import library.keychain_store as keychain_store
+            from library.network import INTEGRATION_HEALTH
+
+            keychain_store._SECURITY_OK = None
+            INTEGRATION_HEALTH.clear()
 
     def test_store_secret_updates_in_place_and_adds_only_when_missing(self) -> None:
         """Сбой записи не должен стирать уже лежащий секрет: сначала SecItemUpdate, не Delete."""
         import sys
         import types
 
-        from library.keychain_store import reset_keychain_hooks, store_secret
+        from library.keychain_store import store_secret
 
         calls: list[str] = []
 
@@ -572,7 +631,6 @@ class KeychainSecretTests(unittest.TestCase):
             security.SecItemDelete = _delete
             return security
 
-        reset_keychain_hooks()
         previous = sys.modules.get("Security")
         try:
             sys.modules["Security"] = _install(0)
@@ -594,7 +652,6 @@ class KeychainSecretTests(unittest.TestCase):
                 sys.modules.pop("Security", None)
             else:
                 sys.modules["Security"] = previous
-            reset_keychain_hooks()
 
 
 class ProcessResolveTests(unittest.TestCase):

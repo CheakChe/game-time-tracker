@@ -41,6 +41,7 @@ __all__ = [
     "ALLOWED_UI_ASSET_EXTS",
     "STATIC_MIME_TYPES",
     "UI_CONTENT_SECURITY_POLICY",
+    "build_content_security_policy",
     "_start_local_asset_server",
     "start_local_asset_server",
 ]
@@ -63,16 +64,22 @@ STATIC_MIME_TYPES: Dict[str, str] = {
 }
 
 
-# 'unsafe-eval' нужен мосту pywebview только на macOS: WKWebView применяет CSP
-# и к скриптам, вставленным через evaluateJavaScript, а API собирается через
-# new Function. Без этого window.pywebview.api остаётся пустым. На Windows
-# WebView2 этот заголовок к вставленному мосту не применяет, CSP остаётся строгим.
-_SCRIPT_SRC = "script-src 'self' 'unsafe-eval'" if IS_MACOS else "script-src 'self'"
-UI_CONTENT_SECURITY_POLICY: str = (
-    f"default-src 'self'; {_SCRIPT_SRC}; img-src 'self' data:; "
-    "style-src 'self'; object-src 'none'; "
-    "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
-)
+def build_content_security_policy(*, macos: bool) -> str:
+    """CSP для `index.html`.
+
+    `'unsafe-eval'` только на macOS: WKWebView применяет заголовок и к скрипту,
+    который pywebview собирает через `new Function`. WebView2 на Windows этот
+    заголовок к вставленному мосту не применяет, поэтому там CSP остаётся строгим.
+    """
+    script_src = "script-src 'self' 'unsafe-eval'" if macos else "script-src 'self'"
+    return (
+        f"default-src 'self'; {script_src}; img-src 'self' data:; "
+        "style-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    )
+
+
+UI_CONTENT_SECURITY_POLICY: str = build_content_security_policy(macos=IS_MACOS)
 
 
 def _guess_content_type(target: Path) -> str:

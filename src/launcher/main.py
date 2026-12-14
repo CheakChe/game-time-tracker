@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import os
 import sys
 import threading
 import time
@@ -44,6 +43,7 @@ from launcher.runtime import (
     show_fatal_box,
 )
 from launcher.tray import TrayController
+from library.secrets import enable_keychain_backend
 from tracker.platform_gate import IS_MACOS, SUPPORTS_SYSTEM_TRAY, platform_capabilities
 
 __all__ = ["main", "run_self_check", "should_minimize_to_tray"]
@@ -316,7 +316,7 @@ def _attach_window_events(
 
 def main() -> None:
     if IS_MACOS:
-        os.environ.setdefault("GTT_KEYCHAIN", "1")
+        enable_keychain_backend()
     argv = sys.argv[1:]
     if "--self-check" in argv:
         sys.exit(run_self_check())

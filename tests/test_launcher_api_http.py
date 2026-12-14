@@ -230,6 +230,55 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_csp_unsafe_eval_stays_out_of_windows_policy(self):
+        """Windows-сборка не получает script-src 'unsafe-eval'. Послабление только при macos=True."""
+        import ast
+
+        from launcher.http_server import UI_CONTENT_SECURITY_POLICY, build_content_security_policy
+        from tracker.platform_gate import IS_MACOS
+
+        windows = build_content_security_policy(macos=False)
+        macos = build_content_security_policy(macos=True)
+        self.assertNotIn("unsafe-eval", windows)
+        self.assertIn("script-src 'self'", windows)
+        self.assertNotIn("unsafe-inline", windows)
+        self.assertNotIn("unsafe-inline", macos)
+        self.assertEqual(macos.count("unsafe-eval"), 1)
+        self.assertIn("script-src 'self' 'unsafe-eval'", macos)
+        for directive in (
+            "default-src 'self'",
+            "img-src 'self' data:",
+            "style-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+            "form-action 'none'",
+        ):
+            self.assertIn(directive, windows)
+            self.assertIn(directive, macos)
+        for part in macos.split(";"):
+            if "unsafe-eval" in part:
+                self.assertTrue(part.strip().startswith("script-src"))
+
+        self.assertEqual(UI_CONTENT_SECURITY_POLICY, build_content_security_policy(macos=IS_MACOS))
+        src = (BASE_DIR / "src" / "launcher" / "http_server.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        wired = False
+        for node in tree.body:
+            target = node.target if isinstance(node, ast.AnnAssign) else None
+            if not isinstance(target, ast.Name) or target.id != "UI_CONTENT_SECURITY_POLICY":
+                continue
+            call = node.value
+            self.assertIsInstance(call, ast.Call)
+            self.assertIsInstance(call.func, ast.Name)
+            self.assertEqual(call.func.id, "build_content_security_policy")
+            self.assertEqual(len(call.keywords), 1)
+            keyword = call.keywords[0]
+            self.assertEqual(keyword.arg, "macos")
+            self.assertIsInstance(keyword.value, ast.Name)
+            self.assertEqual(keyword.value.id, "IS_MACOS")
+            wired = True
+        self.assertTrue(wired)
 
     def test_http_security_headers_and_early_slug_validation(self):
         """Этап 8: HTTP-сервер отдаёт Referrer-Policy/X-Frame-Options, а import_achievements_file валидирует slug заранее."""
