@@ -981,6 +981,94 @@ class TestScannersAndMetadata(unittest.TestCase):
             self.assertEqual(skipped[0].last_updated, datetime.fromtimestamp(1700000000).strftime("%Y-%m-%d"))
 
 
+    def test_horizon_broken_json_is_recorded_and_not_marked_ok(self):
+        """Битый settings.json / instances.json пишется в INTEGRATION_HEALTH и не затирается record_ok."""
+        from unittest import mock
+        from library.network import INTEGRATION_HEALTH
+        from library.scanners.minecraft import scan_horizon_games
+
+        def _health() -> dict:
+            for item in INTEGRATION_HEALTH.get_summary()["integrations"]:
+                if item["key"] == "horizon_local":
+                    return item
+            raise AssertionError("horizon_local")
+
+        def _layout(root: Path, settings: str | None, instances: str | None) -> tuple[Path, Path]:
+            horizon_dir = root / "horizon-launcher"
+            selected = horizon_dir / "versions" / "nightly-test"
+            selected.mkdir(parents=True)
+            (selected / ".installed").write_bytes(b"")
+            if settings is not None:
+                (horizon_dir / "settings.json").write_text(settings, encoding="utf-8")
+            if instances is not None:
+                (horizon_dir / "instances.json").write_text(instances, encoding="utf-8")
+            binary = root / "Horizon.app" / "Contents" / "MacOS" / "horizon-launcher"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"bin")
+            return horizon_dir, binary
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("library.scanners.minecraft.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+        ):
+            root = Path(td)
+            try:
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(root / "broken-settings", "{", None)
+                games = scan_horizon_games(horizon_dir, binary)
+                broken = _health()
+                self.assertEqual([g.app_id for g in games], ["nightly-test"])
+                self.assertEqual(games[0].store_playtime_sec, 0.0)
+                self.assertEqual(broken["ok_count"], ok_before)
+                self.assertGreaterEqual(broken["consecutive_errors"], 1)
+                self.assertEqual(broken["last_category"], "parse_error")
+                self.assertIn("settings.json", broken["last_error"])
+                self.assertIn("settings.json", broken["last_context"])
+
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(
+                    root / "broken-instances",
+                    json.dumps({"selected": "nightly-test"}),
+                    "[]",
+                )
+                games = scan_horizon_games(horizon_dir, binary)
+                broken = _health()
+                self.assertEqual(games[0].app_id, "nightly-test")
+                self.assertEqual(games[0].store_playtime_sec, 0.0)
+                self.assertEqual(broken["ok_count"], ok_before)
+                self.assertGreaterEqual(broken["consecutive_errors"], 1)
+                self.assertEqual(broken["last_category"], "parse_error")
+                self.assertIn("instances.json", broken["last_error"])
+
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(root / "missing-json", None, None)
+                games = scan_horizon_games(horizon_dir, binary)
+                healthy = _health()
+                self.assertEqual(games[0].app_id, "nightly-test")
+                self.assertEqual(games[0].store_playtime_sec, 0.0)
+                self.assertEqual(healthy["ok_count"], ok_before + 1)
+                self.assertEqual(healthy["consecutive_errors"], 0)
+
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(
+                    root / "valid-json",
+                    json.dumps({"selected": "nightly-test"}),
+                    json.dumps({"instances": {"horizon": {"played_secs": 15, "last_played": 1700000000}}}),
+                )
+                games = scan_horizon_games(horizon_dir, binary)
+                healthy = _health()
+                self.assertEqual(games[0].store_playtime_sec, 15.0)
+                self.assertEqual(healthy["ok_count"], ok_before + 1)
+                self.assertEqual(healthy["consecutive_errors"], 0)
+            finally:
+                INTEGRATION_HEALTH.clear()
+
+
     def test_macos_bundle_process_name_matches_psutil(self):
         """Бандл без суффикса .app и .app с Mach-O дают имя процесса, а не stardew_valley.exe / Foo.app."""
         from unittest import mock

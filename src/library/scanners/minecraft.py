@@ -37,15 +37,34 @@ def _safe_file(path: Path) -> bool:
         return False
 
 
-def _read_json_object(path: Path) -> dict:
+def _read_json_object(path: Path, integration: str) -> tuple[dict, bool]:
+    """Читает JSON-объект. Отсутствующий файл — пустой объект без ошибки.
+
+    Второй элемент — сбой разбора существующего файла. Ошибка уже записана
+    в INTEGRATION_HEALTH, вызывающий код не должен затирать её через record_ok.
+    """
     if not _safe_file(path):
-        return {}
+        return {}, False
     try:
         raw = read_text_bounded(path, max_bytes=256 * 1024)
         data = loads_json_bounded(raw, max_bytes=256 * 1024, max_depth=8)
-    except (OSError, ValueError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        INTEGRATION_HEALTH.record_error(
+            integration,
+            "parse_error",
+            f"Ошибка разбора {path.name}: {exc}",
+            context=str(path),
+        )
+        return {}, True
+    if isinstance(data, dict):
+        return data, False
+    INTEGRATION_HEALTH.record_error(
+        integration,
+        "parse_error",
+        f"Ожидался JSON-объект в {path.name}.",
+        context=str(path),
+    )
+    return {}, True
 
 
 def _macos_bundle_executable(app_path: Path) -> str:
@@ -236,25 +255,25 @@ def _safe_version_dir(versions_dir: Path, name: str) -> Optional[Path]:
     return child
 
 
-def _select_horizon_version(launcher_dir: Path) -> Optional[Path]:
+def _select_horizon_version(launcher_dir: Path) -> tuple[Optional[Path], bool]:
     versions_dir = launcher_dir / "versions"
     if not _safe_dir(versions_dir):
-        return None
-    settings = _read_json_object(launcher_dir / "settings.json")
+        return None, False
+    settings, broken = _read_json_object(launcher_dir / "settings.json", "horizon_local")
     selected = str(settings.get("selected") or "").strip()
     chosen = _safe_version_dir(versions_dir, selected)
     if chosen is not None:
-        return chosen
+        return chosen, broken
     ready: List[Path] = []
     try:
         children = list(versions_dir.iterdir())
     except OSError:
-        return None
+        return None, broken
     for child in children:
         if _version_is_ready(child):
             ready.append(child)
     if not ready:
-        return None
+        return None, broken
 
     def _mtime(path: Path) -> float:
         marker = path / ".installed"
@@ -264,17 +283,17 @@ def _select_horizon_version(launcher_dir: Path) -> Optional[Path]:
             return 0.0
 
     ready.sort(key=_mtime, reverse=True)
-    return ready[0]
+    return ready[0], broken
 
 
-def _horizon_playtime(launcher_dir: Path) -> tuple[float, str]:
-    payload = _read_json_object(launcher_dir / "instances.json")
+def _horizon_playtime(launcher_dir: Path) -> tuple[float, str, bool]:
+    payload, broken = _read_json_object(launcher_dir / "instances.json", "horizon_local")
     instances = payload.get("instances")
     if not isinstance(instances, dict):
-        return 0.0, ""
+        return 0.0, "", broken
     horizon = instances.get("horizon")
     if not isinstance(horizon, dict):
-        return 0.0, ""
+        return 0.0, "", broken
     played = 0.0
     try:
         raw_played = horizon.get("played_secs")
@@ -289,7 +308,7 @@ def _horizon_playtime(launcher_dir: Path) -> tuple[float, str]:
             last_upd = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
     except (TypeError, ValueError, OSError, OverflowError):
         last_upd = ""
-    return played, last_upd
+    return played, last_upd, broken
 
 
 def scan_horizon_games(
@@ -302,15 +321,18 @@ def scan_horizon_games(
     else:
         launcher_dirs = _horizon_launcher_dirs()
     games: List[ScannedGame] = []
+    had_parse_error = False
     for launcher_dir in launcher_dirs:
-        version_dir = _select_horizon_version(launcher_dir)
+        version_dir, settings_broken = _select_horizon_version(launcher_dir)
+        had_parse_error = had_parse_error or settings_broken
         if version_dir is None:
             continue
         if executable_override is not None:
             executable = str(executable_override) if _safe_file(executable_override) else ""
         else:
             executable = _horizon_launcher_executable(version_dir)
-        played, last_upd = _horizon_playtime(launcher_dir)
+        played, last_upd, playtime_broken = _horizon_playtime(launcher_dir)
+        had_parse_error = had_parse_error or playtime_broken
         proc_name = Path(executable).name if executable else ("Horizon.app" if IS_MACOS else "horizon-launcher.exe")
         if IS_MACOS:
             resolved = macos_launch_process_names(str(version_dir), executable, proc_name or "horizon-launcher")
@@ -331,7 +353,8 @@ def scan_horizon_games(
             )
         )
         break
-    INTEGRATION_HEALTH.record_ok("horizon_local", f"scan ({len(games)})")
+    if not had_parse_error:
+        INTEGRATION_HEALTH.record_ok("horizon_local", f"scan ({len(games)})")
     return games
 
 
