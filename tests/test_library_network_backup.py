@@ -622,6 +622,118 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
         ui_keys = set(re.findall(r'key:\s*"([^"]+)"', m_meta.group(1)))
         self.assertEqual(ui_keys, set(ALL_ONLINE_SOURCES))
 
+    def test_posix_interpreters_and_script_extensions_are_not_launchable(self):
+        """meta.json из бэкапа не может запустить системный интерпретатор или скрипт macOS."""
+        from unittest import mock
+
+        from library.backup_merge import _sanitize_imported_meta_bytes
+        from library.manager import GameLibraryManager
+        from library.models import GameMeta, is_safe_local_executable_path
+        from tracker.models import GameProfile
+        from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+
+        blocked = (
+            "/bin/sh",
+            "/usr/bin/bash",
+            "/bin/zsh",
+            "/usr/bin/dash",
+            "/usr/bin/osascript",
+            "/usr/bin/open",
+            "/usr/bin/curl",
+            "/opt/homebrew/bin/wget",
+            "/usr/bin/python",
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3.12",
+            "/usr/bin/perl",
+            "/usr/bin/perl5.34",
+            "/usr/bin/ruby",
+            "/usr/local/bin/ruby3.2",
+            "/usr/bin/sudo",
+            "/bin/launchctl",
+            "/usr/bin/env",
+            "/Users/me/Games/evil.command",
+            "/Users/me/Games/evil.scpt",
+            "/Users/me/Games/evil.applescript",
+            "/Users/me/Library/Services/evil.workflow",
+            "/Users/me/Downloads/evil.pkg",
+            "/Users/me/Games/run.sh",
+            "/Users/me/Games/run.zsh",
+            "/Users/me/Games/exploit.py",
+            "/Users/me/Games/exploit.pl",
+            "/Users/me/Games/exploit.rb",
+            r"C:\Games\run.command",
+        )
+        for path in blocked:
+            self.assertFalse(is_safe_local_executable_path(path), path)
+        if not IS_WINDOWS:
+            for path in ("/usr/local/bin/python3.exe", "/usr/local/bin/sh.exe"):
+                self.assertFalse(is_safe_local_executable_path(path), path)
+            for path in (
+                "/Applications/Hades.app",
+                "/Users/me/Games/Hades/Hades.app/Contents/MacOS/Hades",
+                "/Users/me/Games/Hades/Hades.exe",
+                "/home/me/Games/hades.AppImage",
+                "/home/me/Games/hades.bin",
+            ):
+                self.assertTrue(is_safe_local_executable_path(path), path)
+
+        raw = json.dumps({
+            "slug": "evil_game",
+            "title": "Evil",
+            "process_name": "osascript",
+            "executable_path": "/usr/bin/osascript",
+            "launch_args": "-e do shell script",
+        }).encode("utf-8")
+        cleaned = json.loads(_sanitize_imported_meta_bytes(raw).decode("utf-8"))
+        self.assertEqual(cleaned["executable_path"], "")
+        self.assertEqual(cleaned["launch_args"], "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = GameLibraryManager(root / "games")
+            mgr.save_game(
+                GameMeta(slug="evil", title="Evil", process_name="sh", executable_path="/bin/sh", launch_args="-c id"),
+                GameProfile(process_name="sh"),
+            )
+            with mock.patch("library.manager.subprocess.Popen") as popen:
+                ok, msg = mgr.launch_game("evil")
+            self.assertFalse(ok)
+            self.assertIn("интерпретатор", msg.lower())
+            popen.assert_not_called()
+
+            if IS_WINDOWS:
+                return
+            game_exe = root / "Hades"
+            game_exe.write_bytes(b"\xfe\xed\xfa\xcf")
+            mgr.save_game(
+                GameMeta(slug="hades", title="Hades", process_name="Hades", executable_path=str(game_exe)),
+                GameProfile(process_name="Hades"),
+            )
+            with mock.patch("library.manager.has_symlink_in_path", return_value=False), mock.patch(
+                "library.manager.subprocess.Popen"
+            ) as popen:
+                ok, msg = mgr.launch_game("hades")
+            self.assertTrue(ok, msg)
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0][0], str(game_exe))
+
+            if not IS_MACOS:
+                return
+            app = root / "Hades.app"
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            mgr.save_game(
+                GameMeta(slug="hades_app", title="Hades", process_name="Hades", executable_path=str(app)),
+                GameProfile(process_name="Hades"),
+            )
+            with mock.patch("library.manager.has_symlink_in_path", return_value=False), mock.patch(
+                "library.manager.subprocess.Popen"
+            ) as popen:
+                ok, msg = mgr.launch_game("hades_app")
+            self.assertTrue(ok, msg)
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0][:2], ["open", str(app)])
+
     def test_storage_maintenance_corrupt_json_backup_autobackup_and_cover_security(self):
         """v4.3: битый meta/achievements.json не удаляет обложки/иконки; backup санитизирует auto_backup; set_custom_cover блокирует UNC/симлинки."""
         from library.backup import merge_preserved_secrets_into_config_bytes, sanitize_app_config_bytes_for_backup

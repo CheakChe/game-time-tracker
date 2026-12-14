@@ -96,7 +96,9 @@ class LibraryApiMixin:
             return maint_err
         clean_exe = str(exe_path or "").strip().strip('"').strip("'").strip()
         if clean_exe and not is_safe_local_executable_path(clean_exe):
-            return api_err("Недопустимый путь к .exe (сетевые UNC-пути и скрипты .bat/.ps1/.cmd/.vbs/.lnk запрещены).")
+            return api_err(
+                "Недопустимый путь к исполняемому файлу (сетевые UNC-пути, скрипты и системные интерпретаторы запрещены)."
+            )
         proc = (process_name or (Path(clean_exe).name if clean_exe else "") or f"{slugify(title)}.exe").strip()
 
         matched_store_game = None

@@ -770,7 +770,10 @@ class GameLibraryManager:
                     return False, f"URI-запуск ({meta.launch_uri}) поддерживается только на Windows и macOS."
             elif meta.executable_path:
                 if not is_safe_local_executable_path(meta.executable_path):
-                    return False, f"Небезопасный путь к исполняемому файлу (UNC и скрипты запрещены): {meta.executable_path}"
+                    return False, (
+                        "Небезопасный путь к исполняемому файлу "
+                        f"(UNC, скрипты и системные интерпретаторы запрещены): {meta.executable_path}"
+                    )
                 exe_p = Path(meta.executable_path)
                 if has_symlink_in_path(exe_p):
                     return False, f"Символическая ссылка в пути к исполняемому файлу запрещена: {meta.executable_path}"

@@ -517,7 +517,7 @@ def apply_meta_settings_update(meta: GameMeta, m_in: Dict[str, Any]) -> Tuple[bo
         new_exe = str(m_in["executable_path"]).strip().strip('"').strip("'").strip()
         if new_exe and not is_safe_local_executable_path(new_exe):
             return False, api_err(
-                "Недопустимый путь к исполняемому файлу (сетевые UNC-пути и скрипты запрещены).",
+                "Недопустимый путь к исполняемому файлу (сетевые UNC-пути, скрипты и системные интерпретаторы запрещены).",
                 code="invalid_path",
             )
         if new_exe != meta.executable_path:

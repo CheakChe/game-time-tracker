@@ -30,6 +30,8 @@ __all__ = [
     "format_size_bytes",
     "ALLOWED_EXECUTABLE_EXTS",
     "FORBIDDEN_WINDOWS_EXECUTABLES",
+    "FORBIDDEN_POSIX_EXECUTABLES",
+    "FORBIDDEN_POSIX_SCRIPT_EXTS",
     "is_safe_launch_uri",
     "is_safe_local_executable_path",
     "is_safe_local_dir_path",
@@ -178,7 +180,8 @@ def is_safe_launch_uri(uri: str) -> bool:
     return scheme in ALLOWED_LAUNCH_URI_SCHEMES
 
 
-ALLOWED_EXECUTABLE_EXTS = {".exe", ".com", ".appimage", ".sh", ".bin"}
+# Известные бинарные расширения. .sh сюда не входит: на POSIX это скрипт оболочки.
+ALLOWED_EXECUTABLE_EXTS = {".exe", ".com", ".appimage", ".bin"}
 FORBIDDEN_WINDOWS_EXECUTABLES = frozenset({
     "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
     "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
@@ -186,26 +189,66 @@ FORBIDDEN_WINDOWS_EXECUTABLES = frozenset({
     "reg.exe", "regedit.exe", "sc.exe", "net.exe", "net1.exe",
     "schtasks.exe", "taskkill.exe", "wmic.exe", "forfiles.exe", "pcalua.exe", "hh.exe",
 })
+# Системные интерпретаторы и LOLBins POSIX/macOS. Сравнение по basename, без каталога.
+# env закрывает обход вида `/usr/bin/env python3` через launch_args.
+FORBIDDEN_POSIX_EXECUTABLES = frozenset({
+    "sh", "bash", "zsh", "dash",
+    "osascript", "open", "curl", "wget",
+    "python", "python2", "python3", "pythonw",
+    "perl", "ruby",
+    "sudo", "launchctl",
+    "env",
+})
+FORBIDDEN_POSIX_SCRIPT_EXTS = frozenset({
+    ".command", ".scpt", ".scptd", ".applescript", ".workflow", ".pkg",
+    ".sh", ".bash", ".zsh", ".py", ".pyw", ".pl", ".rb",
+})
+_WINDOWS_SCRIPT_EXTS = frozenset({
+    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".pif", ".lnk",
+})
+_POSIX_BINARY_SUFFIXES = (".exe", ".com", ".bin", ".appimage")
+# python3.12, perl5.34, ruby3.2 — те же интерпретаторы с суффиксом версии.
+_POSIX_VERSIONED_INTERPRETER_RE = re.compile(
+    r"^(?:python[23]?(?:\.\d+)+|perl\d+(?:\.\d+)*|ruby\d+(?:\.\d+)*)$"
+)
 
 
 def _is_unc_or_control_path(raw_path: str) -> bool:
     return is_unc_or_control_path(raw_path)
 
 
+def _posix_interpreter_basename(basename: str) -> str:
+    """Имя файла без безопасного бинарного суффикса, чтобы python3.exe не обходил запрет python3."""
+    name = basename.lower()
+    for ext in _POSIX_BINARY_SUFFIXES:
+        if name.endswith(ext) and len(name) > len(ext):
+            return name[: -len(ext)]
+    return name
+
+
 def is_safe_local_executable_path(exe_path: str) -> bool:
-    """Проверяет, что путь к исполняемому файлу игры локальный (не UNC), не системный LOLBin и с безопасным расширением."""
+    """Проверяет, что путь к исполняемому файлу игры локальный, не LOLBin и не скрипт.
+
+    На Windows разрешён только ``.exe``, кроме ``FORBIDDEN_WINDOWS_EXECUTABLES``.
+    На POSIX/macOS дополнительно запрещены системные интерпретаторы
+    (``sh``, ``python3``, ``osascript``, ``open`` и остальные из ``FORBIDDEN_POSIX_EXECUTABLES``,
+    включая версии вроде ``python3.12``) и расширения скриптов
+    (``.command``, ``.scpt``, ``.sh``, ``.py`` и остальные из ``FORBIDDEN_POSIX_SCRIPT_EXTS``).
+    Бандл ``.app`` и бинарник без расширения остаются допустимыми.
+    """
     s = str(exe_path or "").strip()
     if _is_unc_or_control_path(s):
         return False
     basename = re.split(r"[/\\]+", s)[-1].strip().lower()
     if not basename or basename in FORBIDDEN_WINDOWS_EXECUTABLES:
         return False
-    # На Windows разрешаем только .exe (блокируем .bat/.cmd/.ps1/.vbs/.js/.hta/.lnk и системные интерпретаторы)
     if IS_WINDOWS:
         return basename.endswith(".exe")
-    # На POSIX разрешаем .exe (для тестов/Wine) или файлы без опасных скриптов Windows
     ext = Path(basename).suffix.lower()
-    if ext in (".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".pif", ".lnk"):
+    if ext in _WINDOWS_SCRIPT_EXTS or ext in FORBIDDEN_POSIX_SCRIPT_EXTS:
+        return False
+    interpreter = _posix_interpreter_basename(basename)
+    if interpreter in FORBIDDEN_POSIX_EXECUTABLES or _POSIX_VERSIONED_INTERPRETER_RE.fullmatch(interpreter):
         return False
     return True
 
