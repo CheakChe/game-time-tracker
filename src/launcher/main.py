@@ -44,7 +44,7 @@ from launcher.runtime import (
     show_fatal_box,
 )
 from launcher.tray import TrayController
-from tracker.platform_gate import IS_MACOS, SUPPORTS_LIVE_TRACKING, SUPPORTS_SYSTEM_TRAY, platform_capabilities
+from tracker.platform_gate import IS_MACOS, SUPPORTS_SYSTEM_TRAY, platform_capabilities
 
 __all__ = ["main", "run_self_check", "should_minimize_to_tray"]
 
@@ -391,10 +391,7 @@ def main() -> None:
         boot_log("Initializing LauncherApi...")
         api = LauncherApi(BASE_DIR, port, webview_mod=webview)
         boot_log("LauncherApi initialized OK")
-        if not SUPPORTS_LIVE_TRACKING:
-            boot_log("Starting launched-time accounting...")
-            boot_log(f"Launched-time accounting: {api.start_tracking()}")
-
+        # Учёт запуска включается вручную или из launch_game — как трекинг на Windows.
         win_state = load_window_state()
         app_settings = load_app_settings()
         boot_log(f"Loaded window state: {win_state}; app settings: {app_settings}")

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from unittest import mock
 
 from launcher.api_helpers import close_game_processes, compute_live_game_status
+from launcher.launched_time import advance_auto_stop, run_launched_time_loop
 from launcher.process_match import snapshot_running_process_names
 from launcher.tracking_loop import TrackingController
 from library.models import GameMeta
@@ -776,6 +779,182 @@ class ProcessResolveTests(unittest.TestCase):
         self.assertTrue(closed["ok"], closed)
         java.terminate.assert_called_once()
         finder.terminate.assert_not_called()
+
+
+class _AutoHost:
+    """Минимальный хост цикла учёта запуска для автоостановки."""
+
+    def __init__(self) -> None:
+        self.games_dirty = True
+        self.debug_enabled = False
+        self.trackers: dict = {}
+        self._lock = threading.Lock()
+        self._lib = mock.Mock()
+        self._lib.list_games.return_value = []
+        self._lib.game_dir.return_value = Path(".")
+        self._last_running_procs: set[str] = set()
+        self._last_procs_ts = 0.0
+        self.auto_started = True
+        self.auto_seen_any_game = False
+        self.auto_start_ts = 0.0
+        self.logs: list[str] = []
+        self._on_history_changed = mock.Mock()
+
+    def _push_log(self, message: str) -> None:
+        self.logs.append(message)
+
+
+class LaunchedAutoStopTests(unittest.TestCase):
+    def test_auto_stop_rules_match_grace_and_timeout(self) -> None:
+        """90 с без игры, 3 с после закрытия, живой трекер и ручной режим."""
+        host = _AutoHost()
+        empty, stop = advance_auto_stop(host, now_m=89.9, running_slugs=set(), empty_since=0.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 0.0)
+        self.assertFalse(host.auto_seen_any_game)
+
+        empty, stop = advance_auto_stop(host, now_m=90.0, running_slugs=set(), empty_since=0.0)
+        self.assertTrue(stop)
+        self.assertTrue(any("90с" in line for line in host.logs))
+
+        host = _AutoHost()
+        host.auto_start_ts = 0.0
+        empty, stop = advance_auto_stop(host, now_m=100.0, running_slugs={"game"}, empty_since=0.0)
+        self.assertFalse(stop)
+        self.assertTrue(host.auto_seen_any_game)
+        self.assertEqual(empty, 0.0)
+
+        empty, stop = advance_auto_stop(host, now_m=100.0, running_slugs=set(), empty_since=0.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 100.0)
+        empty, stop = advance_auto_stop(host, now_m=102.9, running_slugs=set(), empty_since=empty)
+        self.assertFalse(stop)
+        empty, stop = advance_auto_stop(host, now_m=103.0, running_slugs=set(), empty_since=empty)
+        self.assertTrue(stop)
+        self.assertTrue(any("Все игры закрыты" in line for line in host.logs))
+        self.assertFalse(any("90с" in line for line in host.logs))
+
+        host = _AutoHost()
+        host.auto_seen_any_game = True
+        host.trackers["game"] = object()
+        empty, stop = advance_auto_stop(host, now_m=200.0, running_slugs=set(), empty_since=50.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 0.0)
+
+        host.auto_started = False
+        host.auto_seen_any_game = True
+        empty, stop = advance_auto_stop(host, now_m=500.0, running_slugs=set(), empty_since=10.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 10.0)
+
+    def test_launched_loop_stops_after_game_closes(self) -> None:
+        """Автозапуск видит игру даже после 90 с и останавливается через 3 с после закрытия."""
+        host = _AutoHost()
+        meta = GameMeta(slug="game", title="Game", process_name="game")
+        prof = GameProfile(process_name="game")
+        host._lib.list_games.return_value = [(meta, prof)]
+        clock = {"t": 100.0}
+        script = [{"game"}, set(), set()]
+        sleeps = {"n": 0}
+        stop_evt = threading.Event()
+
+        class _FakeTracker:
+            def __init__(self, profile: GameProfile, **_kwargs: object) -> None:
+                self.profile = profile
+                self.debug = False
+                self.accumulator = mock.Mock()
+
+            async def step(self, **kwargs: object) -> GameState:
+                running = kwargs.get("running_procs")
+                names = set(self.profile.all_process_names())
+                if isinstance(running, (set, frozenset)) and names.intersection(running):
+                    return GameState.FOCUSED
+                return GameState.NOT_RUNNING
+
+            def finalize(self) -> None:
+                return None
+
+        def _mono() -> float:
+            return clock["t"]
+
+        def _names() -> set[str]:
+            if script:
+                return set(script.pop(0))
+            return set()
+
+        async def _sleep(_sec: float) -> None:
+            sleeps["n"] += 1
+            clock["t"] += 3.0
+            if sleeps["n"] > 4:
+                stop_evt.set()
+                raise AssertionError("автотрекинг не остановился после закрытия игры")
+
+        probe = mock.Mock()
+        probe.get_running_process_names.side_effect = _names
+        with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.GameTimeTracker", _FakeTracker
+        ), mock.patch("launcher.launched_time.current_presence", return_value=""), mock.patch(
+            "launcher.launched_time.time.monotonic", _mono
+        ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
+            asyncio.run(run_launched_time_loop(host, stop_evt))
+
+        self.assertEqual(sleeps["n"], 2)
+        self.assertTrue(host.auto_seen_any_game)
+        self.assertTrue(any("Все игры закрыты" in line for line in host.logs))
+        self.assertFalse(any("90с" in line for line in host.logs))
+        self.assertEqual(host.trackers, {})
+
+    def test_launched_loop_stops_when_game_never_appears(self) -> None:
+        """Автозапуск без процесса завершается на 90-й секунде, не дожидаясь ручной остановки."""
+        host = _AutoHost()
+        stop_evt = threading.Event()
+
+        async def _sleep(_sec: float) -> None:
+            stop_evt.set()
+            raise AssertionError("цикл ушёл в сон вместо остановки по таймауту")
+
+        probe = mock.Mock()
+        probe.get_running_process_names.return_value = set()
+        with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.time.monotonic", return_value=90.0
+        ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
+            asyncio.run(run_launched_time_loop(host, stop_evt))
+
+        self.assertFalse(stop_evt.is_set())
+        self.assertTrue(any("90с" in line for line in host.logs))
+
+    def test_manual_launched_loop_does_not_stop_itself(self) -> None:
+        """Ручной учёт не смотрит ни на 90 с ожидания, ни на пустой список процессов."""
+        host = _AutoHost()
+        host.auto_started = False
+        stop_evt = threading.Event()
+        sleeps = {"n": 0}
+
+        async def _sleep(_sec: float) -> None:
+            sleeps["n"] += 1
+            stop_evt.set()
+
+        probe = mock.Mock()
+        probe.get_running_process_names.return_value = set()
+        with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.time.monotonic", return_value=500.0
+        ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
+            asyncio.run(run_launched_time_loop(host, stop_evt))
+
+        self.assertEqual(sleeps["n"], 1)
+        self.assertEqual(host.logs, [])
+        self.assertFalse(host.auto_seen_any_game)
+
+    def test_main_does_not_start_tracking_on_boot(self) -> None:
+        """Окно на macOS не включает учёт само: только вручную или из запуска игры."""
+        tree = ast.parse(Path("src/launcher/main.py").read_text(encoding="utf-8"))
+        main_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = [
+            node.func.attr
+            for node in ast.walk(main_fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "start_tracking"
+        ]
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

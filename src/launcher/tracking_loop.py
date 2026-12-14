@@ -17,7 +17,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from launcher.launched_time import run_launched_time_loop
+from launcher.launched_time import advance_auto_stop, run_launched_time_loop
 from launcher.process_match import snapshot_running_process_names
 from launcher.runtime import boot_log
 from library.manager import GameLibraryManager
@@ -479,24 +479,14 @@ class TrackingController:
                 if removed_any:
                     self._on_history_changed()
 
-                if self.auto_started:
-                    with self._lock:
-                        has_active_trackers = bool(self.trackers)
-                    if running_slugs or has_active_trackers:
-                        self.auto_seen_any_game = True
-                        auto_empty_since = 0.0
-                    else:
-                        if self.auto_seen_any_game:
-                            if auto_empty_since == 0.0:
-                                auto_empty_since = now_m
-                            elif (now_m - auto_empty_since) >= 3.0:
-                                self._push_log(f"[{time.strftime('%H:%M:%S')}] Все игры закрыты — автотрекинг остановлен.")
-                                boot_log("[TRACKER] Auto-stopped: all games closed")
-                                break
-                        elif (now_m - self.auto_start_ts) >= 90.0:
-                            self._push_log(f"[{time.strftime('%H:%M:%S')}] Игра не запустилась за 90с — автотрекинг остановлен.")
-                            boot_log("[TRACKER] Auto-stopped: game did not appear within 90s")
-                            break
+                auto_empty_since, auto_stop = advance_auto_stop(
+                    self,
+                    now_m=now_m,
+                    running_slugs=running_slugs,
+                    empty_since=auto_empty_since,
+                )
+                if auto_stop:
+                    break
 
                 with self._lock:
                     probe_intervals = [

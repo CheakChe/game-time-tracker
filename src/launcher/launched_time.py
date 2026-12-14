@@ -3,6 +3,10 @@
 Цикл не снимает экран и не вызывает OCR. Живой трекинг Windows остаётся
 в TrackingController._async_loop. На macOS дополнительно отмечается передний
 план и простой: это «в фокусе», без чистой игры.
+
+Автозапуск по кнопке «Играть» останавливается сам: 90 с, если процесс так и
+не появился, и 3 с после закрытия всех игр. Ручной учёт крутится, пока его
+не остановят. Тем же правилом пользуется Windows-цикл.
 """
 
 from __future__ import annotations
@@ -23,7 +27,11 @@ from tracker.models import GameProfile
 from tracker.state import GameState, state_str
 from tracker.system_probe import PosixProcessProbe
 
-__all__ = ["run_launched_time_loop"]
+__all__ = ["advance_auto_stop", "run_launched_time_loop"]
+
+# Пауза после закрытия всех игр и ожидание первого процесса при автозапуске.
+_AUTO_EMPTY_GRACE_SEC = 3.0
+_AUTO_START_TIMEOUT_SEC = 90.0
 
 
 class _NoScreenCapture:
@@ -44,6 +52,9 @@ class _LaunchedHost(Protocol):
     _lib: GameLibraryManager
     _last_running_procs: Set[str]
     _last_procs_ts: float
+    auto_started: bool
+    auto_seen_any_game: bool
+    auto_start_ts: float
 
     def _push_log(self, message: str) -> None:
         """Пишет строку в журнал лаунчера."""
@@ -68,6 +79,41 @@ def _enabled_games(host: _LaunchedHost) -> Dict[str, GameProfile]:
     return cached
 
 
+def advance_auto_stop(
+    host: _LaunchedHost,
+    *,
+    now_m: float,
+    running_slugs: Set[str],
+    empty_since: float,
+) -> Tuple[float, bool]:
+    """Шаг автоостановки. Второй элемент True — выйти из цикла учёта.
+
+    Пока виден процесс или живой трекер, таймер сбрасывается. После этого
+    3 с без игр останавливают учёт. Если с автозапуска так и не появилась
+    ни одна игра, остановка через 90 с. Ручной режим ничего не меняет.
+    """
+    if not host.auto_started:
+        return empty_since, False
+    with host._lock:
+        has_games = bool(running_slugs or host.trackers)
+    if has_games:
+        host.auto_seen_any_game = True
+        return 0.0, False
+    if host.auto_seen_any_game:
+        if empty_since == 0.0:
+            return now_m, False
+        if (now_m - empty_since) >= _AUTO_EMPTY_GRACE_SEC:
+            host._push_log(f"[{time.strftime('%H:%M:%S')}] Все игры закрыты — автотрекинг остановлен.")
+            boot_log("[TRACKER] Auto-stopped: all games closed")
+            return empty_since, True
+        return empty_since, False
+    if (now_m - host.auto_start_ts) >= _AUTO_START_TIMEOUT_SEC:
+        host._push_log(f"[{time.strftime('%H:%M:%S')}] Игра не запустилась за 90с — автотрекинг остановлен.")
+        boot_log("[TRACKER] Auto-stopped: game did not appear within 90s")
+        return empty_since, True
+    return empty_since, False
+
+
 async def run_launched_time_loop(host: _LaunchedHost, stop_evt: threading.Event) -> None:
     """Пишет интервалы, пока процесс включённой игры есть в списке процессов."""
     probe = PosixProcessProbe()
@@ -76,6 +122,7 @@ async def run_launched_time_loop(host: _LaunchedHost, stop_evt: threading.Event)
     last_lib_refresh = 0.0
     last_states: Dict[str, GameState] = {}
     last_tick_mono: Dict[str, float] = {}
+    auto_empty_since = 0.0
 
     try:
         while not stop_evt.is_set():
@@ -101,6 +148,14 @@ async def run_launched_time_loop(host: _LaunchedHost, stop_evt: threading.Event)
                 removed_any = True
             if removed_any:
                 host._on_history_changed()
+            auto_empty_since, auto_stop = advance_auto_stop(
+                host,
+                now_m=now_m,
+                running_slugs=running_slugs,
+                empty_since=auto_empty_since,
+            )
+            if auto_stop:
+                break
             await asyncio.sleep(1.0)
     finally:
         with host._lock:
