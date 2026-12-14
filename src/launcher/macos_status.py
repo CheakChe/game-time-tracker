@@ -7,12 +7,19 @@ Win32-трей остаётся в tray.py и на macOS не запускает
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from launcher.runtime import boot_log
 
 __all__ = ["MacStatusController", "build_status_menu_labels"]
+
+# Имена классов Objective-C глобальны на процесс. Повторный `class StatusMenuDelegate`
+# (второй start() после stop() или второй экземпляр) бросает
+# objc.error: StatusMenuDelegate is overriding existing Objective-C class.
+_DELEGATE_CLS = None
+_DELEGATE_LOCK = threading.Lock()
 
 
 def build_status_menu_labels(tracking_running: bool) -> List[Tuple[str, str]]:
@@ -26,38 +33,48 @@ def build_status_menu_labels(tracking_running: bool) -> List[Tuple[str, str]]:
 
 
 def _status_delegate_class():
-    import objc
-    from Foundation import NSObject
+    """Возвращает единственный ObjC-класс делегата меню на весь процесс."""
+    global _DELEGATE_CLS
+    cached = _DELEGATE_CLS
+    if cached is not None:
+        return cached
+    with _DELEGATE_LOCK:
+        cached = _DELEGATE_CLS
+        if cached is not None:
+            return cached
+        import objc
+        from Foundation import NSObject
 
-    class StatusMenuDelegate(NSObject):
-        def init(self):
-            self = objc.super(StatusMenuDelegate, self).init()
-            if self is None:
-                return None
-            self.controller = None
-            return self
+        class StatusMenuDelegate(NSObject):
+            def init(self):
+                self = objc.super(StatusMenuDelegate, self).init()
+                if self is None:
+                    return None
+                self.controller = None
+                return self
 
-        def menuWillOpen_(self, menu) -> None:
-            ctrl = self.controller
-            if ctrl is not None:
-                ctrl.fill_menu(menu)
+            def menuWillOpen_(self, menu) -> None:
+                ctrl = self.controller
+                if ctrl is not None:
+                    ctrl.fill_menu(menu)
 
-        def onOpen_(self, _sender) -> None:
-            ctrl = self.controller
-            if ctrl is not None:
-                ctrl.dispatch("open")
+            def onOpen_(self, _sender) -> None:
+                ctrl = self.controller
+                if ctrl is not None:
+                    ctrl.dispatch("open")
 
-        def onToggle_(self, _sender) -> None:
-            ctrl = self.controller
-            if ctrl is not None:
-                ctrl.dispatch("toggle")
+            def onToggle_(self, _sender) -> None:
+                ctrl = self.controller
+                if ctrl is not None:
+                    ctrl.dispatch("toggle")
 
-        def onQuit_(self, _sender) -> None:
-            ctrl = self.controller
-            if ctrl is not None:
-                ctrl.dispatch("quit")
+            def onQuit_(self, _sender) -> None:
+                ctrl = self.controller
+                if ctrl is not None:
+                    ctrl.dispatch("quit")
 
-    return StatusMenuDelegate
+        _DELEGATE_CLS = StatusMenuDelegate
+        return StatusMenuDelegate
 
 
 class MacStatusController:
@@ -150,19 +167,18 @@ class MacStatusController:
             return False
 
     def stop(self) -> None:
-        """Убирает иконку. Повторный вызов ничего не делает."""
+        """Убирает иконку. Повторный вызов ничего не делает.
+
+        Снятие NSStatusItem идёт на главном потоке AppKit. Прямой вызов не с него
+        нестабилен: если поток уже главный — снимаем сразу, иначе через callAfter.
+        """
         item = self._item
         self._item = None
         self._delegate = None
         self._active = False
         if item is None or sys.platform != "darwin":
             return
-        try:
-            from AppKit import NSStatusBar
-
-            NSStatusBar.systemStatusBar().removeStatusItem_(item)
-        except (ImportError, OSError, AttributeError, TypeError) as exc:
-            boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")
+        _remove_status_item(item)
 
     def _apply_icon(self, item, image_cls) -> None:
         button = item.button() if hasattr(item, "button") else None
@@ -179,3 +195,35 @@ class MacStatusController:
             button.setTitle_("GTT")
         if button is not None and hasattr(button, "setToolTip_"):
             button.setToolTip_("Game Time Tracker")
+
+
+def _is_appkit_main_thread() -> bool:
+    """True, если текущий поток — главный поток AppKit. При сомнении — False."""
+    try:
+        from Foundation import NSThread
+
+        return bool(NSThread.isMainThread())
+    except (ImportError, OSError, AttributeError, TypeError):
+        return False
+
+
+def _remove_status_item(item: object) -> None:
+    """Снимает NSStatusItem. Вне главного потока AppKit — только через callAfter."""
+
+    def _do_remove() -> None:
+        try:
+            from AppKit import NSStatusBar
+
+            NSStatusBar.systemStatusBar().removeStatusItem_(item)
+        except (ImportError, OSError, AttributeError, TypeError) as exc:
+            boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")
+
+    if _is_appkit_main_thread():
+        _do_remove()
+        return
+    try:
+        from PyObjCTools import AppHelper
+
+        AppHelper.callAfter(_do_remove)
+    except (ImportError, OSError, AttributeError, TypeError) as exc:
+        boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")

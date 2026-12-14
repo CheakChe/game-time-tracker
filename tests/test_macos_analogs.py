@@ -257,6 +257,241 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertFalse(menu.start())
 
 
+class MacStatusControllerTests(unittest.TestCase):
+    def _patched_status_runtime(self, *, main_thread: bool, pyobjc_tools: object | None = None):
+        removed: list[object] = []
+        scheduled: list = []
+
+        class _NSThread:
+            @staticmethod
+            def isMainThread() -> bool:
+                return main_thread
+
+        class _Item:
+            def setMenu_(self, menu) -> None:
+                self.menu = menu
+
+            def button(self):
+                return self
+
+            def setTitle_(self, _title: str) -> None:
+                return None
+
+            def setToolTip_(self, _tip: str) -> None:
+                return None
+
+        class _StatusBar:
+            @staticmethod
+            def systemStatusBar():
+                return _StatusBar
+
+            @staticmethod
+            def statusItemWithLength_(_length: object) -> _Item:
+                return _Item()
+
+            @staticmethod
+            def removeStatusItem_(item: object) -> None:
+                removed.append(item)
+
+        class _AppHelper:
+            @staticmethod
+            def callAfter(fn) -> None:
+                scheduled.append(fn)
+
+        appkit = mock.Mock()
+        appkit.NSStatusBar = _StatusBar
+        foundation = mock.Mock()
+        foundation.NSThread = _NSThread
+        if pyobjc_tools is None:
+            tools = mock.Mock()
+            tools.AppHelper = _AppHelper
+        else:
+            tools = pyobjc_tools
+        modules = {"AppKit": appkit, "Foundation": foundation, "PyObjCTools": tools}
+        return modules, removed, scheduled
+
+    def test_delegate_class_is_created_once(self) -> None:
+        """Повторный start() и второй экземпляр не объявляют ObjC-класс заново."""
+        import launcher.macos_status as status
+
+        creations: list[str] = []
+
+        class _NSObject:
+            def __init_subclass__(cls, **kwargs) -> None:
+                super().__init_subclass__(**kwargs)
+                creations.append(cls.__name__)
+
+            @classmethod
+            def alloc(cls):
+                return cls.__new__(cls)
+
+        def _objc_super(_cls, obj):
+            proxy = mock.Mock()
+            proxy.init.return_value = obj
+            return proxy
+
+        objc_mod = mock.Mock()
+        objc_mod.super = _objc_super
+        modules, removed, scheduled = self._patched_status_runtime(main_thread=True)
+        modules["objc"] = objc_mod
+        modules["Foundation"].NSObject = _NSObject
+        saved = status._DELEGATE_CLS
+        status._DELEGATE_CLS = None
+        try:
+            with (
+                mock.patch.dict(sys.modules, modules),
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch("launcher.macos_status.boot_log") as boot,
+            ):
+                first = status.MacStatusController()
+                self.assertTrue(first.start(), boot.call_args_list)
+                first_cls = type(first._delegate)
+                first.stop()
+                second = status.MacStatusController()
+                self.assertTrue(second.start(), boot.call_args_list)
+                self.assertIs(type(second._delegate), first_cls)
+                second.stop()
+                self.assertTrue(first.start(), boot.call_args_list)
+                self.assertIs(type(first._delegate), first_cls)
+                first.stop()
+        finally:
+            status._DELEGATE_CLS = saved
+        self.assertEqual(creations, ["StatusMenuDelegate"])
+        self.assertEqual(len(removed), 3)
+        self.assertEqual(scheduled, [])
+
+    def test_stop_on_main_thread_removes_item_directly(self) -> None:
+        import launcher.macos_status as status
+
+        item = object()
+        modules, removed, scheduled = self._patched_status_runtime(main_thread=True)
+        ctrl = status.MacStatusController()
+        ctrl._item = item
+        ctrl._delegate = object()
+        ctrl._active = True
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "platform", "darwin"):
+            ctrl.stop()
+        self.assertEqual(removed, [item])
+        self.assertEqual(scheduled, [])
+        self.assertIsNone(ctrl._item)
+        self.assertIsNone(ctrl._delegate)
+        self.assertFalse(ctrl.is_active)
+
+    def test_stop_off_main_thread_defers_removal(self) -> None:
+        """removeStatusItem_ с фонового потока не вызывается, только ставится в callAfter."""
+        import launcher.macos_status as status
+
+        item = object()
+        modules, removed, scheduled = self._patched_status_runtime(main_thread=False)
+        ctrl = status.MacStatusController()
+        ctrl._item = item
+        ctrl._active = True
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "platform", "darwin"):
+            ctrl.stop()
+            self.assertEqual(removed, [])
+            self.assertEqual(len(scheduled), 1)
+            self.assertIsNone(ctrl._item)
+            self.assertFalse(ctrl.is_active)
+            scheduled[0]()
+            self.assertEqual(removed, [item])
+            ctrl.stop()
+            self.assertEqual(len(scheduled), 1)
+
+    def test_stop_off_main_thread_does_not_fallback_to_direct_call(self) -> None:
+        import types
+
+        import launcher.macos_status as status
+
+        modules, removed, _scheduled = self._patched_status_runtime(
+            main_thread=False,
+            pyobjc_tools=types.ModuleType("PyObjCTools"),
+        )
+        ctrl = status.MacStatusController()
+        ctrl._item = object()
+        ctrl._active = True
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch("launcher.macos_status.boot_log") as boot,
+        ):
+            ctrl.stop()
+        self.assertEqual(removed, [])
+        self.assertTrue(boot.called)
+        self.assertIn("иконку строки меню", boot.call_args.args[0])
+
+    def test_stop_failure_on_main_thread_is_logged(self) -> None:
+        import launcher.macos_status as status
+
+        modules, _removed, scheduled = self._patched_status_runtime(main_thread=True)
+
+        def _boom(_item: object) -> None:
+            raise AttributeError("status item")
+
+        modules["AppKit"].NSStatusBar.removeStatusItem_ = staticmethod(_boom)
+        ctrl = status.MacStatusController()
+        ctrl._item = object()
+        ctrl._active = True
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch("launcher.macos_status.boot_log") as boot,
+        ):
+            ctrl.stop()
+        self.assertEqual(scheduled, [])
+        self.assertIn("AttributeError", boot.call_args.args[0])
+
+    def test_stop_outside_darwin_does_not_touch_appkit(self) -> None:
+        import launcher.macos_status as status
+
+        ctrl = status.MacStatusController()
+        ctrl._item = object()
+        ctrl._active = True
+        with (
+            mock.patch.object(status, "_remove_status_item") as remove,
+            mock.patch.object(sys, "platform", "linux"),
+        ):
+            ctrl.stop()
+        remove.assert_not_called()
+        self.assertIsNone(ctrl._item)
+        self.assertFalse(ctrl.is_active)
+
+    def test_pyobjc_delegate_class_is_reused(self) -> None:
+        """В живом Objective-C runtime второй lookup не переобъявляет класс."""
+        import importlib.util
+        import os
+        import subprocess
+
+        if importlib.util.find_spec("objc") is None or importlib.util.find_spec("Foundation") is None:
+            self.skipTest("PyObjC недоступен")
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        script = """
+import os, sys
+sys.path.insert(0, os.environ["GTT_SRC"])
+from launcher.macos_status import _status_delegate_class
+first = _status_delegate_class()
+second = _status_delegate_class()
+if first is not second:
+    raise SystemExit("class was recreated")
+a = first.alloc().init()
+b = first.alloc().init()
+if a is None or b is None or a is b:
+    raise SystemExit("init failed")
+print("ok")
+"""
+        env = os.environ.copy()
+        env["GTT_SRC"] = src
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ok", proc.stdout)
+
+
 class KeychainSecretTests(unittest.TestCase):
     def test_keychain_reference_hides_secret_and_dpapi_backend_still_wins(self) -> None:
         import library.secrets as sec
