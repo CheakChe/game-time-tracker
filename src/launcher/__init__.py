@@ -5,6 +5,7 @@
 - `launcher/runtime.py`       — пути проекта (APP_DIR/BUNDLE_DIR), версия, boot-логирование и Win32-утилиты;
 - `launcher/config.py`        — потокобезопасная атомарная работа с `app_config.json`;
 - `launcher/http_server.py`   — локальный HTTP-сервер (`127.0.0.1:<port>`) с белым списком `ui/*` и `games/*`;
+- `launcher/game_loop.py`      — общий каркас цикла: кэш игр, синхронизация трекеров, автоостановка;
 - `launcher/tracking_loop.py` — фоновый цикл трекинга `TrackingController` и сборка живых сессий;
 - `launcher/process_match.py` — единый резолв имён запущенных процессов для учёта, живого статуса и закрытия игры;
 - `launcher/api_helpers.py`   — фабрики ответов `api_ok`/`api_err`, диалоги, сканирование, аналитика;

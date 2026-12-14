@@ -14,6 +14,7 @@ import time
 
 import tracker.system_probe as system_probe
 from library.scanners.fs_probe import macos_launch_process_names
+from library.scanners.macos_bundle import stored_name_needs_macos_resolve
 from tracker.models import GameProfile
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
@@ -32,14 +33,6 @@ _RESOLVE_CACHE: dict[_ResolveKey, tuple[float, _ResolveExtra | None]] = {}
 _RESOLVE_LOCK = threading.Lock()
 
 
-def _drop_stored_process_name(name: str) -> bool:
-    """Старое имя .exe/.app или лаунчера не должно совпадать с чужим процессом."""
-    low = str(name or "").strip().lower()
-    if low.endswith((".exe", ".app", ".bat", ".cmd")):
-        return True
-    return low in {"launcher", "java", "javaw"} or low.endswith("-launcher") or low.endswith(" launcher")
-
-
 def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
     """Дописывает имена процесса macOS в process_names. Канонический process_name не меняется.
 
@@ -55,7 +48,7 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
     if not names:
         return prof
     primary = str(prof.process_name or "").strip()
-    omit_primary = bool(primary) and _drop_stored_process_name(primary)
+    omit_primary = bool(primary) and stored_name_needs_macos_resolve(primary)
     extras = list(prof.process_names or [])
     known = {str(item).strip().lower() for item in extras if str(item).strip()}
     if not omit_primary and primary:

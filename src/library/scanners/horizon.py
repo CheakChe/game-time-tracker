@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from tracker.io_utils import loads_json_bounded, read_text_bounded
+from tracker.io_utils import read_json_file_bounded
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from ..models import ScannedGame
 from ..network import INTEGRATION_HEALTH
 from .fs_probe import macos_launch_process_names
+from .macos_bundle import macos_bundle_executable
 from .minecraft import (
     _first_existing_file,
-    _macos_bundle_executable,
     _safe_dir,
     _safe_file,
 )
@@ -36,9 +35,8 @@ def _read_json_object(path: Path, integration: str) -> tuple[dict, bool]:
     if not _safe_file(path):
         return {}, False
     try:
-        raw = read_text_bounded(path, max_bytes=256 * 1024)
-        data = loads_json_bounded(raw, max_bytes=256 * 1024, max_depth=8)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        data = read_json_file_bounded(path, max_bytes=256 * 1024, max_depth=8)
+    except (OSError, ValueError) as exc:
         INTEGRATION_HEALTH.record_error(
             integration,
             "parse_error",
@@ -75,11 +73,11 @@ def _horizon_launcher_dirs() -> List[Path]:
 def _horizon_launcher_executable(version_dir: Optional[Path] = None) -> str:
     if IS_MACOS:
         for root in (Path("/Applications"), Path.home() / "Applications"):
-            found = _macos_bundle_executable(root / "Horizon.app")
+            found = macos_bundle_executable(root / "Horizon.app")
             if found:
                 return found
         if version_dir is not None:
-            return _macos_bundle_executable(version_dir / "Horizon.app")
+            return macos_bundle_executable(version_dir / "Horizon.app")
         return ""
     if IS_WINDOWS:
         local = os.environ.get("LOCALAPPDATA", "")

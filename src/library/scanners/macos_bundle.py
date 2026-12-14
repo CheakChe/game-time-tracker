@@ -21,7 +21,9 @@ __all__ = [
     "_dir_has_macos_app",
     "_guess_macos_app",
     "is_macos_app_bundle",
+    "macos_bundle_executable",
     "macos_launch_process_names",
+    "stored_name_needs_macos_resolve",
 ]
 
 
@@ -45,8 +47,14 @@ _MAC_PROC_NAME_LIMITS = (15, 16)
 
 
 def _is_macos_bundle(path: Path) -> bool:
-    """Папка является бандлом, даже если у неё нет суффикса .app (так устроен Stardew Valley)."""
-    return path.is_dir() and not path.is_symlink() and (path / "Contents" / "Info.plist").is_file()
+    """Папка с Contents/Info.plist, даже без суффикса .app. Симлинк бандлом не считается."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+        info = path / "Contents" / "Info.plist"
+        return info.is_file() and not info.is_symlink()
+    except OSError:
+        return False
 
 
 def _is_launcher_process_name(name: str) -> bool:
@@ -57,7 +65,7 @@ def _is_launcher_process_name(name: str) -> bool:
     return low.endswith("-launcher") or low.endswith(" launcher")
 
 
-def _stored_name_needs_macos_resolve(stored: str) -> bool:
+def stored_name_needs_macos_resolve(stored: str) -> bool:
     """Профиль хранит .exe/.app или имя лаунчера — на macOS его надо заменить процессом игры."""
     low = str(stored or "").strip().lower()
     if not low:
@@ -285,7 +293,7 @@ def _macos_names_for_location(raw: str) -> List[str]:
 
 def macos_launch_process_names(install_dir: str = "", executable_path: str = "", stored_name: str = "") -> List[str]:
     """Имена процесса игры на macOS, если в профиле лежит .exe, имя .app или лаунчер."""
-    if stored_name and not _stored_name_needs_macos_resolve(stored_name):
+    if stored_name and not stored_name_needs_macos_resolve(stored_name):
         return []
     exe_names = _macos_names_for_location(executable_path)
     install_names = _macos_names_for_location(install_dir)
@@ -360,10 +368,56 @@ def is_macos_app_bundle(path: Path) -> bool:
             return False
         if path.name.lower().endswith(".app"):
             return True
-        info = path / "Contents" / "Info.plist"
-        return info.is_file() and not info.is_symlink()
     except OSError:
         return False
+    return _is_macos_bundle(path)
+
+
+def _plain_executable_name(name: str) -> str:
+    """Имя файла из CFBundleExecutable без путей и `.` / `..`."""
+    text = str(name or "").strip()
+    if not text or text in {".", ".."} or "/" in text or "\\" in text or text != Path(text).name:
+        return ""
+    return text
+
+
+def macos_bundle_executable(app_path: Path) -> str:
+    """Файл в Contents/MacOS: сначала CFBundleExecutable, затем имя бандла, затем первый файл."""
+    try:
+        if app_path.is_symlink() or not app_path.is_dir() or has_symlink_in_path(app_path):
+            return ""
+        macos_dir = app_path / "Contents" / "MacOS"
+        if macos_dir.is_symlink() or not macos_dir.is_dir():
+            return ""
+    except OSError:
+        return ""
+    declared, _bundle_name = _plist_bundle_fields(app_path / "Contents" / "Info.plist")
+    declared_name = _plain_executable_name(declared)
+    if declared_name:
+        declared_path = macos_dir / declared_name
+        try:
+            if declared_path.is_file() and not declared_path.is_symlink():
+                return str(declared_path)
+        except OSError:
+            pass
+    files: List[Path] = []
+    try:
+        children = list(macos_dir.iterdir())
+    except OSError:
+        return ""
+    for child in children:
+        try:
+            if child.is_file() and not child.is_symlink() and not child.name.startswith("."):
+                files.append(child)
+        except OSError:
+            continue
+    if not files:
+        return ""
+    stem = app_path.stem.lower()
+    for child in files:
+        if stem and stem in child.name.lower():
+            return str(child)
+    return str(files[0])
 
 
 def _dir_has_macos_app(root: Path, max_depth: int = 2) -> bool:

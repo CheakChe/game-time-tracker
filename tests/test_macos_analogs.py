@@ -222,6 +222,36 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertFalse(caps["login_item"])
             self.assertFalse(caps["keychain"])
 
+    def test_pick_exe_dialog_filter_follows_platform(self) -> None:
+        """На macOS диалог ручного добавления предлагает .app, на остальных ОС — .exe."""
+        from launcher.api import LauncherApi
+
+        captured: dict[str, object] = {}
+
+        class _FakeWebview:
+            OPEN_DIALOG = 10
+
+        class _FakeWindow:
+            def create_file_dialog(self, mode: object, **kwargs: object) -> None:
+                captured["file_types"] = kwargs.get("file_types")
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = LauncherApi(Path(tmp), asset_port=0)
+            api._window = _FakeWindow()
+            api._webview = _FakeWebview()
+            try:
+                with mock.patch("launcher.api_library.IS_MACOS", True):
+                    cancelled = api.pick_exe_file()
+                self.assertFalse(cancelled["ok"])
+                self.assertTrue(cancelled.get("cancelled"))
+                self.assertEqual(captured["file_types"], ("Приложения (*.app)", "Все файлы (*.*)"))
+                with mock.patch("launcher.api_library.IS_MACOS", False):
+                    api.pick_exe_file()
+                self.assertEqual(captured["file_types"], ("Исполняемые файлы (*.exe)", "Все файлы (*.*)"))
+            finally:
+                api._shutdown()
+
     @unittest.skipUnless(sys.platform == "darwin", "LaunchAgent только на macOS")
     def test_login_agent_roundtrip_does_not_use_winreg(self) -> None:
         from launcher.autostart import get_autostart_status, set_autostart_enabled

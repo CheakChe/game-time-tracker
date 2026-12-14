@@ -1,11 +1,11 @@
 /**
  * Слой 3 (Feature — Модалки библиотеки):
- * сканер Steam/Epic/GOG, политика сети, ручное добавление .exe,
+ * сканер Steam/Epic/GOG, политика сети, ручное добавление игры,
  * выбор источника метаданных / HLTB и импорт профиля JSON.
  */
 
 import { callApi, hasApiMethod, isApiReady } from "./api.js";
-import { esc, fmtDur, isSafeUiUrl, storeLabel } from "./utils.js";
+import { esc, fmtDur, isSafeUiUrl, manualAddCopy, storeLabel } from "./utils.js";
 import { APP_HOOKS, NET_SOURCE_META, STATE, gameBySlug } from "./state.js";
 import {
   closeModal,
@@ -381,9 +381,20 @@ async function saveNetPolicyModal() {
 
 /* Manual Add Game Modal */
 function openAddManualModal() {
+  const copy = manualAddCopy(STATE.platform);
+  const exeLabel = document.getElementById("manExeLabel");
+  const exeHint = document.getElementById("manExeHint");
+  const procLabel = document.getElementById("manProcLabel");
+  const exePath = document.getElementById("manExePath");
+  const proc = document.getElementById("manProc");
+  if (exeLabel) exeLabel.textContent = copy.exeLabel;
+  if (exeHint) exeHint.textContent = copy.exeHint;
+  if (procLabel) procLabel.textContent = copy.procLabel;
+  if (exePath) exePath.placeholder = copy.exePlaceholder;
+  if (proc) proc.placeholder = copy.procPlaceholder;
   document.getElementById("manTitle").value = "";
-  document.getElementById("manExePath").value = "";
-  document.getElementById("manProc").value = "";
+  if (exePath) exePath.value = "";
+  if (proc) proc.value = "";
   document.getElementById("manArgs").value = "";
   document.getElementById("manFetchCover").checked = !(STATE.networkPolicy && STATE.networkPolicy.offline_mode);
   _manCandidates = [];
@@ -453,7 +464,7 @@ async function confirmAddManual() {
   const proc = document.getElementById("manProc").value.trim();
   const args = document.getElementById("manArgs").value.trim();
   const fetchCover = document.getElementById("manFetchCover").checked;
-  if (!title && !proc) { showToast("Укажите название или .exe"); return; }
+  if (!title && !proc) { showToast(manualAddCopy(STATE.platform).needNameToast); return; }
   closeModal("manualModal");
   const chosen = (fetchCover && _manSelectedCandIdx >= 0 && _manCandidates[_manSelectedCandIdx])
     ? _manCandidates[_manSelectedCandIdx]

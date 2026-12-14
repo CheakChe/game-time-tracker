@@ -165,16 +165,16 @@
           <input id="manTitle" type="text" placeholder="Например: Hollow Knight" />
         </div>
         <div class="field">
-          <label>Исполняемый файл (.exe)</label>
+          <label id="manExeLabel">Исполняемый файл (.exe)</label>
           <div class="u-d-flex u-gap-8px">
             <input class="u-flex-1" id="manExePath" type="text" placeholder="C:\Games\...\Game.exe" />
             <button type="button" class="btn" data-action="manual-pick-exe">Обзор...</button>
           </div>
-          <div class="u-fs-11d5px u-c-text-dim u-mt-4px">Укажите путь к .exe — по нему
+          <div class="u-fs-11d5px u-c-text-dim u-mt-4px" id="manExeHint">Укажите путь к .exe — по нему
             автоматически определятся размер, дата обновления и версия игры.</div>
         </div>
         <div class="field">
-          <label>Имя процесса для трекера (.exe)</label>
+          <label id="manProcLabel">Имя процесса для трекера (.exe)</label>
           <input id="manProc" type="text" placeholder="Game.exe" />
         </div>
         <div class="field">

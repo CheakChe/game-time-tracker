@@ -17,7 +17,8 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from launcher.launched_time import advance_auto_stop, run_launched_time_loop
+from launcher.game_loop import apply_tick_sample, finalize_tracker, run_game_loop
+from launcher.launched_time import run_launched_time_loop
 from launcher.process_match import snapshot_running_process_names
 from launcher.runtime import boot_log
 from library.manager import GameLibraryManager
@@ -187,6 +188,160 @@ def build_live_session_payload(
     }
 
 
+class _WindowsLivePlatform:
+    """Тик живого трекинга Windows: фокус окна, DXGI и OCR."""
+
+    def __init__(self, host: TrackingController) -> None:
+        self._host = host
+        self._probe = WindowsSystemProbe()
+        self._screen: Optional[ScreenAnalyzer] = None
+        self._seen_any = False
+        self._prev_running: Set[str] = set()
+        self._fg_proc = ""
+        self._bounds: Any = (0, 0, 0, 0)
+        self._running_procs: Set[str] = set()
+        self._fg_low = ""
+        self._fg_title: Optional[str] = None
+
+    def now(self) -> float:
+        return time.monotonic()
+
+    def load_games(self) -> Dict[str, GameProfile]:
+        dedup: Dict[str, GameProfile] = {}
+        seen: Set[Tuple[str, str]] = set()
+        for meta, prof in self._host._lib.list_games():
+            if not prof.enabled:
+                continue
+            window_filter = str(getattr(prof, "window_title_filter", "") or "").strip().lower()
+            key = (prof.process_name.lower(), window_filter)
+            if key in seen:
+                continue
+            seen.add(key)
+            dedup[meta.slug] = prof
+        return dedup
+
+    def observe(self, now_m: float) -> None:
+        self._fg_proc, self._bounds = self._probe.get_foreground_info()
+        running = self._probe.get_running_process_names()
+        self._host._last_running_procs = running
+        self._host._last_procs_ts = now_m
+        self._running_procs = running
+        self._fg_low = (self._fg_proc or "").lower()
+        self._fg_title = None
+
+    def _foreground_title(self) -> str:
+        if self._fg_title is None:
+            win_meta = (
+                self._probe.get_foreground_window_meta()
+                if hasattr(self._probe, "get_foreground_window_meta")
+                else {}
+            )
+            self._fg_title = str(win_meta.get("title") or "") if isinstance(win_meta, dict) else ""
+        return self._fg_title
+
+    def running_slugs(self, games: Dict[str, GameProfile]) -> Set[str]:
+        with self._host._lock:
+            existing = set(self._host.trackers.keys())
+        found: Set[str] = set()
+        for slug, prof in games.items():
+            names = prof.all_process_names()
+            if not any(name in self._running_procs or name == self._fg_low for name in names):
+                continue
+            has_filter = bool(str(getattr(prof, "window_title_filter", "") or "").strip())
+            if has_filter and slug not in existing and not prof.matches_window(self._fg_proc, self._foreground_title()):
+                continue
+            found.add(slug)
+        return found
+
+    def prepare(self, running: Set[str]) -> None:
+        if not running or self._screen is not None:
+            return
+        self._screen = ScreenAnalyzer(debug=self._host.debug_enabled, log_callback=self._host._push_log)
+        if self._screen._camera_error:
+            self._host._push_log(f"[!] DXGI: {self._screen._camera_error}")
+        if self._screen._ocr_error:
+            self._host._push_log(f"[!] WinRT OCR: {self._screen._ocr_error}")
+
+    def create_tracker(self, slug: str, prof: GameProfile) -> GameTimeTracker:
+        fresh_age = max(15.0, float(getattr(prof, "startup_grace_sec", 35.0) or 0.0))
+        is_fresh = (
+            self._host.auto_started
+            or (self._seen_any and slug not in self._prev_running)
+            or any(is_process_freshly_started(name, max_age_sec=fresh_age) for name in prof.all_process_names())
+        )
+        return GameTimeTracker(
+            copy.deepcopy(prof),
+            debug=self._host.debug_enabled,
+            log_callback=self._host._push_log,
+            probe=self._probe,
+            screen=self._screen,
+            fresh_launch=is_fresh,
+            session_log_path=self._host._lib.game_dir(slug) / SESSION_DEBUG_LOG_FILENAME,
+        )
+
+    async def tick(
+        self,
+        active: List[Tuple[str, GameTimeTracker]],
+        last_states: Dict[str, GameState],
+        last_tick_mono: Dict[str, float],
+        stop_evt: threading.Event,
+    ) -> List[str]:
+        if not active:
+            return []
+        monitors_named = self._probe.get_monitors_with_names()
+        if self._screen is not None:
+            self._screen.debug = self._host.debug_enabled
+        finished: List[str] = []
+        for slug, tracker in active:
+            if stop_evt.is_set():
+                break
+            tracker.debug = self._host.debug_enabled
+            state = await tracker.step(
+                fg_proc=self._fg_proc,
+                bounds=self._bounds,
+                running_procs=self._running_procs,
+                monitors_named=monitors_named,
+            )
+            dt = apply_tick_sample(
+                self._host,
+                tracker,
+                slug,
+                state,
+                now_m=self.now(),
+                last_states=last_states,
+                last_tick_mono=last_tick_mono,
+            )
+            tracker.accumulator.add_activity(getattr(tracker, "current_activity", "unknown"), dt)
+            if state == GameState.NOT_RUNNING:
+                finished.append(slug)
+        return finished
+
+    def finalize(self, tracker: GameTimeTracker, *, cleanup: bool = False) -> None:
+        finalize_tracker(tracker, cleanup=cleanup, errors=(Exception,))
+
+    async def idle(self, running: Set[str]) -> None:
+        with self._host._lock:
+            probe_intervals = [
+                tracker.profile.death_probe_interval_sec
+                for tracker in self._host.trackers.values()
+                if tracker.is_fast_probe_active
+            ]
+            tokens: List[str] = []
+            for tracker in self._host.trackers.values():
+                if hasattr(tracker, "active_toggle_tokens"):
+                    for token in tracker.active_toggle_tokens():
+                        if token not in tokens:
+                            tokens.append(token)
+        self._seen_any = True
+        self._prev_running = set(running)
+        sleep_sec = min(probe_intervals) if probe_intervals else 1.0
+        await sleep_with_toggle_poll(
+            self._probe,
+            max(0.1, min(1.0, sleep_sec)),
+            tuple(tokens),
+        )
+
+
 class TrackingController:
     """Управляет фоновым циклом трекинга и активными инстансами GameTimeTracker."""
 
@@ -319,201 +474,7 @@ class TrackingController:
             self._on_history_changed()
 
     async def _async_loop(self, stop_evt: threading.Event) -> None:
-        """
-        Оптимизированный цикл трекинга:
-        - Не читает диск на каждом тике (кэш профилей обновляется по флагу games_dirty или раз в 10 с).
-        - Создаёт GameTimeTracker и инициализирует DXGI/OCR лениво только при появлении процесса игры.
-        - На каждом тике обновляет tr.accumulator.add(st, dt) для живого счётчика секунд.
-
-        Только Windows: фокус окна, DXGI и OCR. На остальных ОС worker вызывает run_launched_time_loop.
-        """
+        """Живой трекинг Windows через общий цикл. На остальных ОС worker вызывает run_launched_time_loop."""
         if not SUPPORTS_LIVE_TRACKING:
             return
-        probe = WindowsSystemProbe()
-        screen: Optional[ScreenAnalyzer] = None
-
-        cached_games: Dict[str, GameProfile] = {}
-        last_lib_refresh = 0.0
-        last_states: Dict[str, GameState] = {}
-        last_tick_mono: Dict[str, float] = {}
-        auto_empty_since: float = 0.0
-        seen_any_tick: bool = False
-        prev_running_slugs: Set[str] = set()
-
-        try:
-            while not stop_evt.is_set():
-                now_m = time.monotonic()
-                if self.games_dirty or (now_m - last_lib_refresh) >= 10.0:
-                    dedup_cached: Dict[str, GameProfile] = {}
-                    seen_proc_keys: Set[Tuple[str, str]] = set()
-                    for m, p in self._lib.list_games():
-                        if not p.enabled:
-                            continue
-                        wf = str(getattr(p, "window_title_filter", "") or "").strip().lower()
-                        pk = (p.process_name.lower(), wf)
-                        if pk in seen_proc_keys:
-                            continue
-                        seen_proc_keys.add(pk)
-                        dedup_cached[m.slug] = p
-                    cached_games = dedup_cached
-                    self.games_dirty = False
-                    last_lib_refresh = now_m
-
-                fg_proc, bounds = probe.get_foreground_info()
-                running_procs = probe.get_running_process_names()
-                self._last_running_procs = running_procs
-                self._last_procs_ts = now_m
-                fg_low = (fg_proc or "").lower()
-
-                with self._lock:
-                    existing_tracker_slugs = set(self.trackers.keys())
-
-                fg_title_cache: Optional[str] = None
-
-                def _get_fg_title() -> str:
-                    nonlocal fg_title_cache
-                    if fg_title_cache is None:
-                        win_meta = (
-                            probe.get_foreground_window_meta()
-                            if hasattr(probe, "get_foreground_window_meta")
-                            else {}
-                        )
-                        fg_title_cache = str(win_meta.get("title") or "") if isinstance(win_meta, dict) else ""
-                    return fg_title_cache
-
-                running_slugs: Set[str] = set()
-                for sl, prof in cached_games.items():
-                    if not any(p in running_procs or p == fg_low for p in prof.all_process_names()):
-                        continue
-                    has_title_filter = bool(str(getattr(prof, "window_title_filter", "") or "").strip())
-                    if has_title_filter and sl not in existing_tracker_slugs:
-                        if not prof.matches_window(fg_proc, _get_fg_title()):
-                            continue
-                    running_slugs.add(sl)
-
-                if running_slugs and screen is None:
-                    screen = ScreenAnalyzer(debug=self.debug_enabled, log_callback=self._push_log)
-                    if screen._camera_error:
-                        self._push_log(f"[!] DXGI: {screen._camera_error}")
-                    if screen._ocr_error:
-                        self._push_log(f"[!] WinRT OCR: {screen._ocr_error}")
-
-                removed_any = False
-                removed_trackers: List[GameTimeTracker] = []
-                with self._lock:
-                    for sl in list(self.trackers.keys()):
-                        if sl not in cached_games:
-                            removed_trackers.append(self.trackers.pop(sl))
-                            last_tick_mono.pop(sl, None)
-                            last_states.pop(sl, None)
-                            removed_any = True
-                    for sl in running_slugs:
-                        if sl not in self.trackers:
-                            prof = cached_games[sl]
-                            fresh_age = max(15.0, float(getattr(prof, "startup_grace_sec", 35.0) or 0.0))
-                            is_fresh = (
-                                self.auto_started
-                                or (seen_any_tick and sl not in prev_running_slugs)
-                                or any(is_process_freshly_started(pn, max_age_sec=fresh_age) for pn in prof.all_process_names())
-                            )
-                            self.trackers[sl] = GameTimeTracker(
-                                copy.deepcopy(prof),
-                                debug=self.debug_enabled,
-                                log_callback=self._push_log,
-                                probe=probe,
-                                screen=screen,
-                                fresh_launch=is_fresh,
-                                session_log_path=self._lib.game_dir(sl) / SESSION_DEBUG_LOG_FILENAME,
-                            )
-                            last_tick_mono[sl] = now_m
-                    active_items = list(self.trackers.items())
-
-                for old_tr in removed_trackers:
-                    try:
-                        old_tr.finalize()
-                    except Exception as e:
-                        boot_log(f"[TRACKER] finalize error for {old_tr.profile.process_name}: {e}")
-
-                if active_items:
-                    monitors_named = probe.get_monitors_with_names()
-                    if screen is not None:
-                        screen.debug = self.debug_enabled
-
-                    finished_slugs: List[str] = []
-                    for sl, tr in active_items:
-                        if stop_evt.is_set():
-                            break
-                        tr.debug = self.debug_enabled
-                        st = await tr.step(
-                            fg_proc=fg_proc,
-                            bounds=bounds,
-                            running_procs=running_procs,
-                            monitors_named=monitors_named,
-                        )
-                        tick_now = time.monotonic()
-                        dt = max(0.0, min(5.0, tick_now - last_tick_mono.get(sl, tick_now)))
-                        last_tick_mono[sl] = tick_now
-                        tr.accumulator.add(st, dt)
-                        tr.accumulator.add_activity(getattr(tr, "current_activity", "unknown"), dt)
-
-                        if last_states.get(sl) != st:
-                            last_states[sl] = st
-                            self._push_log(f"[{time.strftime('%H:%M:%S')}] {tr.profile.process_name}: {state_str(st)}")
-
-                        if st == GameState.NOT_RUNNING:
-                            finished_slugs.append(sl)
-
-                    if finished_slugs:
-                        with self._lock:
-                            to_close = [self.trackers.pop(sl, None) for sl in finished_slugs]
-                        for old_tr in to_close:
-                            if old_tr is not None:
-                                try:
-                                    old_tr.finalize()
-                                except Exception as e:
-                                    boot_log(f"[TRACKER] finalize error for {old_tr.profile.process_name}: {e}")
-                        for sl in finished_slugs:
-                            last_tick_mono.pop(sl, None)
-                        removed_any = True
-
-                if removed_any:
-                    self._on_history_changed()
-
-                auto_empty_since, auto_stop = advance_auto_stop(
-                    self,
-                    now_m=now_m,
-                    running_slugs=running_slugs,
-                    empty_since=auto_empty_since,
-                )
-                if auto_stop:
-                    break
-
-                with self._lock:
-                    probe_intervals = [
-                        tr.profile.death_probe_interval_sec
-                        for tr in self.trackers.values()
-                        if tr.is_fast_probe_active
-                    ]
-                    toggle_tokens_list: List[str] = []
-                    for tr in self.trackers.values():
-                        if hasattr(tr, "active_toggle_tokens"):
-                            for tok in tr.active_toggle_tokens():
-                                if tok not in toggle_tokens_list:
-                                    toggle_tokens_list.append(tok)
-                seen_any_tick = True
-                prev_running_slugs = set(running_slugs)
-                sleep_sec = min(probe_intervals) if probe_intervals else 1.0
-                await sleep_with_toggle_poll(
-                    probe,
-                    max(0.1, min(1.0, sleep_sec)),
-                    tuple(toggle_tokens_list),
-                )
-        finally:
-            with self._lock:
-                to_fin = list(self.trackers.values())
-                self.trackers.clear()
-            for tr in to_fin:
-                try:
-                    tr.finalize()
-                except Exception as e:
-                    boot_log(f"[TRACKER] final cleanup error for {tr.profile.process_name}: {e}")
+        await run_game_loop(self, stop_evt, _WindowsLivePlatform(self))

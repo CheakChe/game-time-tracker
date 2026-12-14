@@ -50,6 +50,7 @@ from library.scanners import (
     scan_all_stores,
 )
 from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
+from tracker.platform_gate import IS_MACOS
 from tracker.io_utils import atomic_write_json, has_symlink_in_path, read_text_bounded
 from tracker.models import parse_imported_profile_json, sanitize_profile_dict
 from tracker.ocr_sandbox import run_ocr_sandbox
@@ -62,10 +63,15 @@ class LibraryApiMixin:
         win_err = self._require_window()
         if win_err:
             return win_err
+        file_types = (
+            ("Приложения (*.app)", "Все файлы (*.*)")
+            if IS_MACOS
+            else ("Исполняемые файлы (*.exe)", "Все файлы (*.*)")
+        )
         p = open_file_dialog(
             self._window,
             self._webview,
-            ("Исполняемые файлы (*.exe)", "Все файлы (*.*)"),
+            file_types,
         )
         if p is None:
             return api_err(cancelled=True)

@@ -202,6 +202,58 @@ function orderAnnotationsTree(list) {
   return out;
 }
 
+function trackingToggleState(platform, running, autoStarted) {
+  const fullTrack = !platform || platform.live_tracking !== false;
+  const canTrack = fullTrack || !!(platform && platform.launched_tracking);
+  const launchedHint = "Считает, сколько времени процесс игры был запущен.";
+  if (!canTrack) {
+    return {
+      fullTrack,
+      canTrack,
+      label: "Трекинг только в Windows",
+      title: "Захват экрана, OCR и опрос окна доступны только в Windows.",
+    };
+  }
+  if (running && fullTrack) {
+    return {
+      fullTrack,
+      canTrack,
+      label: autoStarted ? "Остановить трекинг (авто)" : "Остановить трекинг",
+      title: "",
+    };
+  }
+  if (running) {
+    return { fullTrack, canTrack, label: "Остановить учёт запуска", title: launchedHint };
+  }
+  if (fullTrack) {
+    return { fullTrack, canTrack, label: "Запустить трекинг", title: "" };
+  }
+  return { fullTrack, canTrack, label: "Считать время запуска", title: launchedHint };
+}
+
+function manualAddCopy(platform) {
+  if (platform && platform.os === "macos") {
+    return {
+      emptyButton: "+ Добавить вручную",
+      needNameToast: "Укажите название или имя процесса",
+      exeLabel: "Приложение или файл игры",
+      exePlaceholder: "/Applications/Game.app",
+      exeHint: "Укажите .app или файл игры — по нему определятся размер, дата обновления и версия.",
+      procLabel: "Имя процесса для трекера",
+      procPlaceholder: "Game",
+    };
+  }
+  return {
+    emptyButton: "+ Добавить .exe вручную",
+    needNameToast: "Укажите название или .exe",
+    exeLabel: "Исполняемый файл (.exe)",
+    exePlaceholder: "C:\\Games\\...\\Game.exe",
+    exeHint: "Укажите путь к .exe — по нему автоматически определятся размер, дата обновления и версия игры.",
+    procLabel: "Имя процесса для трекера (.exe)",
+    procPlaceholder: "Game.exe",
+  };
+}
+
 function debounce(fn, waitMs = 200) {
   let timer = null;
   return (...args) => {
@@ -213,6 +265,7 @@ function debounce(fn, waitMs = 200) {
 export {
   debounce,
   esc,
+  manualAddCopy,
   fmtBytes,
   fmtDur,
   fmtReleaseDate,
@@ -224,4 +277,5 @@ export {
   storeIconSvg,
   storeLabel,
   toLocalIsoNoTz,
+  trackingToggleState,
 };

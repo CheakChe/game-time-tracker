@@ -258,7 +258,7 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             runner = Path(td) / "run_tests.mjs"
             runner.write_text(
                 """import assert from "node:assert/strict";
-import { esc, fmtDur, fmtBytes } from "./js/utils.js";
+import { esc, fmtDur, fmtBytes, manualAddCopy, trackingToggleState } from "./js/utils.js";
 import { ANALYTICS_CACHE, STATE, gameBySlug, invalidateAnalyticsCache } from "./js/state.js";
 globalThis.window = { addEventListener() {} };
 const { applyDynamicStyles, buildGameContextMenuHtml, renderEmptyState, renderErrorBanner, setHidden, withBusyButton } = await import("./js/ui_primitives.js");
@@ -266,6 +266,23 @@ const { applyDynamicStyles, buildGameContextMenuHtml, renderEmptyState, renderEr
 assert.equal(esc('<script>"&'), "&lt;script&gt;&quot;&amp;");
 assert.equal(fmtDur(3665), "1ч 1м");
 assert.equal(fmtBytes(1536), "1.5 КБ");
+const macOff = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, false, false);
+assert.equal(macOff.canTrack, true);
+assert.equal(macOff.label, "Считать время запуска");
+const macOn = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, true, false);
+assert.equal(macOn.label, "Остановить учёт запуска");
+const winAuto = trackingToggleState({ os: "windows", live_tracking: true }, true, true);
+assert.equal(winAuto.label, "Остановить трекинг (авто)");
+const blocked = trackingToggleState({ os: "linux", live_tracking: false, launched_tracking: false }, false, false);
+assert.equal(blocked.canTrack, false);
+assert.equal(blocked.label, "Трекинг только в Windows");
+assert.equal(trackingToggleState(null, false, false).label, "Запустить трекинг");
+assert.equal(manualAddCopy({ os: "macos" }).emptyButton, "+ Добавить вручную");
+assert.equal(manualAddCopy({ os: "macos" }).needNameToast, "Укажите название или имя процесса");
+assert.equal(manualAddCopy({ os: "windows" }).needNameToast, "Укажите название или .exe");
+assert.equal(STATE.platform.menu_bar, false);
+assert.equal(STATE.platform.login_item, false);
+assert.equal(STATE.platform.keychain, false);
 
 // Точечная инвалидация ANALYTICS_CACHE: сбрасывает только нужный slug и global, не трогая другие игры
 ANALYTICS_CACHE.clear();

@@ -1159,5 +1159,46 @@ class TestScannersAndMetadata(unittest.TestCase):
                 self.assertEqual(kept, [])
 
 
+    def test_macos_bundle_plist_symlink_and_declared_executable(self):
+        """Симлинк Info.plist не делает папку бандлом, а CFBundleExecutable выбирает файл внутри .app."""
+        import plistlib
+        from unittest import mock
+        from library.scanners.macos_bundle import _is_macos_bundle, is_macos_app_bundle, macos_bundle_executable
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valley = root / "Stardew Valley"
+            (valley / "Contents").mkdir(parents=True)
+            real_plist = root / "real.plist"
+            real_plist.write_text("not a link", encoding="utf-8")
+            info = valley / "Contents" / "Info.plist"
+            try:
+                info.symlink_to(real_plist)
+            except OSError:
+                self.skipTest("Симлинки недоступны в текущем окружении")
+            self.assertFalse(_is_macos_bundle(valley))
+            self.assertFalse(is_macos_app_bundle(valley))
+            info.unlink()
+            info.write_text("plist", encoding="utf-8")
+            self.assertTrue(_is_macos_bundle(valley))
+            self.assertTrue(is_macos_app_bundle(valley))
+
+            empty_app = root / "Game.app"
+            empty_app.mkdir()
+            self.assertTrue(is_macos_app_bundle(empty_app))
+            self.assertFalse(_is_macos_bundle(empty_app))
+
+            app = root / "Demo.app"
+            macos = app / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "RealGame"}))
+            (macos / "helper").write_bytes(b"helper")
+            (macos / "RealGame").write_bytes(b"game")
+            (macos / "Demo").write_bytes(b"stem")
+            with mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False):
+                found = macos_bundle_executable(app)
+            self.assertTrue(found.endswith("RealGame"), found)
+
+
 if __name__ == "__main__":
     unittest.main()

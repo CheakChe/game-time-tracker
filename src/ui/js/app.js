@@ -5,7 +5,7 @@
  */
 
 import { callApi, isApiReady } from "./api.js";
-import { esc, fmtDur, storeLabel } from "./utils.js";
+import { esc, fmtDur, manualAddCopy, storeLabel, trackingToggleState } from "./utils.js";
 import {
   ACH_UI,
   LAUNCHING_SLUGS,
@@ -99,25 +99,11 @@ let _liveTickCount = 0;
 function updateTopChrome() {
   const btn = document.getElementById("trackToggleBtn");
   if (btn) {
-    const plat = STATE.platform;
-    const fullTrack = !plat || plat.live_tracking !== false;
-    const canTrack = fullTrack || !!(plat && plat.launched_tracking);
-    btn.disabled = !canTrack;
-    if (!canTrack) {
-      btn.textContent = "Трекинг только в Windows";
-      btn.title = "Захват экрана, OCR и опрос окна доступны только в Windows.";
-      btn.classList.remove("btn-track-on");
-    } else if (STATE.trackingRunning) {
-      btn.textContent = fullTrack
-        ? (STATE.trackingAutoStarted ? "Остановить трекинг (авто)" : "Остановить трекинг")
-        : "Остановить учёт запуска";
-      btn.title = fullTrack ? "" : "Считает, сколько времени процесс игры был запущен.";
-      btn.classList.add("btn-track-on");
-    } else {
-      btn.textContent = fullTrack ? "Запустить трекинг" : "Считать время запуска";
-      btn.title = fullTrack ? "" : "Считает, сколько времени процесс игры был запущен.";
-      btn.classList.remove("btn-track-on");
-    }
+    const track = trackingToggleState(STATE.platform, STATE.trackingRunning, STATE.trackingAutoStarted);
+    btn.disabled = !track.canTrack;
+    btn.textContent = track.label;
+    btn.title = track.title;
+    btn.classList.toggle("btn-track-on", track.canTrack && STATE.trackingRunning);
   }
   const countEl = document.getElementById("gamesCountLabel");
   if (countEl) {
@@ -213,7 +199,7 @@ async function renderMain() {
         title: "Добро пожаловать в Game Time Tracker",
         subtitle: "Просканируйте установленные игры из Steam, Epic, GOG, Minecraft и Horizon или добавьте игру вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.",
         actionHtml: `<button class="btn btn-primary" data-action="scan-open">Сканировать игры</button>
-          <button class="btn" data-action="manual-open">+ Добавить .exe вручную</button>`,
+          <button class="btn" data-action="manual-open">${manualAddCopy(STATE.platform).emptyButton}</button>`,
       });
     } else {
       main.innerHTML = renderEmptyState({

@@ -86,6 +86,9 @@ const STATE = {
     winrt_ocr: true,
     dpapi: true,
     native_window: true,
+    menu_bar: false,
+    login_item: false,
+    keychain: false,
   },
   debugEnabled: false,
   networkPolicy: {
