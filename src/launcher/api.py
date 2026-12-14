@@ -453,7 +453,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
         for meta, prof in self._lib.list_games():
             with self._lock:
                 tr = self._tracker_ctrl.get_tracker(meta.slug)
-            live_st, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs)
+            live_st, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs, meta)
             comb = self._combined_totals(meta.slug)
             comb["store_playtime_sec"] = effective_store_playtime_sec(meta, comb.get("launched_sec", 0.0))
             games_payload.append({
@@ -510,7 +510,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
         for meta, prof in self._list_games_for_live_state(now_mono):
             with self._lock:
                 tr = self._tracker_ctrl.get_tracker(meta.slug)
-            st_str, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs)
+            st_str, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs, meta)
             states[meta.slug] = st_str
 
             comb = self._combined_totals(meta.slug)

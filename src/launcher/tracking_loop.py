@@ -18,6 +18,7 @@ import traceback
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from launcher.launched_time import run_launched_time_loop
+from launcher.process_match import snapshot_running_process_names
 from launcher.runtime import boot_log
 from library.manager import GameLibraryManager
 from library.models import GameMeta
@@ -216,19 +217,14 @@ class TrackingController:
         self._last_procs_ts: float = 0.0
 
     def get_running_procs_fast(self) -> Set[str]:
-        """Возвращает множество запущенных имён процессов (lower) с кэшем 1.5 с."""
+        """Возвращает множество запущенных имён процессов (lower) с кэшем 1.5 с.
+
+        Снимок тот же, что у учёта запуска: на macOS и Linux в нём есть .jar/.dll.
+        """
         now = time.monotonic()
         if (now - self._last_procs_ts) < 1.5:
             return self._last_running_procs
-        procs: Set[str] = set()
-        try:
-            import psutil
-            for p in psutil.process_iter(["name"]):
-                nm = p.info.get("name")
-                if nm:
-                    procs.add(nm.lower())
-        except (ImportError, OSError):
-            pass
+        procs = snapshot_running_process_names()
         self._last_running_procs = procs
         self._last_procs_ts = now
         return procs

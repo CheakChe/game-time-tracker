@@ -10,6 +10,10 @@ from pathlib import Path
 
 from unittest import mock
 
+from launcher.api_helpers import close_game_processes, compute_live_game_status
+from launcher.process_match import snapshot_running_process_names
+from launcher.tracking_loop import TrackingController
+from library.models import GameMeta
 from tracker.analytics_segments import _is_real_state
 from tracker.engine import GameTimeTracker
 from tracker.models import GameProfile
@@ -588,6 +592,190 @@ class KeychainSecretTests(unittest.TestCase):
             else:
                 sys.modules["Security"] = previous
             reset_keychain_hooks()
+
+
+class ProcessResolveTests(unittest.TestCase):
+    """Живой статус, учёт запуска и «Закрыть игру» видят один и тот же процесс."""
+
+    def _proc(self, name: str, cmdline: list[str] | None = None, pid: int = 10) -> mock.Mock:
+        proc = mock.Mock()
+        proc.info = {"name": name, "pid": pid}
+        proc.pid = pid
+        if cmdline is None:
+            proc.cmdline.side_effect = AssertionError("cmdline")
+        else:
+            proc.cmdline.return_value = cmdline
+        return proc
+
+    def _psutil(self, procs: list[mock.Mock]) -> mock.Mock:
+        mod = mock.Mock()
+        mod.process_iter.return_value = procs
+        mod.NoSuchProcess = type("NoSuchProcess", (Exception,), {})
+        mod.AccessDenied = type("AccessDenied", (Exception,), {})
+        mod.Error = type("PsutilError", (Exception,), {})
+        mod.wait_procs.return_value = ([], [])
+        return mod
+
+    def test_fast_cache_includes_jar_from_java_cmdline(self) -> None:
+        """Пока трекинг выключен, снимок процессов содержит jar, а не только имя java."""
+        import threading
+
+        java = self._proc("java", ["/usr/bin/java", "/Games/1.20.4/1.20.4.jar"])
+        fake = self._psutil([java])
+        ctrl = TrackingController(mock.Mock(), threading.Lock(), lambda _message: None, lambda: None)
+        with mock.patch("launcher.process_match.IS_WINDOWS", False), mock.patch("tracker.system_probe.psutil", fake):
+            first = ctrl.get_running_procs_fast()
+            java.cmdline.return_value = ["/usr/bin/java", "/Games/9/9.jar"]
+            second = ctrl.get_running_procs_fast()
+        self.assertIn("java", first)
+        self.assertIn("1.20.4.jar", first)
+        self.assertEqual(second, first)
+        self.assertNotIn("9.jar", second)
+
+    def test_windows_snapshot_uses_process_name_only(self) -> None:
+        """На Windows снимок остаётся списком имён, без чтения командной строки."""
+        game = self._proc("Game.exe")
+        fake = self._psutil([game])
+        with mock.patch("launcher.process_match.IS_WINDOWS", True), mock.patch("tracker.system_probe.psutil", fake):
+            names = snapshot_running_process_names()
+        self.assertEqual(names, {"game.exe"})
+
+    def test_close_matches_saved_name_and_reports_missing(self) -> None:
+        """Точное имя по-прежнему закрывается, чужой процесс — нет."""
+        meta = GameMeta(slug="game", title="Game", process_name="game.exe")
+        prof = GameProfile(process_name="game.exe")
+        game = self._proc("game.exe", pid=4)
+        other = self._proc("notepad.exe", pid=5)
+        fake = self._psutil([game, other])
+        with mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch("tracker.system_probe.psutil", fake):
+            closed = close_game_processes(meta, prof)
+        self.assertTrue(closed["ok"], closed)
+        game.terminate.assert_called_once()
+        other.terminate.assert_not_called()
+
+        missing = self._proc("notepad.exe", pid=6)
+        fake_missing = self._psutil([missing])
+        invalidated: list[int] = []
+        with mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch("tracker.system_probe.psutil", fake_missing):
+            missed = close_game_processes(meta, prof, invalidate_procs_cb=lambda: invalidated.append(1))
+        self.assertFalse(missed["ok"])
+        self.assertIn("уже не запущен", missed["message"])
+        self.assertEqual(invalidated, [1])
+        missing.terminate.assert_not_called()
+
+    def test_close_matches_dotnet_dll_in_cmdline(self) -> None:
+        """dotnet-игра закрывается по dll из командной строки, а не по имени dotnet."""
+        meta = GameMeta(slug="stardew", title="Stardew Valley", process_name="StardewValley.dll")
+        prof = GameProfile(process_name="StardewValley.dll")
+        dotnet = self._proc("dotnet", ["/Game/dotnet", "../bin/StardewValley.dll"], pid=8)
+        java = self._proc("java", ["/usr/bin/java", "/other/other.jar"], pid=9)
+        fake = self._psutil([dotnet, java])
+        with mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch("tracker.system_probe.psutil", fake):
+            closed = close_game_processes(meta, prof)
+        self.assertTrue(closed["ok"], closed)
+        dotnet.terminate.assert_called_once()
+        java.terminate.assert_not_called()
+
+    def test_horizon_launcher_resolves_to_client_process(self) -> None:
+        """Профиль horizon-launcher считается запущенным по клиенту, а не по процессу лаунчера."""
+        macho = b"\xcf\xfa\xed\xfe" + b"\x00" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            install = Path(tmp) / "horizon-instance"
+            install.mkdir()
+            (install / "HorizonClient").write_bytes(macho)
+            meta = GameMeta(
+                slug="horizon",
+                title="Horizon",
+                process_name="horizon-launcher",
+                install_dir=str(install),
+            )
+            prof = GameProfile(process_name="horizon-launcher")
+            with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+                "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+            ):
+                _label, running_client = compute_live_game_status(prof, None, False, {"horizonclient"}, meta)
+                _label, running_launcher = compute_live_game_status(prof, None, False, {"horizon-launcher"}, meta)
+        self.assertTrue(running_client)
+        self.assertFalse(running_launcher)
+
+    def test_exe_profile_matches_truncated_macho_name(self) -> None:
+        """Профиль .exe совпадает с comm, который psutil на macOS обрезал до 15 символов."""
+        import launcher.launched_time as launched_time
+
+        full = "SuperLongProcessName"
+        short = full[:15]
+        macho = b"\xcf\xfa\xed\xfe" + b"\x00" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "Game.app" / "Contents" / "MacOS"
+            app.mkdir(parents=True)
+            (app / full).write_bytes(macho)
+            bundle = app.parent.parent
+            meta = GameMeta(
+                slug="game",
+                title="Game",
+                process_name="game.exe",
+                executable_path=str(bundle),
+                install_dir=str(bundle),
+            )
+            prof = GameProfile(process_name="game.exe")
+            host = mock.Mock()
+            host._lib.list_games.return_value = [(meta, prof)]
+            proc = self._proc(short, pid=15)
+            fake = self._psutil([proc])
+            with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+                "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+            ), mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch("tracker.system_probe.psutil", fake):
+                enabled = launched_time._enabled_games(host)
+                _label, is_run = compute_live_game_status(prof, None, False, {short.lower()}, meta)
+                closed = close_game_processes(meta, prof)
+        self.assertIn(short.lower(), enabled["game"].all_process_names())
+        self.assertTrue(is_run)
+        self.assertTrue(closed["ok"], closed)
+        proc.terminate.assert_called_once()
+
+    def test_live_state_and_close_see_minecraft_jar_while_tracking_off(self) -> None:
+        """Выключенный трекинг и «Закрыть игру» видят Minecraft по jar внутри java."""
+        from launcher.api import LauncherApi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            version = root / "1.20.4"
+            version.mkdir()
+            (version / "1.20.4.jar").write_bytes(b"PK")
+            api = LauncherApi(root, asset_port=0)
+            try:
+                minecraft, _prof = api._lib.add_game(
+                    "Minecraft",
+                    "Minecraft.app",
+                    store="minecraft",
+                    install_dir=str(version),
+                )
+                other, _other_prof = api._lib.add_game("Other", "other.jar")
+                java = self._proc(
+                    "java",
+                    ["/usr/bin/java", str(version / "1.20.4.jar"), "/libs/gson.jar"],
+                    pid=21,
+                )
+                finder = self._proc("Finder", pid=22)
+                fake = self._psutil([java, finder])
+                with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+                    "launcher.process_match.IS_WINDOWS", False
+                ), mock.patch("launcher.api_helpers.IS_WINDOWS", False), mock.patch(
+                    "library.scanners.fs_probe.has_symlink_in_path", return_value=False
+                ), mock.patch("tracker.system_probe.psutil", fake):
+                    live = api.get_live_state()
+                    boot = api.get_bootstrap()
+                    closed = api.close_game(minecraft.slug)
+            finally:
+                api._shutdown()
+        self.assertTrue(live["ok"], live)
+        self.assertTrue(live["running"][minecraft.slug])
+        self.assertFalse(live["running"][other.slug])
+        boot_games = {row["meta"]["slug"]: row for row in boot["games"]}
+        self.assertTrue(boot_games[minecraft.slug]["is_running"])
+        self.assertTrue(closed["ok"], closed)
+        java.terminate.assert_called_once()
+        finder.terminate.assert_not_called()
 
 
 if __name__ == "__main__":

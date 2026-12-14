@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from library.manager import GameLibraryManager
 from library.metadata import fetch_and_cache_metadata
+from launcher.process_match import matching_game_processes, runtime_match_profile
 from launcher.runtime import send_win32_wm_close
 from library.models import (
     GameMeta,
@@ -287,8 +288,14 @@ def compute_live_game_status(
     tr: Optional[GameTimeTracker],
     tracking_running: bool,
     running_procs: Set[str],
+    meta: object | None = None,
 ) -> Tuple[str, bool]:
-    """Возвращает (live_state_label, is_running) для игры."""
+    """Возвращает (live_state_label, is_running) для игры.
+
+    Имена процесса те же, что у учёта запуска: на macOS .exe и лаунчер
+    сопоставляются Mach-O, jar или dll.
+    """
+    match_prof = runtime_match_profile(meta, prof)
     if tr is not None:
         live_st = state_str(tr.current_state)
     elif not prof.enabled:
@@ -300,7 +307,7 @@ def compute_live_game_status(
     has_title_filter = bool(str(getattr(prof, "window_title_filter", "") or "").strip())
     is_run = (
         (tr is not None and tr.current_state != GameState.NOT_RUNNING)
-        or (not has_title_filter and any(p in running_procs for p in prof.all_process_names()))
+        or (not has_title_filter and any(p in running_procs for p in match_prof.all_process_names()))
     )
     return live_st, is_run
 
@@ -554,14 +561,17 @@ def close_game_processes(
     force: bool = False,
     invalidate_procs_cb: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
-    """Мягко (WM_CLOSE/terminate) или принудительно (kill) завершает процессы игры."""
-    try:
-        import psutil
+    """Мягко (WM_CLOSE/terminate) или принудительно (kill) завершает процессы игры.
 
-        matched = [
-            p for p in psutil.process_iter(["pid", "name"])
-            if prof.matches_process(p.info.get("name"))
-        ]
+    Совпадение то же, что у живого статуса: эффективное имя и jar/dll из cmdline.
+    """
+    try:
+        from tracker import system_probe
+
+        psutil_mod = system_probe.psutil
+        if psutil_mod is None:
+            return api_err("Модуль psutil недоступен.")
+        matched = matching_game_processes(meta, prof)
         if not matched:
             if invalidate_procs_cb is not None:
                 invalidate_procs_cb()
@@ -574,9 +584,9 @@ def close_game_processes(
                 for p in matched:
                     try:
                         p.terminate()
-                    except (psutil.Error, OSError):
+                    except (psutil_mod.Error, OSError):
                         pass
-            _, alive = psutil.wait_procs(matched, timeout=5.0)
+            _, alive = psutil_mod.wait_procs(matched, timeout=5.0)
             if invalidate_procs_cb is not None:
                 invalidate_procs_cb()
             if not alive:
@@ -589,13 +599,13 @@ def close_game_processes(
         for p in matched:
             try:
                 p.terminate()
-            except (psutil.Error, OSError):
+            except (psutil_mod.Error, OSError):
                 pass
-        _, alive = psutil.wait_procs(matched, timeout=3.0)
+        _, alive = psutil_mod.wait_procs(matched, timeout=3.0)
         for p in alive:
             try:
                 p.kill()
-            except (psutil.Error, OSError):
+            except (psutil_mod.Error, OSError):
                 pass
         if invalidate_procs_cb is not None:
             invalidate_procs_cb()

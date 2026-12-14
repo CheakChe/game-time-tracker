@@ -618,6 +618,15 @@ class WindowsSystemProbe:
         return bool(ci.flags & self.CURSOR_SHOWING)
 
 
+def _runtime_suffix(name_low: str) -> str:
+    """java и javaw несут игру в .jar, dotnet — в .dll. Остальные процессы видны по имени."""
+    if name_low in {"java", "javaw"}:
+        return ".jar"
+    if name_low == "dotnet":
+        return ".dll"
+    return ""
+
+
 def _runtime_markers_in_cmdline(cmdline: object, suffix: str) -> set[str]:
     """Имена jar/dll из командной строки. В журнал и на диск не пишутся."""
     if not isinstance(cmdline, (list, tuple)) or suffix not in {".jar", ".dll"}:
@@ -642,11 +651,8 @@ class PosixProcessProbe:
             low = name.lower()
             if low:
                 names.add(low)
-            if low in {"java", "javaw"}:
-                suffix = ".jar"
-            elif low == "dotnet":
-                suffix = ".dll"
-            else:
+            suffix = _runtime_suffix(low)
+            if not suffix:
                 continue
             try:
                 cmdline = proc.cmdline()
@@ -654,6 +660,34 @@ class PosixProcessProbe:
                 continue
             names.update(_runtime_markers_in_cmdline(cmdline, suffix))
         return names
+
+    def iter_matching_processes(self, names: set[str]) -> list[object]:
+        """Процессы, чьё имя или jar/dll из cmdline java/dotnet входит в names."""
+        if psutil is None:
+            return []
+        wanted = {str(name or "").strip().lower() for name in names if str(name or "").strip()}
+        if not wanted:
+            return []
+        matched: list[object] = []
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                raw_name = str(proc.info.get("name") or "")
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            low = raw_name.strip().lower()
+            if low and low in wanted:
+                matched.append(proc)
+                continue
+            suffix = _runtime_suffix(low)
+            if not suffix:
+                continue
+            try:
+                cmdline = proc.cmdline()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            if _runtime_markers_in_cmdline(cmdline, suffix) & wanted:
+                matched.append(proc)
+        return matched
 
     def is_process_running(self, process_name: str) -> bool:
         return str(process_name or "").lower() in self.get_running_process_names()
