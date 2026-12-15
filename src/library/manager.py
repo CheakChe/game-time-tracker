@@ -60,7 +60,7 @@ from .backup import (
     sha256_bytes as _backup_sha256_bytes,
     validate_backup_arcname as _backup_validate_arcname,
 )
-from .backup_merge import META_JSON_MAX_BYTES, META_JSON_MAX_DEPTH
+from .backup_merge import GAME_JSON_MAX_BYTES, GAME_JSON_MAX_DEPTH, META_JSON_MAX_BYTES, META_JSON_MAX_DEPTH
 from .models import (
     VALID_ACH_CONFIDENCES,
     VALID_ACH_TYPES,
@@ -101,7 +101,9 @@ def _read_json_file_safe(path: Path, *, backup_on_corrupt: bool = False) -> Any:
     if not path.is_file() or path.is_symlink():
         return None
     try:
-        return read_json_file_bounded(path, max_bytes=16 * 1024 * 1024, max_depth=32)
+        return read_json_file_bounded(
+            path, max_bytes=GAME_JSON_MAX_BYTES, max_depth=GAME_JSON_MAX_DEPTH,
+        )
     except (json.JSONDecodeError, ValueError):
         if backup_on_corrupt:
             try:

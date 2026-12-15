@@ -2146,6 +2146,109 @@ class TestBackupGameFileParseRefusal(unittest.TestCase):
             self.assertFalse((games / "good-game").exists())
             self.assertEqual(partial.read_bytes(), before_partial)
 
+    def test_annotations_and_merge_use_library_reader_limits(self) -> None:
+        """Новый annotations.json не пишется мимо читателя, а живой файл при слиянии не затирается."""
+        from unittest import mock
+
+        from library.backup import import_backup_zip
+        from library.backup_merge import (
+            _sanitize_imported_game_file_bytes,
+            merge_achievements_bytes,
+            merge_annotations_bytes,
+        )
+
+        def _with_depth(item: dict, extra: int) -> dict:
+            node: dict = {"pad": 1}
+            for _ in range(extra):
+                node = {"n": node}
+            out = dict(item)
+            out["n"] = node
+            return out
+
+        # Список: глубина 3 + extra. Документ ачивок: глубина 4 + extra.
+        # 29 и 28 — ровно лимит читателя 32; на один уровень больше читатель не откроет.
+        readable_ann = json.dumps([_with_depth({"id": "keep", "label": "stay"}, 29)]).encode("utf-8")
+        deep_ann = json.dumps([_with_depth({"id": "nope", "label": "deep"}, 30)]).encode("utf-8")
+        readable_ach = json.dumps(
+            {"items": [_with_depth({"id": "keep", "name": "Stay"}, 28)]}
+        ).encode("utf-8")
+        incoming_ann = json.dumps([{"id": "add", "label": "new"}]).encode("utf-8")
+        incoming_ach = json.dumps({"items": [{"id": "add", "name": "Add"}]}).encode("utf-8")
+
+        self.assertEqual(
+            _sanitize_imported_game_file_bytes("annotations.json", readable_ann),
+            readable_ann,
+        )
+        for raw in (b"not-json", b"{}", deep_ann):
+            with self.assertRaises(ValueError) as raised:
+                _sanitize_imported_game_file_bytes("annotations.json", raw)
+            self.assertIn("annotations.json не разобран и не записывается", str(raised.exception))
+        with self.assertRaises(ValueError):
+            _sanitize_imported_game_file_bytes(
+                "annotations.json",
+                b'[{"id":"a","label":"b"}]',
+                max_entry_bytes=4,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games = root / "games"
+            games.mkdir()
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            before_cfg = cfg_path.read_bytes()
+            zpath = root / "deep-ann.zip"
+            self._write_zip(zpath, {
+                "app_config.json": json.dumps({"ui": {"lib_sort": "name"}}).encode("utf-8"),
+                "games/deep-game/annotations.json": deep_ann,
+                "games/deep-game/meta.json": json.dumps({"title": "Deep"}).encode("utf-8"),
+            })
+            refused = import_backup_zip(
+                root, games, cfg_path, zpath, mode="merge", apply_app_config=True,
+            )
+            self.assertFalse(refused["ok"])
+            self.assertIn("annotations.json не разобран и не записывается", refused["message"])
+            self.assertIn("Текущие данные не изменены", refused["message"])
+            self.assertEqual(cfg_path.read_bytes(), before_cfg)
+            self.assertFalse((games / "deep-game").exists())
+
+            ok_zip = root / "ok-ann.zip"
+            self._write_zip(ok_zip, {
+                "games/ok-game/annotations.json": readable_ann,
+                "games/ok-game/meta.json": json.dumps({"title": "Ok"}).encode("utf-8"),
+            })
+            accepted = import_backup_zip(root, games, cfg_path, ok_zip, mode="merge")
+            self.assertTrue(accepted["ok"], accepted)
+            mgr = glib.GameLibraryManager(root)
+            loaded = mgr.load_annotations("ok-game")
+            self.assertEqual(loaded[0]["id"], "keep")
+
+            ann_path = games / "ok-game" / "annotations.json"
+            before_ann = ann_path.read_bytes()
+            added = merge_annotations_bytes(ann_path, incoming_ann)
+            self.assertEqual(added, 1)
+            ids = {item["id"] for item in mgr.load_annotations("ok-game")}
+            self.assertEqual(ids, {"keep", "add"})
+
+            broken = games / "ok-game" / "annotations.json"
+            broken.write_bytes(b"{")
+            self.assertEqual(merge_annotations_bytes(broken, incoming_ann), 0)
+            self.assertEqual(broken.read_bytes(), b"{")
+            broken.write_bytes(before_ann)
+            with mock.patch("library.backup_merge.GAME_JSON_MAX_BYTES", 8):
+                self.assertEqual(merge_annotations_bytes(broken, incoming_ann), 0)
+            self.assertEqual(broken.read_bytes(), before_ann)
+
+            ach_path = games / "ok-game" / "achievements.json"
+            ach_path.write_bytes(readable_ach)
+            added_ach = merge_achievements_bytes(ach_path, incoming_ach)
+            self.assertEqual(added_ach, 1)
+            ach_ids = {item["id"] for item in json.loads(ach_path.read_text(encoding="utf-8"))["items"]}
+            self.assertEqual(ach_ids, {"keep", "add"})
+            ach_path.write_bytes(b"{")
+            self.assertEqual(merge_achievements_bytes(ach_path, incoming_ach), 0)
+            self.assertEqual(ach_path.read_bytes(), b"{")
+
 
 if __name__ == "__main__":
     unittest.main()

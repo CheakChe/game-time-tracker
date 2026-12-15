@@ -8,7 +8,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from tracker.io_utils import (
     atomic_write_bytes,
-    atomic_write_json,
     has_symlink_in_path,
     invalidate_timeline_cache,
     iter_jsonl_records,
@@ -35,6 +34,8 @@ __all__ = [
     "APP_CONFIG_JSON_MAX_BYTES",
     "META_JSON_MAX_BYTES",
     "META_JSON_MAX_DEPTH",
+    "GAME_JSON_MAX_BYTES",
+    "GAME_JSON_MAX_DEPTH",
     "sanitize_app_config_bytes_for_backup",
     "merge_preserved_secrets_into_config_bytes",
     "merge_portable_app_config_bytes",
@@ -55,8 +56,10 @@ _APP_CONFIG_JSON_MAX_DEPTH = 16
 # Те же потолки, что у чтения библиотеки. Документ, который она не откроет, в каталог не пишется.
 META_JSON_MAX_BYTES = 4 * 1024 * 1024
 META_JSON_MAX_DEPTH = 24
-_ACH_JSON_MAX_BYTES = 16 * 1024 * 1024
-_ACH_JSON_MAX_DEPTH = 32
+# annotations.json и achievements.json: GameLibraryManager._read_json_file_safe.
+# Больше или глубже читатель не открывает и увозит файл в .json.bak.
+GAME_JSON_MAX_BYTES = 16 * 1024 * 1024
+GAME_JSON_MAX_DEPTH = 32
 _CONFIG_PARSE_REFUSAL = (
     "app_config.json не разобран: секреты не очищаются и файл не записывается"
 )
@@ -406,16 +409,54 @@ def merge_timeline_bytes(local_path: Path, incoming_bytes: bytes) -> int:
     return added
 
 
+def _loads_game_json_bytes(raw: bytes) -> Any:
+    """Разбирает JSON в пределах читателя библиотеки. Иначе None, без подмены байт."""
+    try:
+        return loads_json_bounded(
+            raw.decode("utf-8"),
+            max_bytes=GAME_JSON_MAX_BYTES,
+            max_depth=GAME_JSON_MAX_DEPTH,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _read_game_json_file(path: Path) -> Any:
+    """Локальный annotations/achievements, который библиотека смогла бы открыть. Иначе None."""
+    try:
+        raw = read_bytes_bounded(path, max_bytes=GAME_JSON_MAX_BYTES)
+    except (OSError, ValueError):
+        return None
+    return _loads_game_json_bytes(raw)
+
+
+def _write_game_json_if_readable(path: Path, data: Any) -> bool:
+    """Пишет JSON, только если результат снова укладывается в лимит читателя."""
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(payload) > GAME_JSON_MAX_BYTES:
+        return False
+    atomic_write_bytes(path, payload)
+    return True
+
+
 def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
-    """Объединяет annotations.json по id (без потери существующих локальных меток)."""
-    def _parse_list(raw: bytes) -> List[Dict]:
-        try:
-            data = loads_json_bounded(raw.decode("utf-8", errors="replace"), max_bytes=32 * 1024 * 1024, max_depth=24)
-            if isinstance(data, list):
-                return [x for x in data if isinstance(x, dict)]
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            pass
-        return []
+    """Объединяет annotations.json по id, не затирая файл, который библиотека уже открывает.
+
+    Локальный документ читается теми же 16 МиБ и глубиной 32, что `_read_json_file_safe`.
+    Ошибка разбора или размер сверх лимита оставляет байты на диске как есть.
+    """
+    if local_path.is_file():
+        local_data = _read_game_json_file(local_path)
+        if not isinstance(local_data, list):
+            return 0
+        local_list = [x for x in local_data if isinstance(x, dict)]
+    else:
+        local_list = []
+
+    incoming_data = _loads_game_json_bytes(incoming_bytes)
+    if not isinstance(incoming_data, list):
+        return 0
+    incoming_list = [x for x in incoming_data if isinstance(x, dict)]
 
     def _ann_key(item: Dict) -> str:
         aid = str(item.get("id") or "").strip()
@@ -427,9 +468,6 @@ def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
             separators=(",", ":"),
         )
 
-    local_list = _parse_list(read_bytes_bounded(local_path, max_bytes=BACKUP_MAX_ENTRY_BYTES)) if local_path.is_file() else []
-    incoming_list = _parse_list(incoming_bytes)
-
     existing_keys = {_ann_key(x) for x in local_list}
     added = 0
     for item in incoming_list:
@@ -440,37 +478,36 @@ def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
             added += 1
 
     if added > 0 or not local_path.is_file():
-        atomic_write_json(local_path, local_list)
+        if not _write_game_json_if_readable(local_path, local_list):
+            return 0
     return added
 
 
 def merge_achievements_bytes(local_path: Path, incoming_bytes: bytes) -> int:
-    """Умно объединяет achievements.json по id/name без потери ручного прогресса, заметок и кастомных ачивок."""
-    def _parse_doc(raw: bytes) -> Optional[Dict]:
-        try:
-            data = loads_json_bounded(raw.decode("utf-8", errors="replace"), max_bytes=32 * 1024 * 1024, max_depth=24)
-            if isinstance(data, dict):
-                return data
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            pass
-        return None
+    """Умно объединяет achievements.json по id/name без потери ручного прогресса, заметок и кастомных ачивок.
 
-    incoming_doc = _parse_doc(incoming_bytes)
-    if incoming_doc is None:
+    Локальный каталог читается теми же 16 МиБ и глубиной 32, что библиотека.
+    Файл, который она открывает, из-за более тесного лимита слияния не подменяется архивом.
+    """
+    incoming_doc = _loads_game_json_bytes(incoming_bytes)
+    if not isinstance(incoming_doc, dict):
         return 0
     incoming_items = [x for x in (incoming_doc.get("items") or []) if isinstance(x, dict)]
     game_dir = local_path.parent
 
     if not local_path.is_file():
-        sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
+        try:
+            sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
+        except ValueError:
+            return 0
+        if len(sanitized) > GAME_JSON_MAX_BYTES:
+            return 0
         atomic_write_bytes(local_path, sanitized)
         return len(incoming_items)
 
-    local_doc = _parse_doc(read_bytes_bounded(local_path, max_bytes=BACKUP_MAX_ENTRY_BYTES))
-    if local_doc is None:
-        sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
-        atomic_write_bytes(local_path, sanitized)
-        return len(incoming_items)
+    local_doc = _read_game_json_file(local_path)
+    if not isinstance(local_doc, dict):
+        return 0
 
     local_items = [dict(x) for x in (local_doc.get("items") or []) if isinstance(x, dict)]
     by_id: Dict[str, Dict] = {}
@@ -542,7 +579,8 @@ def merge_achievements_bytes(local_path: Path, incoming_bytes: bytes) -> int:
 
     if changed:
         local_doc["items"] = local_items
-        atomic_write_json(local_path, local_doc)
+        if not _write_game_json_if_readable(local_path, local_doc):
+            return 0
     return added
 
 
@@ -622,8 +660,8 @@ def _sanitize_imported_achievements_bytes(
     """Очищает несуществующие или небезопасные пути `icon_local` в импортированном achievements.json."""
     data = _load_imported_game_json(
         raw,
-        max_bytes=min(max_entry_bytes, _ACH_JSON_MAX_BYTES),
-        max_depth=_ACH_JSON_MAX_DEPTH,
+        max_bytes=min(max_entry_bytes, GAME_JSON_MAX_BYTES),
+        max_depth=GAME_JSON_MAX_DEPTH,
         name="achievements.json",
     )
     items = data.get("items")
@@ -659,6 +697,22 @@ def _sanitize_imported_game_file_bytes(
         return _sanitize_imported_profile_bytes(raw, max_entry_bytes=max_entry_bytes)
     if fname == "achievements.json":
         return _sanitize_imported_achievements_bytes(raw, game_dir=None, max_entry_bytes=max_entry_bytes)
+    if fname == "annotations.json":
+        return _sanitize_imported_annotations_bytes(raw, max_entry_bytes=max_entry_bytes)
+    return raw
+
+
+def _sanitize_imported_annotations_bytes(
+    raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES
+) -> bytes:
+    """Не записывает annotations.json, который читатель библиотеки не откроет."""
+    limit = min(max_entry_bytes, GAME_JSON_MAX_BYTES)
+    try:
+        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=limit, max_depth=GAME_JSON_MAX_DEPTH)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("annotations.json не разобран и не записывается") from exc
+    if not isinstance(data, list):
+        raise ValueError("annotations.json не разобран и не записывается")
     return raw
 
 
