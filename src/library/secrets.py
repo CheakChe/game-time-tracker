@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import binascii
 import ctypes
+import os
 import threading
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple
@@ -213,11 +214,18 @@ class _KeychainBackend:
 
     def protect(self, plaintext: str, *, account: str) -> str:
         name = account.strip() or "secret"
-        store_secret(name, plaintext)
-        # Откат живёт в secret_store_transaction: ссылка keychain: попадает в JSON
-        # только вместе с атомарной записью. Без транзакции запись в связку — сама цель.
-        note_keychain_write(name)
-        return f"{KEYCHAIN_PREFIX}{name}"
+        frame = _current_secret_tx()
+        # Ссылка в файле уже есть: новое значение — отдельная запись.
+        # Прежняя не заменяется, пока JSON не переключит ссылку.
+        stage = bool(frame is not None and frame.disk_has_ref.get(name))
+        target = _fresh_keychain_account(name) if stage else name
+        store_secret(target, plaintext)
+        note_keychain_write(target)
+        if stage and frame is not None:
+            previous = frame.disk_accounts.get(name, "")
+            if previous and previous != target and previous not in frame.retire:
+                frame.retire.append(previous)
+        return f"{KEYCHAIN_PREFIX}{target}"
 
     def unprotect(self, stored: str) -> str:
         if not stored.startswith(KEYCHAIN_PREFIX):
@@ -320,35 +328,75 @@ class _SecretTx:
     def __init__(self, previous_plain: Dict[str, str]) -> None:
         self.previous = {str(key): str(value or "") for key, value in previous_plain.items()}
         self.disk_has_ref: Dict[str, bool] = {}
+        self.disk_accounts: Dict[str, str] = {}
         self.touched: List[str] = []
+        self.retire: List[str] = []
 
 
 _secret_tx_state = threading.local()
 
 
+def _current_secret_tx() -> Optional[_SecretTx]:
+    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
+    if not stack:
+        return None
+    return stack[-1]
+
+
+def _fresh_keychain_account(name: str) -> str:
+    """Имя новой записи. Прежняя учётная запись с тем же ключом не переиспользуется."""
+    token = os.urandom(4).hex()
+    base = "".join(ch for ch in name if ch.isalnum() or ch == "_") or "secret"
+    room = 64 - len(token) - 1
+    return f"{base[:room]}_{token}"
+
+
+def _keychain_account_name(stored: str) -> str:
+    text = str(stored or "").strip()
+    if not text.startswith(KEYCHAIN_PREFIX):
+        return ""
+    account = text[len(KEYCHAIN_PREFIX):].strip()
+    if not account or len(account) > 64 or not all(ch.isalnum() or ch == "_" for ch in account):
+        return ""
+    return account
+
+
 def note_keychain_write(account: str) -> None:
     """Помечает учётную запись, которую нужно откатить, если JSON так и не записался."""
-    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
-    if not stack:
+    frame = _current_secret_tx()
+    if frame is None:
         return
     name = str(account or "").strip()
-    if name and name not in stack[-1].touched:
-        stack[-1].touched.append(name)
+    if name and name not in frame.touched:
+        frame.touched.append(name)
 
 
-def secret_transaction_set_disk(disk_has_ref: Dict[str, bool]) -> None:
-    """Запоминает, была ли на диске ссылка `keychain:` или блоб `dpapi:` до этой записи."""
-    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
-    if not stack:
+def secret_transaction_set_disk(
+    disk_has_ref: Dict[str, bool],
+    disk_stored: Optional[Dict[str, str]] = None,
+) -> None:
+    """Запоминает, была ли на диске ссылка `keychain:` или блоб `dpapi:` до этой записи.
+
+    `disk_stored` — сырые значения секции `network`. Из `keychain:<имя>` берётся
+    учётная запись, которую можно удалить только после успешной записи JSON.
+    """
+    frame = _current_secret_tx()
+    if frame is None:
         return
-    stack[-1].disk_has_ref = {str(key): bool(value) for key, value in disk_has_ref.items()}
+    frame.disk_has_ref = {str(key): bool(value) for key, value in disk_has_ref.items()}
+    stored = disk_stored or {}
+    frame.disk_accounts = {
+        str(key): _keychain_account_name(value) for key, value in stored.items()
+    }
 
 
 def _rollback_secret_tx(frame: _SecretTx) -> None:
-    """Возвращает связку к тому, что уже лежит в JSON.
+    """Удаляет записи, на которые JSON ещё не ссылается.
 
-    Новая запись без ссылки в файле удаляется. Если ссылка уже была, в связку
-    возвращается прежний открытый текст. Ошибка отката не подменяет исходный сбой записи.
+    Новое значение при уже существующей ссылке пишется в отдельную учётную запись.
+    Сбой JSON удаляет её и не трогает прежнюю: открытый текст в памяти для отката не нужен.
+    Если удалить новую запись не удалось, ссылка в файле по-прежнему читает старое значение.
+    Ошибка отката не подменяет исходный сбой записи.
     """
     for name in reversed(frame.touched):
         old = str(frame.previous.get(name) or "").strip()
@@ -363,6 +411,19 @@ def _rollback_secret_tx(frame: _SecretTx) -> None:
                 "secrets_dpapi",
                 "protect",
                 "Не удалось откатить секрет в связке ключей после сбоя записи настроек",
+            )
+
+
+def _retire_previous_keychain(frame: _SecretTx) -> None:
+    """Удаляет прежнюю запись после того, как JSON уже ссылается на новую."""
+    for name in frame.retire:
+        try:
+            delete_secret(name)
+        except (OSError, ValueError):
+            INTEGRATION_HEALTH.record_error(
+                "secrets_dpapi",
+                "protect",
+                "Не удалось удалить прежнюю запись связки после сохранения настроек",
             )
 
 
@@ -383,6 +444,8 @@ def secret_store_transaction(previous_plain: Dict[str, str]) -> Iterator[None]:
     except BaseException:
         _rollback_secret_tx(frame)
         raise
+    else:
+        _retire_previous_keychain(frame)
     finally:
         stack.pop()
 

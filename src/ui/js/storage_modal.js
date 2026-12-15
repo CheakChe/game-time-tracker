@@ -134,7 +134,15 @@ async function confirmRestoreBackupZip() {
         onError: showToast,
         fallbackError: "Не удалось восстановить бэкап",
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.code === "restore_rollback_incomplete") {
+          cancelBackupRestorePreview();
+          closeModal("backupModal");
+          STATE._uiPrefsLoaded = false;
+          await APP_HOOKS.bootstrap();
+        }
+        return;
+      }
       closeModal("backupModal");
       cancelBackupRestorePreview();
       if (res.config_restored || mode === "replace") {

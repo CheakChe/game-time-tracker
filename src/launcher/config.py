@@ -260,9 +260,13 @@ def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
         elif needs_migration:
             try:
                 with secret_store_transaction({key: "" for key in CONFIG_SECRET_KEYS}):
-                    secret_transaction_set_disk({
-                        key: is_protected_secret(raw.get(key)) for key in CONFIG_SECRET_KEYS
-                    })
+                    secret_transaction_set_disk(
+                        {key: is_protected_secret(raw.get(key)) for key in CONFIG_SECRET_KEYS},
+                        {
+                            key: raw.get(key) if isinstance(raw.get(key), str) else ""
+                            for key in CONFIG_SECRET_KEYS
+                        },
+                    )
                     migrated_net, any_enc = protect_config_secrets(raw)
                     if any_enc:
                         data["network"] = migrated_net
@@ -298,9 +302,11 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
     Если активный бэкенд не смог защитить новый ключ, файл не переписывается,
     память откатывается и бросается `SecretProtectError`.
 
-    Если связка ключей уже обновлена, а атомарная запись JSON не удалась, файл и
-    память тоже откатываются, новая запись связки удаляется, а заменённое значение
-    возвращается. Исключение уходит вызывающему: API не отвечает успехом.
+    Если ссылка ``keychain:`` уже есть в файле, новое значение пишется в отдельную
+    запись, а ссылка в JSON переключается только вместе с атомарной записью.
+    Сбой записи удаляет эту новую запись и не трогает прежнюю — даже когда
+    открытый текст в память не попал. Исключение уходит вызывающему: API не
+    отвечает успехом.
     """
     clear_ra = bool(policy.get("clear_ra_api_key", False))
     has_ra_param = "ra_api_key" in policy
@@ -337,7 +343,13 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
             old_plain = str(previous.get(sk) or "").strip()
             if new_plain and new_plain == old_plain and is_protected_secret(stored):
                 disk_net[sk] = str(stored).strip()
-        secret_transaction_set_disk(disk_flags)
+        secret_transaction_set_disk(
+            disk_flags,
+            {
+                sk: prev_section.get(sk) if isinstance(prev_section.get(sk), str) else ""
+                for sk in CONFIG_SECRET_KEYS
+            },
+        )
         protected_net, _ = protect_config_secrets(disk_net)
         disk_protected = is_protected_secret(protected_net.get("ra_api_key"))
         return protected_net

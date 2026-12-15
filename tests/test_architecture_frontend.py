@@ -728,6 +728,11 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         self.assertIn("tags: Array.isArray(lf.tags)", app_js)
         self.assertIn("createDefaultLibFilters", app_js)
         self.assertIn('res.config_restored || mode === "replace"', storage_js)
+        self.assertIn('res.code === "restore_rollback_incomplete"', storage_js)
+        self.assertRegex(
+            storage_js,
+            r'restore_rollback_incomplete[\s\S]{0,240}cancelBackupRestorePreview\(\)[\s\S]{0,160}closeModal\("backupModal"\)',
+        )
         self.assertIn("export_app_settings_json", storage_js)
         self.assertIn("import_app_settings_json", storage_js)
         self.assertIn('id="backupMergeApplyConfigCb"', index_html)

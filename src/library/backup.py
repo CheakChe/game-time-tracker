@@ -449,6 +449,35 @@ def _config_bytes_for_import(app_config_path: Path, config_bytes: bytes, *, port
     return safe_cfg
 
 
+def _pending_games_rollback(base_dir: Path) -> str:
+    """Имя каталога `.games_rollback_*`, если прошлый откат замены не завершился."""
+    try:
+        entries = list(base_dir.iterdir())
+    except OSError:
+        return ""
+    for entry in entries:
+        if entry.name.startswith(".games_rollback_") and entry.is_dir():
+            return entry.name
+    return ""
+
+
+def _safety_backup_path(base_dir: Path) -> Path:
+    """Куда писать страховочную копию перед заменой.
+
+    Пока на диске лежит незавершённый откат, уже существующий
+    `backup_before_restore.zip` не перезаписывается: в нём прежняя библиотека.
+    """
+    canonical = base_dir / "backup_before_restore.zip"
+    if not _pending_games_rollback(base_dir):
+        return canonical
+    try:
+        if canonical.is_file() and canonical.stat().st_size > 0:
+            return base_dir / f"backup_before_restore_{uuid.uuid4().hex[:8]}.zip"
+    except OSError:
+        return canonical
+    return canonical
+
+
 class _GamesReplaceRollbackError(OSError):
     """Прежний каталог games/ не удалось вернуть после сбоя записи."""
 
@@ -572,7 +601,7 @@ def import_backup_zip(
     if mode == "replace":
         stats = get_backup_stats(games_dir, app_config_path, include_all_covers=False)
         if stats["files_count"] > 0:
-            safety_path = base_dir / "backup_before_restore.zip"
+            safety_path = _safety_backup_path(base_dir)
             try:
                 if export_fn is not None:
                     safety_res = export_fn(safety_path, include_all_covers=False)
@@ -654,6 +683,7 @@ def import_backup_zip(
                 safety = f" Страховочная копия: {safety_backup}." if safety_backup else ""
                 return {
                     "ok": False,
+                    "code": "restore_rollback_incomplete",
                     "message": (
                         f"Ошибка восстановления в режиме замены: {e}.{where}{safety} "
                         "Каталог игр уже заменён архивом. Восстановите прежнюю библиотеку из страховочной копии."

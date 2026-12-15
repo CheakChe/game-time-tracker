@@ -1115,6 +1115,43 @@ class KeychainSecretTests(unittest.TestCase):
             security.SecItemDelete = _delete
             return security
 
+        def _boxed(initial: dict[str, bytes], *, delete_status: int = 0) -> types.ModuleType:
+            items = dict(initial)
+            security = types.ModuleType("Security")
+            security.kSecClass = "class"
+            security.kSecClassGenericPassword = "generic"
+            security.kSecAttrService = "service"
+            security.kSecAttrAccount = "account"
+            security.kSecValueData = "value"
+            security.items = items
+
+            def _update(query, attrs):
+                payload = bytes(attrs["value"])
+                calls.append(("update", payload))
+                account = query["account"]
+                if account not in items:
+                    return -25300
+                items[account] = payload
+                return 0
+
+            def _add(attrs, _result):
+                payload = bytes(attrs["value"])
+                calls.append(("add", payload))
+                items[attrs["account"]] = payload
+                return 0
+
+            def _delete(query):
+                calls.append(("delete", b""))
+                if delete_status != 0:
+                    return delete_status
+                items.pop(query["account"], None)
+                return 0
+
+            security.SecItemUpdate = _update
+            security.SecItemAdd = _add
+            security.SecItemDelete = _delete
+            return security
+
         class _Host:
             def __init__(self, path: Path) -> None:
                 self._path = path
@@ -1173,7 +1210,8 @@ class KeychainSecretTests(unittest.TestCase):
                 cfg_path.write_text(held, encoding="utf-8")
                 set_network_policy(offline_mode=False, ra_api_key="old-secret")
                 calls.clear()
-                sys.modules["Security"] = _security(0)
+                box = _boxed({"ra_api_key": b"old-secret"})
+                sys.modules["Security"] = box
                 with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
                     "library.secrets.keychain_available", return_value=True
                 ), mock.patch("launcher.config.write_config_atomic", side_effect=_boom):
@@ -1182,12 +1220,45 @@ class KeychainSecretTests(unittest.TestCase):
                             {"offline_mode": True, "ra_api_key": "new-secret"},
                             config_path=cfg_path,
                         )
-                    self.assertEqual([item[0] for item in calls], ["update", "update"])
+                    self.assertEqual([item[0] for item in calls], ["update", "add", "delete"])
                     self.assertEqual(calls[0][1], b"new-secret")
-                    self.assertEqual(calls[1][1], b"old-secret")
+                    self.assertEqual(box.items, {"ra_api_key": b"old-secret"})
                     self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
                     self.assertEqual(get_ra_api_key(), "old-secret")
                     self.assertFalse(get_network_policy()["offline_mode"])
+
+                    set_network_policy(offline_mode=False, ra_api_key="")
+                    calls.clear()
+                    with self.assertRaises(OSError):
+                        l_cfg.save_network_policy(
+                            {"offline_mode": True, "ra_api_key": "new-secret"},
+                            config_path=cfg_path,
+                        )
+                    self.assertEqual(box.items, {"ra_api_key": b"old-secret"})
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
+                    self.assertEqual(get_ra_api_key(), "")
+
+                    set_network_policy(offline_mode=False, ra_api_key="old-secret")
+                    calls.clear()
+                    refused = _boxed({"ra_api_key": b"old-secret"}, delete_status=-128)
+                    sys.modules["Security"] = refused
+                    with self.assertRaises(OSError):
+                        l_cfg.save_network_policy(
+                            {"offline_mode": True, "ra_api_key": "new-secret"},
+                            config_path=cfg_path,
+                        )
+                    self.assertEqual(refused.items["ra_api_key"], b"old-secret")
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
+                    self.assertEqual(get_ra_api_key(), "old-secret")
+                    res = SystemApiMixin.set_network_policy(
+                        _Host(cfg_path),
+                        {"offline_mode": True, "ra_api_key": "new-secret"},
+                    )
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res.get("code"), "config_write_failed")
+                    self.assertEqual(refused.items["ra_api_key"], b"old-secret")
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
+                    self.assertEqual(get_ra_api_key(), "old-secret")
 
                     calls.clear()
                     with self.assertRaises(OSError):
@@ -1196,6 +1267,25 @@ class KeychainSecretTests(unittest.TestCase):
                     self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
                     self.assertEqual(get_ra_api_key(), "old-secret")
                     self.assertFalse(get_network_policy()["offline_mode"])
+
+                calls.clear()
+                kept = _boxed({"ra_api_key": b"old-secret"})
+                sys.modules["Security"] = kept
+                with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
+                    "library.secrets.keychain_available", return_value=True
+                ):
+                    saved = l_cfg.save_network_policy(
+                        {"offline_mode": False, "ra_api_key": "new-secret"},
+                        config_path=cfg_path,
+                    )
+                self.assertEqual(saved.get("ra_api_key"), "new-secret")
+                written = json.loads(cfg_path.read_text(encoding="utf-8"))
+                stored_ref = written["network"]["ra_api_key"]
+                self.assertTrue(str(stored_ref).startswith("keychain:"))
+                self.assertNotEqual(stored_ref, "keychain:ra_api_key")
+                self.assertNotIn("ra_api_key", kept.items)
+                account = stored_ref.split(":", 1)[1]
+                self.assertEqual(kept.items[account], b"new-secret")
 
             sec.set_secret_backend(lambda raw: b"B" + raw, lambda raw: raw[1:])
             with tempfile.TemporaryDirectory() as td:
@@ -1644,6 +1734,79 @@ class ProcessResolveTests(unittest.TestCase):
         self.assertEqual(states["1.21.1"], GameState.NOT_RUNNING)
         self.assertEqual(front, GameState.GAMEPLAY)
         self.assertEqual(bare_slugs, {"1.20.1", "1.21.1"})
+
+    def test_dotnet_host_name_does_not_run_or_close_the_other_game(self) -> None:
+        """Чужой dotnet не включает вторую игру: хост не совпадает раньше хвоста dll."""
+        import launcher.launched_time as launched_time
+        from library.scanners.macos_bundle import stored_name_needs_macos_resolve
+        from tracker.system_probe import process_names_match
+
+        self.assertTrue(stored_name_needs_macos_resolve("dotnet"))
+        self.assertTrue(stored_name_needs_macos_resolve("java"))
+        self.assertFalse(stored_name_needs_macos_resolve("Game"))
+        self.assertFalse(process_names_match(
+            ["dotnet", "alpha/bin/game.dll", "game.dll"],
+            ["dotnet", "beta/bin/game.dll", "game.dll"],
+        ))
+        self.assertTrue(process_names_match(
+            ["dotnet", "alpha/bin/game.dll", "game.dll"],
+            ["dotnet", "alpha/bin/game.dll", "game.dll"],
+        ))
+        self.assertFalse(process_names_match(["dotnet"], ["dotnet"]))
+        self.assertTrue(process_names_match(["hades"], ["hades"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games: dict[str, tuple[GameMeta, GameProfile]] = {}
+            for slug in ("alpha", "beta"):
+                game = root / slug
+                (game / "bin").mkdir(parents=True)
+                (game / "bin" / "Game.dll").write_bytes(b"MZ")
+                meta = GameMeta(slug=slug, title=slug, process_name="dotnet", install_dir=str(game))
+                prof = GameProfile(
+                    process_name="dotnet",
+                    process_names=["Game.dll"],
+                    ocr_enabled=False,
+                    jsonl_log_file=str(root / f"{slug}.jsonl"),
+                )
+                games[slug] = (meta, prof)
+            alpha = self._proc("dotnet", ["/Game/dotnet", str(root / "alpha" / "bin" / "Game.dll")], pid=3)
+            beta = self._proc("dotnet", ["/Game/dotnet", str(root / "beta" / "bin" / "Game.dll")], pid=4)
+            fake = self._psutil([beta])
+            mac = mock.patch("launcher.process_match.IS_MACOS", True)
+            sym = mock.patch("launcher.process_match.has_symlink_in_path", return_value=False)
+            with mac, sym, mock.patch("tracker.system_probe.psutil", fake):
+                resolved = {
+                    slug: runtime_match_profile(meta, prof, fresh=True) for slug, (meta, prof) in games.items()
+                }
+                self.assertNotIn("dotnet", resolved["alpha"].all_process_names())
+                self.assertEqual(resolved["alpha"].process_name, "dotnet")
+                running = PosixProcessProbe().get_running_process_names()
+                platform = launched_time._LaunchedTimePlatform(mock.Mock())
+                platform._running = running
+                slugs = platform.running_slugs(resolved)
+                matched = PosixProcessProbe().iter_matching_processes(
+                    {"dotnet", "alpha/bin/game.dll", "game.dll"}
+                )
+                closed_alpha = close_game_processes(games["alpha"][0], games["alpha"][1])
+                closed_beta = close_game_processes(games["beta"][0], games["beta"][1])
+                states = {}
+                for slug, prof in resolved.items():
+                    tracker = GameTimeTracker(prof, probe=object(), screen=object())
+                    try:
+                        states[slug] = asyncio.run(
+                            tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs=running, presence="")
+                        )
+                    finally:
+                        tracker.finalize()
+        self.assertEqual(slugs, {"beta"})
+        self.assertEqual([proc.pid for proc in matched], [])
+        self.assertFalse(closed_alpha["ok"], closed_alpha)
+        self.assertTrue(closed_beta["ok"], closed_beta)
+        alpha.terminate.assert_not_called()
+        beta.terminate.assert_called_once()
+        self.assertEqual(states["alpha"], GameState.NOT_RUNNING)
+        self.assertEqual(states["beta"], GameState.UNFOCUSED)
 
     def test_live_state_and_close_see_minecraft_jar_while_tracking_off(self) -> None:
         """Выключенный трекинг и «Закрыть игру» видят Minecraft по jar внутри java."""

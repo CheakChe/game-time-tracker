@@ -676,13 +676,17 @@ def process_names_match(wanted: object, observed: object) -> bool:
     """Имя процесса или jar/dll. Хвост пути важнее общего basename.
 
     Обычное имя (`horizon-launcher`, `game.exe`) сравнивается как есть.
-    Для jar/dll действует `runtime_markers_match`.
+    `java`, `javaw` и `dotnet` — хосты: голое имя совпадением не является
+    и не проверяется раньше хвоста пути. Дальше решает `runtime_markers_match`.
     """
     names = _normalized_names(wanted)
     running = _normalized_names(observed)
     if not names or not running:
         return False
-    plain = {name for name in names if not name.endswith((".jar", ".dll"))}
+    plain = {
+        name for name in names
+        if not name.endswith((".jar", ".dll")) and not _runtime_suffix(name)
+    }
     if not plain.isdisjoint(running):
         return True
     return runtime_markers_match(names, running)
@@ -771,7 +775,8 @@ class PosixProcessProbe:
     def iter_matching_processes(self, names: set[str]) -> list[object]:
         """Процессы, чьё имя или jar/dll из cmdline java/dotnet входит в names.
 
-        Если и у профиля, и у этого java/dotnet есть хвост пути, голое имя
+        java, javaw и dotnet не выбираются по голому имени хоста: смотрится cmdline.
+        Если и у профиля, и у этого процесса есть хвост пути, голое имя
         jar/dll процесс не выбирает. Чужая версия с тем же client.jar не закрывается.
         """
         if psutil is None:
@@ -786,7 +791,7 @@ class PosixProcessProbe:
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
             low = raw_name.strip().lower()
-            if low and low in wanted:
+            if low and low in wanted and not _runtime_suffix(low):
                 matched.append(proc)
                 continue
             if not _runtime_suffix(low):

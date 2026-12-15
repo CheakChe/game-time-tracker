@@ -1266,12 +1266,24 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                     mode="replace",
                 )
             self.assertFalse(stuck["ok"])
+            self.assertEqual(stuck.get("code"), "restore_rollback_incomplete")
             self.assertNotIn("Текущие данные сохранены", stuck["message"])
             self.assertIn("backup_before_restore.zip", stuck["message"])
             self.assertIn("Каталог игр уже заменён архивом", stuck["message"])
             self.assertTrue(any(path.name.startswith(".games_rollback_") for path in dst_root.iterdir()))
             self.assertTrue((dst_mgr.games_dir / "new_game" / "meta.json").is_file())
             self.assertFalse(old_meta.is_file())
+            safety_bytes = (dst_root / "backup_before_restore.zip").read_bytes()
+            again = import_backup_zip(
+                dst_root,
+                dst_mgr.games_dir,
+                config_path,
+                archive,
+                mode="replace",
+            )
+            self.assertTrue(again["ok"], again)
+            self.assertEqual((dst_root / "backup_before_restore.zip").read_bytes(), safety_bytes)
+            self.assertNotEqual(again.get("safety_backup"), "backup_before_restore.zip")
 
     def test_http_get_text_retry_records_ok_on_first_attempt_and_dpapi_health(self):
         """_http_get_text с retries>1 фиксирует ok при успехе с 1-й попытки, а secrets.py — для secrets_dpapi."""

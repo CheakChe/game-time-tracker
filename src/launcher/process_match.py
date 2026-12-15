@@ -6,6 +6,7 @@ process_names. Канонический process_name не меняется — �
 Список процессов на macOS и Linux включает .jar и .dll из командной строки.
 Общий basename (`client.jar`) дополняется путём от папки установки, только в копии для матчинга.
 Если хвост пути есть и у профиля, и у процесса, голое имя в сравнении не участвует.
+Имя хоста java, javaw или dotnet само по себе совпадением не является.
 """
 
 from __future__ import annotations
@@ -181,8 +182,8 @@ def _with_runtime_dir_markers(meta: object, prof: GameProfile) -> GameProfile:
 def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
     """Дописывает имена процесса macOS в process_names. Канонический process_name не меняется.
 
-    JsonlSessionLogger пишет process_name в timeline.jsonl. .exe, .app и имя лаунчера
-    остаются в профиле, но не участвуют в матчинге: иначе совпадёт чужой процесс.
+    JsonlSessionLogger пишет process_name в timeline.jsonl. .exe, .app, лаунчер и хост
+    java/javaw/dotnet остаются в профиле, но не участвуют в матчинге: иначе совпадёт чужой процесс.
     Уже резолвленное длинное имя Mach-O всё равно получает усечённый comm:
     сканер пишет полное имя, а psutil видит 15–16 символов.
     Файл профиля не меняется.
@@ -192,10 +193,16 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
         str(getattr(meta, "executable_path", "") or ""),
         prof.process_name,
     )
-    if not names:
-        return _with_runtime_dir_markers(meta, _apply_comm_aliases(prof))
     primary = str(prof.process_name or "").strip()
     omit_primary = bool(primary) and stored_name_needs_macos_resolve(primary)
+    if not names:
+        base = prof
+        # Хост без найденной замены всё равно не матчится по голому имени.
+        # .exe без резолва остаётся: это единственное имя, которое видит закрытие.
+        if primary.lower() in {"java", "javaw", "dotnet"}:
+            base = copy.copy(prof)
+            base._omit_primary_from_match = True
+        return _with_runtime_dir_markers(meta, _apply_comm_aliases(base))
     extras = list(prof.process_names or [])
     known = {str(item).strip().lower() for item in extras if str(item).strip()}
     if not omit_primary and primary:

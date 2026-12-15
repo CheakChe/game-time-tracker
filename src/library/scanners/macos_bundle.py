@@ -58,15 +58,15 @@ def _is_macos_bundle(path: Path) -> bool:
 
 
 def _is_launcher_process_name(name: str) -> bool:
-    """Имя лаунчера, а не игрового процесса: launcher, horizon-launcher."""
+    """Имя лаунчера или хоста java/javaw/dotnet, а не игрового процесса."""
     low = str(name or "").strip().lower()
-    if low in {"launcher", "java", "javaw"}:
+    if low in {"launcher", "java", "javaw", "dotnet"}:
         return True
     return low.endswith("-launcher") or low.endswith(" launcher")
 
 
 def stored_name_needs_macos_resolve(stored: str) -> bool:
-    """Профиль хранит .exe/.app или имя лаунчера — на macOS его надо заменить процессом игры."""
+    """Профиль хранит .exe/.app, лаунчер или хост java/javaw/dotnet — на macOS имя заменяется процессом игры."""
     low = str(stored or "").strip().lower()
     if not low:
         return True
