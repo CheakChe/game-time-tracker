@@ -329,8 +329,8 @@ class KeychainSecretTests(unittest.TestCase):
                 calls.append(("add", bytes(attrs["value"])))
                 return add_status
 
-            def _delete(_query):
-                calls.append(("delete", b""))
+            def _delete(query):
+                calls.append(("delete", str(query["account"]).encode()))
                 return 0
 
             security.SecItemUpdate = _update
@@ -364,7 +364,7 @@ class KeychainSecretTests(unittest.TestCase):
                 return 0
 
             def _delete(query):
-                calls.append(("delete", b""))
+                calls.append(("delete", str(query["account"]).encode()))
                 if delete_status != 0:
                     return delete_status
                 items.pop(query["account"], None)
@@ -413,6 +413,7 @@ class KeychainSecretTests(unittest.TestCase):
                     self.assertEqual(get_ra_api_key(), "")
                     self.assertFalse(get_network_policy()["offline_mode"])
                     self.assertEqual([name for name, _payload in calls], ["update", "add", "delete"])
+                    self.assertEqual(calls[-1][1], b"ra_api_key")
                     self.assertNotIn(b"new-secret", cfg_path.read_bytes())
 
                     calls.clear()
@@ -445,6 +446,10 @@ class KeychainSecretTests(unittest.TestCase):
                         )
                     self.assertEqual([item[0] for item in calls], ["update", "add", "delete"])
                     self.assertEqual(calls[0][1], b"new-secret")
+                    removed = calls[-1][1].decode()
+                    self.assertTrue(removed.startswith("ra_api_key_"))
+                    self.assertNotEqual(removed, "ra_api_key")
+                    self.assertNotIn(removed, box.items)
                     self.assertEqual(box.items, {"ra_api_key": b"old-secret"})
                     self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
                     self.assertEqual(get_ra_api_key(), "old-secret")

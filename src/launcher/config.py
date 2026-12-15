@@ -258,7 +258,7 @@ def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
             )
         elif needs_migration:
             try:
-                with secret_store_transaction({key: "" for key in CONFIG_SECRET_KEYS}):
+                with secret_store_transaction():
                     secret_transaction_set_disk(
                         {key: is_protected_secret(raw.get(key)) for key in CONFIG_SECRET_KEYS},
                         {
@@ -359,9 +359,8 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
         disk_protected = is_protected_secret(protected_net.get("ra_api_key"))
         return protected_net
 
-    prev_plain = {sk: str(previous.get(sk) or "") for sk in CONFIG_SECRET_KEYS}
     try:
-        with secret_store_transaction(prev_plain):
+        with secret_store_transaction():
             _update_config_section(
                 config_path,
                 "network",

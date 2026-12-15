@@ -325,8 +325,7 @@ def is_protected_secret(value: Any) -> bool:
 class _SecretTx:
     """Одна попытка записать секреты вместе с app_config.json."""
 
-    def __init__(self, previous_plain: Dict[str, str]) -> None:
-        self.previous = {str(key): str(value or "") for key, value in previous_plain.items()}
+    def __init__(self) -> None:
         self.disk_has_ref: Dict[str, bool] = {}
         self.disk_accounts: Dict[str, str] = {}
         self.touched: List[str] = []
@@ -393,23 +392,23 @@ def secret_transaction_set_disk(
 def _rollback_secret_tx(frame: _SecretTx) -> None:
     """Удаляет записи, на которые JSON ещё не ссылается.
 
-    Новое значение при уже существующей ссылке пишется в отдельную учётную запись.
-    Сбой JSON удаляет её через ``delete`` активного бэкенда и не трогает прежнюю:
-    открытый текст в памяти для отката не нужен. Без бэкенда Security не импортируется.
-    Если удалить новую запись не удалось, ссылка в файле по-прежнему читает старое значение.
-    Ошибка отката не подменяет исходный сбой записи.
+    ``touched`` — учётные записи этой попытки, в том числе ``ra_api_key_<hex>``.
+    ``disk_accounts`` — записи, которые файл уже называет, по полю ``ra_api_key``.
+    Сбой JSON удаляет только новые имена через ``delete`` активного бэкенда.
+    Прежняя запись в этот список не входит и не переписывается открытым текстом.
+    Без бэкенда Security не импортируется. Если удалить новую запись не удалось,
+    ссылка в файле по-прежнему читает старое значение. Ошибка отката не подменяет
+    исходный сбой записи.
     """
     backend = _active_backend()
     if backend is None:
         return
+    kept = {account for account in frame.disk_accounts.values() if account}
     for name in reversed(frame.touched):
-        old = str(frame.previous.get(name) or "").strip()
-        has_ref = bool(frame.disk_has_ref.get(name))
+        if name in kept:
+            continue
         try:
-            if isinstance(backend, _KeychainBackend) and has_ref and old and not is_protected_secret(old):
-                store_secret(name, old)
-            elif not has_ref:
-                backend.delete(name)
+            backend.delete(name)
         except (OSError, ValueError, ImportError):
             INTEGRATION_HEALTH.record_error(
                 "secrets_dpapi",
@@ -439,16 +438,17 @@ def _retire_previous_keychain(frame: _SecretTx) -> None:
 
 
 @contextmanager
-def secret_store_transaction(previous_plain: Dict[str, str]) -> Iterator[None]:
+def secret_store_transaction() -> Iterator[None]:
     """Держит запись в связку до конца атомарной записи JSON.
 
-    Успех снимает откат. Любое исключение возвращает связку назад и пробрасывается дальше.
+    Успех снимает прежние записи из очереди ``retire``. Любое исключение удаляет
+    новые учётные записи, на которые файл ещё не ссылается, и пробрасывается дальше.
     """
     stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
     if stack is None:
         stack = []
         _secret_tx_state.stack = stack
-    frame = _SecretTx(previous_plain)
+    frame = _SecretTx()
     stack.append(frame)
     try:
         yield
