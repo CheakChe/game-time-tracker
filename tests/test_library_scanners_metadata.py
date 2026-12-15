@@ -917,7 +917,7 @@ class TestScannersAndMetadata(unittest.TestCase):
             ):
                 ok, msg = mgr.launch_game(meta.slug)
             self.assertTrue(ok, msg)
-            popen.assert_called_once_with(["open", str(bundle)])
+            popen.assert_called_once_with(["open", str(bundle.resolve())])
 
 
     def test_guess_game_executable_resolves_macos_bundle(self):
