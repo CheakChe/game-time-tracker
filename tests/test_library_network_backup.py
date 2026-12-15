@@ -1983,5 +1983,60 @@ class TestBackupConfigParseRefusal(unittest.TestCase):
             self.assertEqual(after_save["ui"]["lib_sort"], "playtime")
 
 
+class TestBackupGameFileParseRefusal(unittest.TestCase):
+    """Неразобранные meta.json и profile.json из архива не записываются в каталог игры."""
+
+    def _nest(self, leaf: dict, extra: int) -> dict:
+        node: dict = leaf
+        for _ in range(extra):
+            node = {"n": node}
+        return node
+
+    def _write_zip(self, path: Path, files: dict) -> None:
+        from library.backup import BACKUP_FORMAT, BACKUP_VERSION, sha256_bytes
+
+        manifest = {
+            "format": BACKUP_FORMAT,
+            "version": BACKUP_VERSION,
+            "checksums": {name: sha256_bytes(payload) for name, payload in files.items()},
+        }
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, payload in files.items():
+                zf.writestr(name, payload)
+            zf.writestr("manifest.json", json.dumps(manifest).encode("utf-8"))
+
+    def test_unparsed_meta_and_profile_are_not_written(self) -> None:
+        from library.backup_merge import _sanitize_imported_meta_bytes, _sanitize_imported_profile_bytes
+
+        deep_meta = json.dumps(self._nest({"executable_path": "/bin/bash", "title": "Evil"}, 24)).encode("utf-8")
+        deep_profile = json.dumps(self._nest({"process_name": "game.exe", "jsonl_log_file": "/tmp/evil.jsonl"}, 16)).encode("utf-8")
+        for raw, fn, name in (
+            (b"not-json", _sanitize_imported_meta_bytes, "meta.json"),
+            (b"[1]", _sanitize_imported_meta_bytes, "meta.json"),
+            (deep_meta, _sanitize_imported_meta_bytes, "meta.json"),
+            (b"{", _sanitize_imported_profile_bytes, "profile.json"),
+            (deep_profile, _sanitize_imported_profile_bytes, "profile.json"),
+        ):
+            with self.assertRaises(ValueError) as raised:
+                fn(raw)
+            self.assertIn(f"{name} не разобран и не записывается", str(raised.exception))
+            self.assertNotIn("/bin/bash", str(raised.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = glib.GameLibraryManager(root)
+            marker = root / "games" / "keep-game" / "meta.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text('{"title":"Keep"}', encoding="utf-8")
+            zpath = root / "bad-meta.zip"
+            self._write_zip(zpath, {"games/evil-game/meta.json": deep_meta})
+            replaced = mgr.import_backup_zip(zpath, mode="replace")
+            self.assertFalse(replaced["ok"])
+            self.assertIn("не записывается", replaced["message"])
+            self.assertTrue(marker.is_file())
+            self.assertFalse((root / "games" / "evil-game").exists())
+            self.assertNotIn(b"/bin/bash", marker.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

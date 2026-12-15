@@ -60,6 +60,7 @@ from .backup import (
     sha256_bytes as _backup_sha256_bytes,
     validate_backup_arcname as _backup_validate_arcname,
 )
+from .backup_merge import META_JSON_MAX_BYTES, META_JSON_MAX_DEPTH
 from .models import (
     IS_WINDOWS,
     VALID_ACH_CONFIDENCES,
@@ -242,7 +243,9 @@ class GameLibraryManager:
 
         try:
             if meta_sig[0] >= 0:
-                meta_raw = read_json_file_bounded(meta_path, max_bytes=4 * 1024 * 1024, max_depth=24)
+                meta_raw = read_json_file_bounded(
+                    meta_path, max_bytes=META_JSON_MAX_BYTES, max_depth=META_JSON_MAX_DEPTH,
+                )
                 if not isinstance(meta_raw, dict):
                     return None
                 meta = GameMeta.from_dict(meta_raw)

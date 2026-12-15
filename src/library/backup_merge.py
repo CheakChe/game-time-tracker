@@ -15,7 +15,7 @@ from tracker.io_utils import (
     loads_json_bounded,
     read_bytes_bounded,
 )
-from tracker.models import sanitize_profile_dict
+from tracker.models import PROFILE_JSON_MAX_BYTES, PROFILE_JSON_MAX_DEPTH, sanitize_profile_dict
 
 from .auto_backup import normalize_auto_backup_config
 from .models import (
@@ -33,6 +33,8 @@ __all__ = [
     "extract_portable_app_config_updates",
     "sanitize_ui_pref",
     "APP_CONFIG_JSON_MAX_BYTES",
+    "META_JSON_MAX_BYTES",
+    "META_JSON_MAX_DEPTH",
     "sanitize_app_config_bytes_for_backup",
     "merge_preserved_secrets_into_config_bytes",
     "merge_portable_app_config_bytes",
@@ -50,6 +52,11 @@ BACKUP_MAX_ENTRY_BYTES = 64 * 1024 * 1024  # 64 МиБ на один файл
 # Документ больше этого размера лаунчер видит как пустой и следующей записью затирает ключ.
 APP_CONFIG_JSON_MAX_BYTES = 2 * 1024 * 1024
 _APP_CONFIG_JSON_MAX_DEPTH = 16
+# Те же потолки, что у чтения библиотеки. Документ, который она не откроет, в каталог не пишется.
+META_JSON_MAX_BYTES = 4 * 1024 * 1024
+META_JSON_MAX_DEPTH = 24
+_ACH_JSON_MAX_BYTES = 16 * 1024 * 1024
+_ACH_JSON_MAX_DEPTH = 32
 _CONFIG_PARSE_REFUSAL = (
     "app_config.json не разобран: секреты не очищаются и файл не записывается"
 )
@@ -540,14 +547,25 @@ def merge_achievements_bytes(local_path: Path, incoming_bytes: bytes) -> int:
 
 
 
+def _load_imported_game_json(raw: bytes, *, max_bytes: int, max_depth: int, name: str) -> Dict[str, Any]:
+    """Разбирает JSON игры до лимита чтения библиотеки. Ошибка не возвращает исходные байты."""
+    try:
+        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_bytes, max_depth=max_depth)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{name} не разобран и не записывается") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{name} не разобран и не записывается")
+    return data
+
+
 def _sanitize_imported_meta_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES) -> bytes:
     """Очищает небезопасные пути запуска/URI в импортированном meta.json (защита от LOLBin/UNC/file://)."""
-    try:
-        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes)
-    except (ValueError, UnicodeDecodeError):
-        return raw
-    if not isinstance(data, dict):
-        return raw
+    data = _load_imported_game_json(
+        raw,
+        max_bytes=min(max_entry_bytes, META_JSON_MAX_BYTES),
+        max_depth=META_JSON_MAX_DEPTH,
+        name="meta.json",
+    )
     changed = False
     exe = str(data.get("executable_path") or "").strip()
     if exe and not is_safe_local_executable_path(exe):
@@ -569,12 +587,12 @@ def _sanitize_imported_meta_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_M
 
 def _sanitize_imported_profile_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES) -> bytes:
     """Очищает абсолютные пути логов и небезопасные template_paths/log_watch.path в импортированном profile.json."""
-    try:
-        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes)
-    except (ValueError, UnicodeDecodeError):
-        return raw
-    if not isinstance(data, dict):
-        return raw
+    data = _load_imported_game_json(
+        raw,
+        max_bytes=min(max_entry_bytes, PROFILE_JSON_MAX_BYTES),
+        max_depth=PROFILE_JSON_MAX_DEPTH,
+        name="profile.json",
+    )
     cleaned, changed = sanitize_profile_dict(data, strip_log_watch_path=False)
     if not changed:
         return raw
@@ -602,12 +620,12 @@ def _sanitize_imported_achievements_bytes(
     max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES,
 ) -> bytes:
     """Очищает несуществующие или небезопасные пути `icon_local` в импортированном achievements.json."""
-    try:
-        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes, max_depth=24)
-    except (ValueError, UnicodeDecodeError):
-        return raw
-    if not isinstance(data, dict):
-        return raw
+    data = _load_imported_game_json(
+        raw,
+        max_bytes=min(max_entry_bytes, _ACH_JSON_MAX_BYTES),
+        max_depth=_ACH_JSON_MAX_DEPTH,
+        name="achievements.json",
+    )
     items = data.get("items")
     if not isinstance(items, list):
         return raw
