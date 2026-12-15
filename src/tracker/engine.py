@@ -19,6 +19,7 @@ from .input_patterns import InputPatternClassifier, sleep_with_toggle_poll
 from .io_utils import atomic_write_json
 from .models import GameProfile
 from .presence import presence_reason, presence_state
+from .system_probe import process_names_match
 from .signals import GameLogTailer
 from .state import GameState, state_str
 from .storage import JsonlSessionLogger, TimeAccumulator
@@ -348,7 +349,7 @@ class GameTimeTracker(EngineTickMixin):
         self._death_probe_bright_since = None
         self._just_focused = True
         if running_procs is not None:
-            is_running = any(t in running_procs for t in targets)
+            is_running = process_names_match(targets, running_procs)
         else:
             is_running = any(self.probe.is_process_running(t) for t in targets)
         if self.profile.window_title_filter and not self._was_game_running:

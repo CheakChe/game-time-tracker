@@ -30,7 +30,7 @@ from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
 from tracker.engine import GameTimeTracker
 from tracker.models import GameProfile
 from tracker.state import GameState
-from tracker.system_probe import PosixProcessProbe
+from tracker.system_probe import PosixProcessProbe, process_names_match
 
 __all__ = ["advance_auto_stop", "run_launched_time_loop"]
 
@@ -81,10 +81,15 @@ class _LaunchedTimePlatform:
         self._host._last_procs_ts = now_m
 
     def running_slugs(self, games: Dict[str, GameProfile]) -> Set[str]:
+        """Slug игр, чей процесс или jar/dll сейчас запущен.
+
+        Хвост пути важнее общего basename: вторая версия с тем же client.jar
+        трекер не получает.
+        """
         return {
             slug
             for slug, prof in games.items()
-            if any(name in self._running for name in prof.all_process_names())
+            if process_names_match(prof.all_process_names(), self._running)
         }
 
     def prepare(self, _running: Set[str]) -> None:

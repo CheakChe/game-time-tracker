@@ -25,7 +25,9 @@ __all__ = [
     "extract_gamepad_roles",
     "WindowsSystemProbe",
     "PosixProcessProbe",
+    "process_names_match",
     "runtime_markers_for_name",
+    "runtime_markers_match",
 ]
 
 
@@ -627,6 +629,65 @@ def _runtime_suffix(name_low: str) -> str:
     return ""
 
 
+def _marker_text(name: object) -> str:
+    return str(name or "").strip().lower()
+
+
+def _path_runtime_marker(name: str) -> bool:
+    """Хвост пути jar/dll (`1.20.1/client.jar`), а не голое имя файла."""
+    low = _marker_text(name)
+    return "/" in low and low.endswith((".jar", ".dll"))
+
+
+def _bare_runtime_name(name: str) -> bool:
+    low = _marker_text(name)
+    return bool(low) and "/" not in low and low.endswith((".jar", ".dll"))
+
+
+def _normalized_names(names: object) -> set[str]:
+    if isinstance(names, str) or not isinstance(names, (set, list, tuple, frozenset)):
+        return set()
+    found: set[str] = set()
+    for item in names:
+        low = _marker_text(item)
+        if low:
+            found.add(low)
+    return found
+
+
+def runtime_markers_match(wanted: object, observed: object) -> bool:
+    """jar/dll совпадают по хвосту пути, если он есть у обеих сторон.
+
+    Голое имя (`client.jar`) участвует, только когда у профиля или у процесса
+    хвоста пути нет. Две версии с одним basename не делят один java/dotnet.
+    """
+    names = _normalized_names(wanted)
+    markers = _normalized_names(observed)
+    path_names = {name for name in names if _path_runtime_marker(name)}
+    path_markers = {name for name in markers if _path_runtime_marker(name)}
+    if path_names and path_markers:
+        return not path_names.isdisjoint(path_markers)
+    bare_names = {name for name in names if _bare_runtime_name(name)}
+    bare_markers = {name for name in markers if _bare_runtime_name(name)}
+    return not bare_names.isdisjoint(bare_markers)
+
+
+def process_names_match(wanted: object, observed: object) -> bool:
+    """Имя процесса или jar/dll. Хвост пути важнее общего basename.
+
+    Обычное имя (`horizon-launcher`, `game.exe`) сравнивается как есть.
+    Для jar/dll действует `runtime_markers_match`.
+    """
+    names = _normalized_names(wanted)
+    running = _normalized_names(observed)
+    if not names or not running:
+        return False
+    plain = {name for name in names if not name.endswith((".jar", ".dll"))}
+    if not plain.isdisjoint(running):
+        return True
+    return runtime_markers_match(names, running)
+
+
 def runtime_markers_for_name(process_name: str, cmdline: object) -> set[str]:
     """Имена jar/dll из cmdline именно этого процесса. Для прочих имён пусто.
 
@@ -708,7 +769,11 @@ class PosixProcessProbe:
         return names
 
     def iter_matching_processes(self, names: set[str]) -> list[object]:
-        """Процессы, чьё имя или jar/dll из cmdline java/dotnet входит в names."""
+        """Процессы, чьё имя или jar/dll из cmdline java/dotnet входит в names.
+
+        Если и у профиля, и у этого java/dotnet есть хвост пути, голое имя
+        jar/dll процесс не выбирает. Чужая версия с тем же client.jar не закрывается.
+        """
         if psutil is None:
             return []
         wanted = {str(name or "").strip().lower() for name in names if str(name or "").strip()}
@@ -730,7 +795,7 @@ class PosixProcessProbe:
                 cmdline = proc.cmdline()
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
-            if runtime_markers_for_name(low, cmdline) & wanted:
+            if runtime_markers_match(wanted, runtime_markers_for_name(low, cmdline)):
                 matched.append(proc)
         return matched
 

@@ -38,6 +38,7 @@ from tracker.engine import GameTimeTracker
 from tracker.io_utils import read_text_bounded, has_symlink_in_path, is_unc_or_control_path
 from tracker.models import PROFILE_JSON_MAX_BYTES, GameProfile
 from tracker.state import GameState, state_str
+from tracker.system_probe import process_names_match
 
 __all__ = [
     "copy_text_to_windows_clipboard",
@@ -293,7 +294,8 @@ def compute_live_game_status(
     """Возвращает (live_state_label, is_running) для игры.
 
     Имена процесса те же, что у учёта запуска: на macOS .exe и лаунчер
-    сопоставляются Mach-O, jar или dll.
+    сопоставляются Mach-O, jar или dll. Общий basename не включает чужую
+    версию, если у обеих сторон есть хвост пути.
     """
     match_prof = runtime_match_profile(meta, prof)
     if tr is not None:
@@ -307,7 +309,7 @@ def compute_live_game_status(
     has_title_filter = bool(str(getattr(prof, "window_title_filter", "") or "").strip())
     is_run = (
         (tr is not None and tr.current_state != GameState.NOT_RUNNING)
-        or (not has_title_filter and any(p in running_procs for p in match_prof.all_process_names()))
+        or (not has_title_filter and process_names_match(match_prof.all_process_names(), running_procs))
     )
     return live_st, is_run
 
@@ -564,6 +566,7 @@ def close_game_processes(
     """Мягко (WM_CLOSE/terminate) или принудительно (kill) завершает процессы игры.
 
     Совпадение то же, что у живого статуса: эффективное имя и jar/dll из cmdline.
+    Хвост пути не даёт закрыть чужую версию с тем же basename.
     """
     try:
         from tracker import system_probe

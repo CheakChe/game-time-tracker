@@ -1555,6 +1555,96 @@ class ProcessResolveTests(unittest.TestCase):
             self.assertEqual(jars["1.20.1"].process_name, "Minecraft.app")
             self.assertEqual(dlls["alpha"].process_name, "Game.dll")
 
+    def test_shared_jar_path_does_not_run_or_close_the_other_version(self) -> None:
+        """Хвост пути выбирает одну версию: вторая не UNFOCUSED и не закрывает тот же java."""
+        import launcher.launched_time as launched_time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games: dict[str, tuple[GameMeta, GameProfile]] = {}
+            for version in ("1.20.1", "1.21.1"):
+                ver = root / version
+                ver.mkdir()
+                (ver / "client.jar").write_bytes(b"PK")
+                meta = GameMeta(
+                    slug=version.replace(".", ""),
+                    title=version,
+                    process_name="Minecraft.app",
+                    install_dir=str(ver),
+                )
+                prof = GameProfile(
+                    process_name="Minecraft.app",
+                    ocr_enabled=False,
+                    jsonl_log_file=str(root / f"{version}.jsonl"),
+                )
+                games[version] = (meta, prof)
+            java = self._proc("java", ["/usr/bin/java", str(root / "1.20.1" / "client.jar")], pid=7)
+            bare = self._proc("java", ["/usr/bin/java", "client.jar"], pid=9)
+            fake = self._psutil([java])
+            mac = mock.patch("launcher.process_match.IS_MACOS", True)
+            sym_bundle = mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False)
+            sym_store = mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False)
+            sym_match = mock.patch("launcher.process_match.has_symlink_in_path", return_value=False)
+            with mac, sym_bundle, sym_store, sym_match, mock.patch("tracker.system_probe.psutil", fake):
+                resolved = {
+                    version: runtime_match_profile(meta, prof, fresh=True) for version, (meta, prof) in games.items()
+                }
+                running = PosixProcessProbe().get_running_process_names()
+                platform = launched_time._LaunchedTimePlatform(mock.Mock())
+                platform._running = running
+                slugs = platform.running_slugs(resolved)
+                live = {
+                    version: compute_live_game_status(prof, None, False, running, meta)[1]
+                    for version, (meta, prof) in games.items()
+                }
+                closed_other = close_game_processes(games["1.21.1"][0], games["1.21.1"][1])
+                other_killed = java.terminate.called
+                closed_this = close_game_processes(games["1.20.1"][0], games["1.20.1"][1])
+                states = {}
+                for version, prof in resolved.items():
+                    tracker = GameTimeTracker(prof, probe=object(), screen=object())
+                    try:
+                        states[version] = asyncio.run(
+                            tracker.step(fg_proc="", bounds=(0, 0, 0, 0), running_procs=running, presence="")
+                        )
+                    finally:
+                        tracker.finalize()
+                front_tracker = GameTimeTracker(resolved["1.20.1"], probe=object(), screen=object())
+                try:
+                    front = asyncio.run(
+                        front_tracker.step(
+                            fg_proc="", bounds=(0, 0, 0, 0), running_procs=running, presence="front"
+                        )
+                    )
+                finally:
+                    front_tracker.finalize()
+                other_java = self._proc(
+                    "java", ["/usr/bin/java", str(root / "1.21.1" / "client.jar")], pid=8
+                )
+                java.terminate.reset_mock()
+                fake.process_iter.return_value = [java, other_java]
+                both_running = PosixProcessProbe().get_running_process_names()
+                platform._running = both_running
+                both_slugs = platform.running_slugs(resolved)
+                closed_one = close_game_processes(games["1.20.1"][0], games["1.20.1"][1])
+                fake.process_iter.return_value = [bare]
+                platform._running = PosixProcessProbe().get_running_process_names()
+                bare_slugs = platform.running_slugs(resolved)
+        self.assertEqual(slugs, {"1.20.1"})
+        self.assertEqual(both_slugs, {"1.20.1", "1.21.1"})
+        self.assertTrue(live["1.20.1"])
+        self.assertFalse(live["1.21.1"])
+        self.assertFalse(closed_other["ok"], closed_other)
+        self.assertFalse(other_killed)
+        self.assertTrue(closed_this["ok"], closed_this)
+        self.assertTrue(closed_one["ok"], closed_one)
+        java.terminate.assert_called_once()
+        other_java.terminate.assert_not_called()
+        self.assertEqual(states["1.20.1"], GameState.UNFOCUSED)
+        self.assertEqual(states["1.21.1"], GameState.NOT_RUNNING)
+        self.assertEqual(front, GameState.GAMEPLAY)
+        self.assertEqual(bare_slugs, {"1.20.1", "1.21.1"})
+
     def test_live_state_and_close_see_minecraft_jar_while_tracking_off(self) -> None:
         """Выключенный трекинг и «Закрыть игру» видят Minecraft по jar внутри java."""
         from launcher.api import LauncherApi

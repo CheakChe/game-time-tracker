@@ -24,7 +24,13 @@ import time
 from typing import Any, Iterable, List, Optional, Set, Tuple
 
 from launcher.runtime import boot_log
-from tracker.system_probe import is_gamepad_active_sample, psutil, runtime_markers_for_name
+from tracker.system_probe import (
+    is_gamepad_active_sample,
+    process_names_match,
+    psutil,
+    runtime_markers_for_name,
+    runtime_markers_match,
+)
 
 __all__ = [
     "current_presence",
@@ -62,33 +68,17 @@ _HID_RUN_LOOP_HANDLED_SOURCE = 4
 _HID_RUN_LOOP_PUMP_ROUNDS = 8
 
 
-def _path_runtime_marker(name: str) -> bool:
-    """Хвост пути jar/dll (`1.20.1/client.jar`), а не голое имя файла."""
-    low = str(name or "").strip().lower()
-    return "/" in low and low.endswith((".jar", ".dll"))
-
-
-def _bare_runtime_name(name: str) -> bool:
-    low = str(name or "").strip().lower()
-    return low.endswith((".jar", ".dll")) and "/" not in low
-
-
 def _front_is_this_game(front: str, names: Set[str], markers: Set[str]) -> bool:
     """java/javaw/dotnet совпадают по jar/dll этого процесса, не по имени хоста.
 
     Если у игры есть путь от папки установки, общий `client.jar` её не включает.
+    То же правило, что у запуска, живого статуса и «Закрыть игру».
     """
     if not front:
         return False
     if front in _HOST_PROCESS_NAMES:
-        path_names = {name for name in names if _path_runtime_marker(name)}
-        path_markers = {name for name in markers if _path_runtime_marker(name)}
-        if path_names and path_markers:
-            return not path_names.isdisjoint(path_markers)
-        bare_names = {name for name in names if _bare_runtime_name(name)}
-        bare_markers = {name for name in markers if _bare_runtime_name(name)}
-        return not bare_names.isdisjoint(bare_markers)
-    return front in names or not markers.isdisjoint(names)
+        return runtime_markers_match(names, markers)
+    return front in names or not set(markers).isdisjoint(names)
 
 
 def describe_presence(
@@ -107,7 +97,7 @@ def describe_presence(
     """
     names = {str(name).strip().lower() for name in process_names if str(name).strip()}
     running = {str(name).strip().lower() for name in running_procs}
-    if not names or names.isdisjoint(running):
+    if not process_names_match(names, running):
         return ""
     front = str(front_name or "").strip().lower()
     markers = {str(item).strip().lower() for item in front_markers if str(item).strip()}
