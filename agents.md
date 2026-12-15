@@ -23,7 +23,7 @@
 
 * `master_prompt.md` — мастер-промпт для LLM по генерации JSON-профилей; обновлять при любых изменениях схемы `GameProfile` или логики состояний.
 
-* `packaging/` (`pyinstaller_entry.py`, `game_time_tracker.spec`, `build_release.py`, `game_time_tracker_macos.spec`, `build_macos_dmg.py`), `README.md`, `pyproject.toml`, `requirements-build.txt`, `.gitignore`, `.gitattributes`, `.github/` (`pull_request_template.md`, `workflows/ci.yml`, `workflows/release.yml`) — единый контур Git, CI, портативной Windows-сборки (`PyInstaller --onedir` → `GameTimeTracker-vX.Y.Z-win64-portable.zip` + `SHA256SUMS.txt`) и DMG macOS (`README.md`).
+* `packaging/` (`pyinstaller_entry.py`, `game_time_tracker.spec`, `build_release.py`, `game_time_tracker_macos.spec`, `build_macos_dmg.py`), `README.md`, `pyproject.toml`, `requirements-build.txt`, `.gitignore`, `.gitattributes`, `.github/` (`pull_request_template.md`, `workflows/ci.yml`, `workflows/release.yml`) — единый контур Git и CI. Матрица `test` в `ci.yml` — `ubuntu-latest`, `windows-latest` и `macos-latest` (один и тот же `unittest`). Релиз: `verify` на Windows, портативная сборка (`PyInstaller --onedir` → `GameTimeTracker-vX.Y.Z-win64-portable.zip` + `SHA256SUMS.txt`) и DMG macOS; `build-macos` прогоняет тот же `unittest` до `build_macos_dmg.py` (`README.md`).
 
 ## 2. Структура хранения данных
 
