@@ -3,8 +3,9 @@
 Один бэкенд с методами protect / unprotect / delete. На Windows это DPAPI
 (`dpapi:<base64>` в JSON). На macOS лаунчер включает связку ключей, в JSON
 остаётся ссылка `keychain:<имя>`, а само значение лежит в связке. Пока бэкенд
-не включён, `unprotect_secret()` не обращается к Security. Тесты подменяют
-бэкенд целиком через `set_secret_backend`.
+не включён, чтение и удаление не обращаются к Security: `keychain_store`
+вызывают только методы активного бэкенда. Тесты подменяют бэкенд целиком
+через `set_secret_backend`.
 """
 
 from __future__ import annotations
@@ -393,19 +394,23 @@ def _rollback_secret_tx(frame: _SecretTx) -> None:
     """Удаляет записи, на которые JSON ещё не ссылается.
 
     Новое значение при уже существующей ссылке пишется в отдельную учётную запись.
-    Сбой JSON удаляет её и не трогает прежнюю: открытый текст в памяти для отката не нужен.
+    Сбой JSON удаляет её через ``delete`` активного бэкенда и не трогает прежнюю:
+    открытый текст в памяти для отката не нужен. Без бэкенда Security не импортируется.
     Если удалить новую запись не удалось, ссылка в файле по-прежнему читает старое значение.
     Ошибка отката не подменяет исходный сбой записи.
     """
+    backend = _active_backend()
+    if backend is None:
+        return
     for name in reversed(frame.touched):
         old = str(frame.previous.get(name) or "").strip()
         has_ref = bool(frame.disk_has_ref.get(name))
         try:
-            if has_ref and old and not is_protected_secret(old):
+            if isinstance(backend, _KeychainBackend) and has_ref and old and not is_protected_secret(old):
                 store_secret(name, old)
             elif not has_ref:
-                delete_secret(name)
-        except (OSError, ValueError):
+                backend.delete(name)
+        except (OSError, ValueError, ImportError):
             INTEGRATION_HEALTH.record_error(
                 "secrets_dpapi",
                 "protect",
@@ -414,11 +419,18 @@ def _rollback_secret_tx(frame: _SecretTx) -> None:
 
 
 def _retire_previous_keychain(frame: _SecretTx) -> None:
-    """Удаляет прежнюю запись после того, как JSON уже ссылается на новую."""
+    """Удаляет прежнюю запись через активный бэкенд после успешной записи JSON.
+
+    Нет бэкенда — выход, Security не импортируется. Блоб DPAPI вызывает пустой
+    ``delete``. ``ImportError`` (нет модуля Security) не выходит наружу: JSON уже записан.
+    """
+    backend = _active_backend()
+    if backend is None:
+        return
     for name in frame.retire:
         try:
-            delete_secret(name)
-        except (OSError, ValueError):
+            backend.delete(name)
+        except (OSError, ValueError, ImportError):
             INTEGRATION_HEALTH.record_error(
                 "secrets_dpapi",
                 "protect",
@@ -538,9 +550,9 @@ def protect_config_secrets(network_dict: Dict[str, Any]) -> Tuple[Dict[str, Any]
 
     Пустая строка не шифруется. Если транзакция уже видит на диске ссылку
     `keychain:<имя>`, это имя ставится в очередь `retire` и удаляется только
-    после успешной записи JSON — тем же путём, что прежняя запись при смене ключа.
-    Логическое имя поля (`ra_api_key`) для этого не используется: после ротации
-    в файле лежит `keychain:ra_api_key_<hex>`.
+    после успешной записи JSON — через ``delete`` активного бэкенда, тем же
+    путём, что прежняя запись при смене ключа. Логическое имя поля (`ra_api_key`)
+    для этого не используется: после ротации в файле лежит `keychain:ra_api_key_<hex>`.
     """
     out = dict(network_dict)
     any_encrypted = False

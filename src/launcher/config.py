@@ -309,7 +309,9 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
 
     Очистка не шифрует пустую строку и не удаляет логическое имя поля.
     Учётная запись из текущей ссылки ``keychain:`` снимается только после
-    успешной записи JSON. Сбой записи оставляет и файл, и эту запись.
+    успешной записи JSON и только через ``delete`` активного бэкенда.
+    Выключенная связка и DPAPI модуль Security не импортируют. Сбой записи
+    оставляет и файл, и эту запись.
     """
     clear_ra = bool(policy.get("clear_ra_api_key", False))
     has_ra_param = "ra_api_key" in policy

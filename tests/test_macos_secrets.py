@@ -685,5 +685,188 @@ class KeychainSecretTests(unittest.TestCase):
             INTEGRATION_HEALTH.clear()
 
 
+    def test_clear_foreign_keychain_ref_does_not_import_security(self) -> None:
+        """Ссылка keychain: с другой машины очищается без import Security."""
+        import builtins
+        import json
+        import types
+
+        import launcher.config as l_cfg
+        import library.secrets as sec
+        from library.network import INTEGRATION_HEALTH, get_network_policy, set_network_policy
+
+        real_import = builtins.__import__
+
+        def _guard(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "Security":
+                raise ModuleNotFoundError("No module named 'Security'")
+            return real_import(name, globals, locals, fromlist, level)
+
+        def _write(path: Path, account: str) -> None:
+            path.write_text(
+                json.dumps(
+                    {"network": {"offline_mode": False, "ra_api_key": f"keychain:{account}"}},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+        previous_policy = get_network_policy()
+        previous_security = sys.modules.get("Security")
+        sec.reset_secret_backend()
+        sec.disable_keychain_backend()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "app_config.json"
+                set_network_policy(offline_mode=False, ra_api_key="")
+                _write(cfg_path, "ra_api_key_ab12")
+                with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch("builtins.__import__", _guard):
+                    saved = l_cfg.save_network_policy(
+                        {"offline_mode": False, "clear_ra_api_key": True},
+                        config_path=cfg_path,
+                    )
+                self.assertEqual(saved.get("ra_api_key"), "")
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["network"]["ra_api_key"], "")
+
+                sec.set_secret_backend(lambda raw: b"B" + raw, lambda raw: raw[1:])
+                _write(cfg_path, "ra_api_key_ab12")
+                with mock.patch("builtins.__import__", _guard):
+                    l_cfg.save_network_policy(
+                        {"offline_mode": False, "clear_ra_api_key": True},
+                        config_path=cfg_path,
+                    )
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["network"]["ra_api_key"], "")
+
+                calls: list[str] = []
+                security = types.ModuleType("Security")
+
+                def _delete(_query):
+                    calls.append("delete")
+                    return 0
+
+                security.SecItemDelete = _delete
+                sec.reset_secret_backend()
+                sec.disable_keychain_backend()
+                sys.modules["Security"] = security
+                _write(cfg_path, "ra_api_key")
+                with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
+                    "library.secrets.keychain_available", return_value=True
+                ):
+                    l_cfg.save_network_policy(
+                        {"offline_mode": False, "clear_ra_api_key": True},
+                        config_path=cfg_path,
+                    )
+                self.assertEqual(calls, [])
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["network"]["ra_api_key"], "")
+        finally:
+            if previous_security is None:
+                sys.modules.pop("Security", None)
+            else:
+                sys.modules["Security"] = previous_security
+            sec.disable_keychain_backend()
+            sec.reset_secret_backend()
+            set_network_policy(
+                offline_mode=previous_policy.get("offline_mode"),
+                enabled_sources=previous_policy.get("enabled_sources"),
+                ra_api_key=previous_policy.get("ra_api_key", ""),
+            )
+            l_cfg._set_secret_status(protected=False, unreadable=False)
+            import library.keychain_store as keychain_store
+
+            keychain_store._SECURITY_OK = None
+            INTEGRATION_HEALTH.clear()
+
+    def test_clear_and_rollback_use_backend_delete(self) -> None:
+        """Очистка и откат вызывают delete бэкенда. ImportError не роняет уже записанный JSON."""
+        import json
+
+        import launcher.config as l_cfg
+        import library.secrets as sec
+        from library.network import INTEGRATION_HEALTH, get_network_policy, get_ra_api_key, set_network_policy
+
+        class _Backend:
+            def __init__(self) -> None:
+                self.deleted: list[str] = []
+                self.fail_delete = False
+
+            def protect(self, plaintext: str, *, account: str) -> str:
+                sec.note_keychain_write(account)
+                return f"keychain:{account}"
+
+            def unprotect(self, stored: str) -> str:
+                _ = stored
+                raise OSError("missing")
+
+            def delete(self, account: str) -> None:
+                self.deleted.append(account)
+                if self.fail_delete:
+                    raise ModuleNotFoundError("No module named 'Security'")
+
+        def _boom(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        backend = _Backend()
+        previous_policy = get_network_policy()
+        sec.reset_secret_backend()
+        sec.disable_keychain_backend()
+        try:
+            sec.set_secret_backend(backend)
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "app_config.json"
+                original = json.dumps(
+                    {"network": {"offline_mode": False, "ra_api_key": "keychain:ra_api_key_ab12cd34"}},
+                    ensure_ascii=False,
+                )
+                cfg_path.write_text(original, encoding="utf-8")
+                set_network_policy(offline_mode=False, ra_api_key="kept")
+                saved = l_cfg.save_network_policy(
+                    {"offline_mode": False, "clear_ra_api_key": True},
+                    config_path=cfg_path,
+                )
+                self.assertEqual(saved.get("ra_api_key"), "")
+                self.assertEqual(backend.deleted, ["ra_api_key_ab12cd34"])
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["network"]["ra_api_key"], "")
+                self.assertEqual(get_ra_api_key(), "")
+
+                backend.deleted.clear()
+                backend.fail_delete = True
+                cfg_path.write_text(original, encoding="utf-8")
+                set_network_policy(offline_mode=False, ra_api_key="kept")
+                INTEGRATION_HEALTH.clear()
+                l_cfg.save_network_policy(
+                    {"offline_mode": False, "clear_ra_api_key": True},
+                    config_path=cfg_path,
+                )
+                self.assertEqual(backend.deleted, ["ra_api_key_ab12cd34"])
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["network"]["ra_api_key"], "")
+                summary = INTEGRATION_HEALTH.get_summary()
+                row = next(item for item in summary["integrations"] if item["key"] == "secrets_dpapi")
+                self.assertGreater(row["error_count"], 0)
+
+                backend.deleted.clear()
+                empty = json.dumps({"network": {"offline_mode": False}}, ensure_ascii=False)
+                cfg_path.write_text(empty, encoding="utf-8")
+                set_network_policy(offline_mode=False, ra_api_key="")
+                with mock.patch("launcher.config.write_config_atomic", side_effect=_boom):
+                    with self.assertRaises(OSError):
+                        l_cfg.save_network_policy(
+                            {"offline_mode": False, "ra_api_key": "new-secret"},
+                            config_path=cfg_path,
+                        )
+                self.assertEqual(backend.deleted, ["ra_api_key"])
+                self.assertEqual(cfg_path.read_text(encoding="utf-8"), empty)
+                self.assertEqual(get_ra_api_key(), "")
+        finally:
+            sec.disable_keychain_backend()
+            sec.reset_secret_backend()
+            set_network_policy(
+                offline_mode=previous_policy.get("offline_mode"),
+                enabled_sources=previous_policy.get("enabled_sources"),
+                ra_api_key=previous_policy.get("ra_api_key", ""),
+            )
+            l_cfg._set_secret_status(protected=False, unreadable=False)
+            INTEGRATION_HEALTH.clear()
+
+
 if __name__ == "__main__":
     unittest.main()
