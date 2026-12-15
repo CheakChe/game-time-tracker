@@ -1,0 +1,1053 @@
+"""Строка меню, автозапуск, повторный запуск и буфер обмена на macOS."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from unittest import mock
+
+from launcher.launched_time import advance_auto_stop, run_launched_time_loop
+from library.models import GameMeta
+from tracker.models import GameProfile
+from tracker.platform_gate import platform_capabilities
+from tracker.state import GameState
+
+
+class MacosLockTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform != "win32", "flock есть только вне Windows")
+    def test_second_instance_does_not_erase_lock_pid(self) -> None:
+        """Вторая копия не обнуляет pid в lock-файле, иначе окно первой не поднять."""
+        import subprocess
+        import textwrap
+        import time
+
+        from launcher import runtime as rt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / ".launcher.lock"
+            holder = root / "hold_lock.py"
+            holder.write_text(
+                textwrap.dedent(
+                    f"""
+                    import fcntl
+                    import time
+                    from pathlib import Path
+                    path = Path({str(lock)!r})
+                    handle = open(path, "a+", encoding="utf-8")
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    handle.seek(0)
+                    handle.truncate()
+                    handle.write("424242")
+                    handle.flush()
+                    time.sleep(20)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen([sys.executable, str(holder)])
+            try:
+                for _ in range(50):
+                    if lock.is_file() and lock.read_text(encoding="utf-8").strip() == "424242":
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("держатель блокировки не записал pid")
+                with (
+                    mock.patch.object(rt, "APP_DIR", root),
+                    mock.patch.object(rt, "IS_WINDOWS", False),
+                    mock.patch.object(rt, "_post_show_window_notification", return_value=True) as posted,
+                ):
+                    self.assertFalse(rt.acquire_single_instance("Game Time Tracker"))
+                self.assertEqual(lock.read_text(encoding="utf-8").strip(), "424242")
+                if sys.platform == "darwin":
+                    posted.assert_called_once()
+            finally:
+                proc.kill()
+                proc.wait(timeout=5)
+                handle = rt._SINGLE_INSTANCE_HANDLE
+                if handle not in (None, 0) and hasattr(handle, "close"):
+                    handle.close()
+                    rt._SINGLE_INSTANCE_HANDLE = None
+
+    def test_second_instance_asks_running_copy_to_show_window(self) -> None:
+        """Повторный запуск шлёт тот же сигнал, что трей Windows, и не переписывает lock-файл."""
+        import types
+
+        from launcher import runtime as rt
+
+        events: list[tuple] = []
+
+        class _RunningApp:
+            def activateWithOptions_(self, options: int) -> None:
+                events.append(("activate", int(options)))
+
+        class _Running:
+            @staticmethod
+            def runningApplicationWithProcessIdentifier_(pid: int):
+                events.append(("lookup", int(pid)))
+                return _RunningApp() if int(pid) == 424242 else None
+
+        class _Center:
+            @staticmethod
+            def defaultCenter():
+                return _Center
+
+            @staticmethod
+            def postNotificationName_object_userInfo_deliverImmediately_(name, obj, info, immediate) -> None:
+                events.append(("post", name, obj, info, bool(immediate)))
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSRunningApplication = _Running
+        appkit.NSApplicationActivateIgnoringOtherApps = 2
+        appkit.NSApplicationActivateAllWindows = 1
+        foundation = types.ModuleType("Foundation")
+        foundation.NSDistributedNotificationCenter = _Center
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / ".launcher.lock"
+            lock.write_text("424242", encoding="utf-8")
+            with (
+                mock.patch.object(rt, "IS_MACOS", True),
+                mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
+            ):
+                rt._activate_locked_macos_instance(lock)
+            self.assertEqual(lock.read_text(encoding="utf-8").strip(), "424242")
+        self.assertEqual(
+            events,
+            [
+                ("post", rt.SHOW_WINDOW_SIGNAL, None, None, True),
+                ("lookup", 424242),
+                ("activate", 3),
+            ],
+        )
+
+    def test_missing_running_app_still_posts_show_without_touching_lock(self) -> None:
+        """Даже если pid в файле уже не процесс, живая копия получает просьбу показать окно."""
+        import types
+
+        from launcher import runtime as rt
+
+        events: list[str] = []
+
+        class _Running:
+            @staticmethod
+            def runningApplicationWithProcessIdentifier_(_pid: int):
+                events.append("lookup")
+                return None
+
+        class _Center:
+            @staticmethod
+            def defaultCenter():
+                return _Center
+
+            @staticmethod
+            def postNotificationName_object_userInfo_deliverImmediately_(*_args) -> None:
+                events.append("post")
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSRunningApplication = _Running
+        appkit.NSApplicationActivateIgnoringOtherApps = 2
+        appkit.NSApplicationActivateAllWindows = 1
+        foundation = types.ModuleType("Foundation")
+        foundation.NSDistributedNotificationCenter = _Center
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / ".launcher.lock"
+            lock.write_text("7", encoding="utf-8")
+            with (
+                mock.patch.object(rt, "IS_MACOS", True),
+                mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
+            ):
+                rt._activate_locked_macos_instance(lock)
+            self.assertEqual(lock.read_text(encoding="utf-8").strip(), "7")
+        self.assertEqual(events, ["post", "lookup"])
+
+    def test_dock_window_is_deminiaturized_without_unzooming(self) -> None:
+        """Свёрнутое в Dock окно разворачивается, развёрнутое на весь экран не уменьшается."""
+        import types
+
+        from launcher import runtime as rt
+
+        calls: list[str] = []
+
+        class _Mini:
+            def isMiniaturized(self) -> bool:
+                return True
+
+            def deminiaturize_(self, sender) -> None:
+                calls.append(f"demini:{sender!r}")
+
+            def zoom_(self, _sender) -> None:
+                calls.append("zoom")
+
+        class _Zoomed:
+            def isMiniaturized(self) -> bool:
+                return False
+
+            def deminiaturize_(self, _sender) -> None:
+                calls.append("demini-zoomed")
+
+            def zoom_(self, _sender) -> None:
+                calls.append("zoom")
+
+        class _App:
+            def windows(self):
+                return [_Zoomed(), _Mini()]
+
+        class _Thread:
+            @staticmethod
+            def isMainThread() -> bool:
+                return True
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSApp = _App()
+        foundation = types.ModuleType("Foundation")
+        foundation.NSThread = _Thread
+        with (
+            mock.patch.object(rt, "IS_WINDOWS", False),
+            mock.patch.object(rt, "IS_MACOS", True),
+            mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
+        ):
+            self.assertTrue(rt.focus_existing_launcher_window("Game Time Tracker", via_tray=False))
+        self.assertEqual(calls, ["demini:None"])
+
+    def test_show_signal_uses_the_same_open_path_as_the_menu(self) -> None:
+        """Сигнал повторного запуска вызывает window.show(), как пункт «Открыть», и не вызывает restore()."""
+        from launcher.macos_status import MacStatusController
+        from launcher.main import _status_callbacks
+
+        shown: list[str] = []
+
+        class _Win:
+            def show(self) -> None:
+                shown.append("show")
+
+            def restore(self) -> None:
+                shown.append("restore")
+
+            def maximize(self) -> None:
+                shown.append("maximize")
+
+        on_show, _toggle, _quit, _running = _status_callbacks(
+            win_title="Game Time Tracker",
+            api=mock.Mock(_tracking_running=False),
+            get_window=lambda: _Win(),
+            force_quit_event=threading.Event(),
+            cleanup_once=lambda: None,
+        )
+        menu = MacStatusController(on_show=on_show)
+        with mock.patch("launcher.main.focus_existing_launcher_window", return_value=True) as focus:
+            self.assertTrue(menu.dispatch("open"))
+        self.assertEqual(shown, ["show"])
+        focus.assert_called_once_with("Game Time Tracker", via_tray=False)
+
+
+class MacosLoginAndMenuTests(unittest.TestCase):
+    def test_capabilities_keep_windows_flags(self) -> None:
+        caps = platform_capabilities()
+        if sys.platform == "win32":
+            self.assertTrue(caps["system_tray"])
+            self.assertTrue(caps["autostart"])
+            self.assertTrue(caps["dpapi"])
+            self.assertFalse(caps["menu_bar"])
+            self.assertFalse(caps["keychain"])
+            return
+        self.assertFalse(caps["system_tray"])
+        self.assertFalse(caps["autostart"])
+        self.assertFalse(caps["dpapi"])
+        self.assertFalse(caps["dxgi_capture"])
+        if sys.platform == "darwin":
+            self.assertTrue(caps["menu_bar"])
+            self.assertTrue(caps["login_item"])
+            self.assertTrue(caps["keychain"])
+            self.assertEqual(caps["os"], "macos")
+        else:
+            self.assertFalse(caps["menu_bar"])
+            self.assertFalse(caps["login_item"])
+            self.assertFalse(caps["keychain"])
+
+    def test_pick_exe_dialog_filter_follows_platform(self) -> None:
+        """На macOS диалог ручного добавления предлагает .app, на остальных ОС — .exe."""
+        from launcher.api import LauncherApi
+
+        captured: dict[str, object] = {}
+
+        class _FakeWebview:
+            OPEN_DIALOG = 10
+
+        class _FakeWindow:
+            def create_file_dialog(self, mode: object, **kwargs: object) -> None:
+                captured["file_types"] = kwargs.get("file_types")
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = LauncherApi(Path(tmp), asset_port=0)
+            api._window = _FakeWindow()
+            api._webview = _FakeWebview()
+            try:
+                with mock.patch("launcher.api_library.IS_MACOS", True):
+                    cancelled = api.pick_exe_file()
+                self.assertFalse(cancelled["ok"])
+                self.assertTrue(cancelled.get("cancelled"))
+                self.assertEqual(captured["file_types"], ("Приложения (*.app)", "Все файлы (*.*)"))
+                with mock.patch("launcher.api_library.IS_MACOS", False):
+                    api.pick_exe_file()
+                self.assertEqual(captured["file_types"], ("Исполняемые файлы (*.exe)", "Все файлы (*.*)"))
+            finally:
+                api._shutdown()
+
+    @unittest.skipUnless(sys.platform == "darwin", "LaunchAgent только на macOS")
+    def test_login_agent_roundtrip_does_not_use_winreg(self) -> None:
+        from launcher.autostart import get_autostart_status, set_autostart_enabled
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "GameTimeTracker"
+            exe.write_text("bin", encoding="utf-8")
+            agents = root / "LaunchAgents"
+            before = get_autostart_status(agents_dir=agents, frozen=True, executable=exe, app_dir=root)
+            self.assertTrue(before["supported"])
+            self.assertFalse(before["enabled"])
+
+            enabled = set_autostart_enabled(True, agents_dir=agents, frozen=True, executable=exe, app_dir=root)
+            self.assertTrue(enabled["ok"], enabled)
+            plist = agents / "com.gametimetracker.launcher.plist"
+            self.assertTrue(plist.is_file())
+            body = plist.read_text(encoding="utf-8")
+            self.assertIn("--autostart", body)
+            self.assertIn(str(exe.resolve()), body)
+
+            after = get_autostart_status(agents_dir=agents, frozen=True, executable=exe, app_dir=root)
+            self.assertTrue(after["enabled"])
+            self.assertTrue(after["path_matches"])
+
+            class _Winreg:
+                HKEY_CURRENT_USER = 1
+                KEY_SET_VALUE = 2
+                KEY_READ = 1
+                REG_SZ = 1
+
+                def CreateKeyEx(self, *_args, **_kwargs):
+                    raise AssertionError("реестр Windows не должен открываться")
+
+                def OpenKey(self, *_args, **_kwargs):
+                    raise AssertionError("реестр Windows не должен открываться")
+
+            with self.assertRaises(AssertionError):
+                set_autostart_enabled(True, winreg_mod=_Winreg(), frozen=True, executable=exe, app_dir=root)
+
+            disabled = set_autostart_enabled(False, agents_dir=agents, frozen=True, executable=exe, app_dir=root)
+            self.assertTrue(disabled["ok"], disabled)
+            self.assertFalse(plist.exists())
+
+    def test_autostart_support_includes_macos_login_item(self) -> None:
+        """is_autostart_supported совпадает с реестром Windows или агентом входа macOS."""
+        from launcher import autostart as mod
+
+        self.assertEqual(mod.is_autostart_supported(), mod.SUPPORTS_AUTOSTART or mod.SUPPORTS_LOGIN_ITEM)
+        self.assertTrue(mod.is_autostart_supported(winreg_mod=object()))
+        with (
+            mock.patch.object(mod, "SUPPORTS_AUTOSTART", False),
+            mock.patch.object(mod, "SUPPORTS_LOGIN_ITEM", False),
+        ):
+            self.assertFalse(mod.is_autostart_supported())
+
+        with mock.patch.object(mod, "IS_MACOS", False), mock.patch.object(mod, "IS_WINDOWS", False):
+            denied = mod.set_autostart_enabled(True)
+        self.assertFalse(denied["ok"])
+        self.assertFalse(denied["supported"])
+        self.assertIn("Windows и macOS", denied["error"])
+
+    def test_login_agent_errors_do_not_mention_windows_registry(self) -> None:
+        """Сбой записи и удаления LaunchAgent не ссылается на реестр Windows."""
+        from launcher.macos_login import set_macos_login_enabled
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "GameTimeTracker"
+            exe.write_text("bin", encoding="utf-8")
+            agents = root / "LaunchAgents"
+            agents.mkdir()
+            plist = agents / "com.gametimetracker.launcher.plist"
+            plist.write_text("plist", encoding="utf-8")
+            with mock.patch.object(Path, "unlink", side_effect=OSError("denied")):
+                removed = set_macos_login_enabled(
+                    False, agents_dir=agents, frozen=True, executable=exe, app_dir=root
+                )
+            self.assertFalse(removed["ok"])
+            self.assertNotIn("Windows", removed["error"])
+            self.assertNotIn("реестр", removed["error"])
+            self.assertIn("автозапуск системы", removed["error"])
+
+            with mock.patch("launcher.macos_login.atomic_write_bytes", side_effect=OSError("denied")):
+                written = set_macos_login_enabled(
+                    True, agents_dir=agents, frozen=True, executable=exe, app_dir=root
+                )
+            self.assertFalse(written["ok"])
+            self.assertNotIn("Windows", written["error"])
+            self.assertNotIn("реестр", written["error"])
+            self.assertIn("автозапуск системы", written["error"])
+
+    def test_status_menu_labels_and_dispatch(self) -> None:
+        from launcher.macos_status import MacStatusController, build_status_menu_labels
+
+        self.assertEqual(dict(build_status_menu_labels(False))["toggle"], "Запустить трекинг")
+        self.assertEqual(dict(build_status_menu_labels(True))["toggle"], "Остановить трекинг")
+        seen: list[str] = []
+        menu = MacStatusController(on_show=lambda: seen.append("open"), on_quit=lambda: seen.append("quit"))
+        self.assertTrue(menu.dispatch("open"))
+        self.assertTrue(menu.dispatch("quit"))
+        self.assertFalse(menu.dispatch("missing"))
+        self.assertEqual(seen, ["open", "quit"])
+        self.assertFalse(menu.is_active)
+        if sys.platform != "darwin":
+            self.assertFalse(menu.start())
+
+
+class MacStatusControllerTests(unittest.TestCase):
+    def _patched_status_runtime(self, *, main_thread: bool, pyobjc_tools: object | None = None):
+        removed: list[object] = []
+        scheduled: list = []
+
+        class _NSThread:
+            @staticmethod
+            def isMainThread() -> bool:
+                return main_thread
+
+        class _Item:
+            def setMenu_(self, menu) -> None:
+                self.menu = menu
+
+            def button(self):
+                return self
+
+            def setTitle_(self, _title: str) -> None:
+                return None
+
+            def setToolTip_(self, _tip: str) -> None:
+                return None
+
+        class _StatusBar:
+            @staticmethod
+            def systemStatusBar():
+                return _StatusBar
+
+            @staticmethod
+            def statusItemWithLength_(_length: object) -> _Item:
+                return _Item()
+
+            @staticmethod
+            def removeStatusItem_(item: object) -> None:
+                removed.append(item)
+
+        class _AppHelper:
+            @staticmethod
+            def callAfter(fn) -> None:
+                scheduled.append(fn)
+
+        appkit = mock.Mock()
+        appkit.NSStatusBar = _StatusBar
+        foundation = mock.Mock()
+        foundation.NSThread = _NSThread
+        if pyobjc_tools is None:
+            tools = mock.Mock()
+            tools.AppHelper = _AppHelper
+        else:
+            tools = pyobjc_tools
+        modules = {"AppKit": appkit, "Foundation": foundation, "PyObjCTools": tools}
+        return modules, removed, scheduled
+
+    def test_show_notification_calls_the_open_callback(self) -> None:
+        """Слушатель строки меню на сигнал повторного запуска вызывает тот же показ, что пункт «Открыть»."""
+        import launcher.macos_status as status
+        from launcher.runtime import SHOW_WINDOW_SIGNAL
+
+        recorded: dict[str, object] = {}
+        seen: list[str] = []
+
+        class _Center:
+            @staticmethod
+            def defaultCenter():
+                return _Center
+
+            @staticmethod
+            def addObserver_selector_name_object_(observer, selector, name, obj) -> None:
+                recorded["add"] = (observer, selector, name, obj)
+
+            @staticmethod
+            def removeObserver_(observer) -> None:
+                recorded["removed"] = observer
+
+        class _NSObject:
+            @classmethod
+            def alloc(cls):
+                return cls.__new__(cls)
+
+        def _objc_super(_cls, obj):
+            proxy = mock.Mock()
+            proxy.init.return_value = obj
+            return proxy
+
+        objc_mod = mock.Mock()
+        objc_mod.super = _objc_super
+        modules, _removed, _scheduled = self._patched_status_runtime(main_thread=True)
+        modules["objc"] = objc_mod
+        modules["Foundation"].NSObject = _NSObject
+        modules["Foundation"].NSDistributedNotificationCenter = _Center
+        saved = status._DELEGATE_CLS
+        status._DELEGATE_CLS = None
+        try:
+            with (
+                mock.patch.dict(sys.modules, modules),
+                mock.patch.object(status, "IS_MACOS", True),
+            ):
+                menu = status.MacStatusController(on_show=lambda: seen.append("open"))
+                self.assertTrue(menu.start())
+                observer, selector, name, obj = recorded["add"]
+                self.assertIs(observer, menu._delegate)
+                self.assertEqual(selector, "onShowRequested:")
+                self.assertEqual(name, SHOW_WINDOW_SIGNAL)
+                self.assertIsNone(obj)
+                menu._delegate.onShowRequested_(None)
+                self.assertEqual(seen, ["open"])
+                menu.stop()
+                self.assertIs(recorded["removed"], observer)
+        finally:
+            status._DELEGATE_CLS = saved
+
+    def test_delegate_class_is_created_once(self) -> None:
+        """Повторный start() и второй экземпляр не объявляют ObjC-класс заново."""
+        import launcher.macos_status as status
+
+        creations: list[str] = []
+
+        class _NSObject:
+            def __init_subclass__(cls, **kwargs) -> None:
+                super().__init_subclass__(**kwargs)
+                creations.append(cls.__name__)
+
+            @classmethod
+            def alloc(cls):
+                return cls.__new__(cls)
+
+        def _objc_super(_cls, obj):
+            proxy = mock.Mock()
+            proxy.init.return_value = obj
+            return proxy
+
+        objc_mod = mock.Mock()
+        objc_mod.super = _objc_super
+        modules, removed, scheduled = self._patched_status_runtime(main_thread=True)
+        modules["objc"] = objc_mod
+        modules["Foundation"].NSObject = _NSObject
+        saved = status._DELEGATE_CLS
+        status._DELEGATE_CLS = None
+        try:
+            with (
+                mock.patch.dict(sys.modules, modules),
+                mock.patch.object(status, "IS_MACOS", True),
+                mock.patch("launcher.macos_status.boot_log") as boot,
+            ):
+                first = status.MacStatusController()
+                self.assertTrue(first.start(), boot.call_args_list)
+                first_cls = type(first._delegate)
+                first.stop()
+                second = status.MacStatusController()
+                self.assertTrue(second.start(), boot.call_args_list)
+                self.assertIs(type(second._delegate), first_cls)
+                second.stop()
+                self.assertTrue(first.start(), boot.call_args_list)
+                self.assertIs(type(first._delegate), first_cls)
+                first.stop()
+        finally:
+            status._DELEGATE_CLS = saved
+        self.assertEqual(creations, ["StatusMenuDelegate"])
+        self.assertEqual(len(removed), 3)
+        self.assertEqual(scheduled, [])
+
+    def test_stop_on_main_thread_removes_item_directly(self) -> None:
+        import launcher.macos_status as status
+
+        item = object()
+        modules, removed, scheduled = self._patched_status_runtime(main_thread=True)
+        ctrl = status.MacStatusController()
+        ctrl._item = item
+        ctrl._delegate = object()
+        ctrl._active = True
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(status, "IS_MACOS", True):
+            ctrl.stop()
+        self.assertEqual(removed, [item])
+        self.assertEqual(scheduled, [])
+        self.assertIsNone(ctrl._item)
+        self.assertIsNone(ctrl._delegate)
+        self.assertFalse(ctrl.is_active)
+
+    def test_stop_off_main_thread_defers_removal(self) -> None:
+        """removeStatusItem_ с фонового потока не вызывается, только ставится в callAfter."""
+        import launcher.macos_status as status
+
+        item = object()
+        modules, removed, scheduled = self._patched_status_runtime(main_thread=False)
+        ctrl = status.MacStatusController()
+        ctrl._item = item
+        ctrl._active = True
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(status, "IS_MACOS", True):
+            ctrl.stop()
+            self.assertEqual(removed, [])
+            self.assertEqual(len(scheduled), 1)
+            self.assertIsNone(ctrl._item)
+            self.assertFalse(ctrl.is_active)
+            scheduled[0]()
+            self.assertEqual(removed, [item])
+            ctrl.stop()
+            self.assertEqual(len(scheduled), 1)
+
+    def test_stop_off_main_thread_does_not_fallback_to_direct_call(self) -> None:
+        import types
+
+        import launcher.macos_status as status
+
+        modules, removed, _scheduled = self._patched_status_runtime(
+            main_thread=False,
+            pyobjc_tools=types.ModuleType("PyObjCTools"),
+        )
+        ctrl = status.MacStatusController()
+        ctrl._item = object()
+        ctrl._active = True
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(status, "IS_MACOS", True),
+            mock.patch("launcher.macos_status.boot_log") as boot,
+        ):
+            ctrl.stop()
+        self.assertEqual(removed, [])
+        self.assertTrue(boot.called)
+        self.assertIn("иконку строки меню", boot.call_args.args[0])
+
+    def test_stop_failure_on_main_thread_is_logged(self) -> None:
+        import launcher.macos_status as status
+
+        modules, _removed, scheduled = self._patched_status_runtime(main_thread=True)
+
+        def _boom(_item: object) -> None:
+            raise AttributeError("status item")
+
+        modules["AppKit"].NSStatusBar.removeStatusItem_ = staticmethod(_boom)
+        ctrl = status.MacStatusController()
+        ctrl._item = object()
+        ctrl._active = True
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(status, "IS_MACOS", True),
+            mock.patch("launcher.macos_status.boot_log") as boot,
+        ):
+            ctrl.stop()
+        self.assertEqual(scheduled, [])
+        self.assertIn("AttributeError", boot.call_args.args[0])
+
+    def test_stop_outside_darwin_does_not_touch_appkit(self) -> None:
+        import launcher.macos_status as status
+
+        ctrl = status.MacStatusController()
+        ctrl._item = object()
+        ctrl._active = True
+        with (
+            mock.patch.object(status, "_remove_status_item") as remove,
+            mock.patch.object(status, "IS_MACOS", False),
+        ):
+            ctrl.stop()
+        remove.assert_not_called()
+        self.assertIsNone(ctrl._item)
+        self.assertFalse(ctrl.is_active)
+
+    def test_pyobjc_delegate_class_is_reused(self) -> None:
+        """В живом Objective-C runtime второй lookup не переобъявляет класс."""
+        import importlib.util
+        import os
+        import subprocess
+
+        if importlib.util.find_spec("objc") is None or importlib.util.find_spec("Foundation") is None:
+            self.skipTest("PyObjC недоступен")
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        script = """
+import os, sys
+sys.path.insert(0, os.environ["GTT_SRC"])
+from launcher.macos_status import _status_delegate_class
+first = _status_delegate_class()
+second = _status_delegate_class()
+if first is not second:
+    raise SystemExit("class was recreated")
+a = first.alloc().init()
+b = first.alloc().init()
+if a is None or b is None or a is b:
+    raise SystemExit("init failed")
+print("ok")
+"""
+        env = os.environ.copy()
+        env["GTT_SRC"] = src
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ok", proc.stdout)
+
+
+class BundleOpenTests(unittest.TestCase):
+    def test_app_bundle_is_revealed_in_finder_not_launched(self) -> None:
+        """«Открыть папку» для .app показывает бандл в Finder и не собирает `open <bundle>`."""
+        from launcher.runtime import open_argv_for_path, open_path_in_os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "Notes.app"
+            (bundle / "Contents").mkdir(parents=True)
+            (bundle / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            plain = root / "Hades"
+            plain.mkdir()
+            log_file = root / "session_debug.log"
+            log_file.write_text("log", encoding="utf-8")
+            bare = root / "PythonBundle"
+            (bare / "Contents").mkdir(parents=True)
+            (bare / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+
+            self.assertEqual(open_argv_for_path(bundle, "darwin"), ["open", "-R", str(bundle)])
+            self.assertEqual(open_argv_for_path(bare, "darwin"), ["open", "-R", str(bare)])
+            self.assertEqual(open_argv_for_path(plain, "darwin"), ["open", str(plain)])
+            self.assertEqual(open_argv_for_path(log_file, "darwin"), ["open", str(log_file)])
+            self.assertEqual(open_argv_for_path(plain, "linux"), ["xdg-open", str(plain)])
+
+            with mock.patch("launcher.runtime.IS_WINDOWS", False), mock.patch(
+                "launcher.runtime.IS_MACOS", True
+            ), mock.patch("launcher.runtime.subprocess.Popen") as popen:
+                open_path_in_os(bundle)
+            popen.assert_called_once_with(["open", "-R", str(bundle)])
+
+
+class _AutoHost:
+    """Минимальный хост цикла учёта запуска для автоостановки."""
+
+    def __init__(self) -> None:
+        self.games_dirty = True
+        self.debug_enabled = False
+        self.trackers: dict = {}
+        self._lock = threading.Lock()
+        self._lib = mock.Mock()
+        self._lib.list_games.return_value = []
+        self._lib.game_dir.return_value = Path(".")
+        self._last_running_procs: set[str] = set()
+        self._last_procs_ts = 0.0
+        self.auto_started = True
+        self.auto_seen_any_game = False
+        self.auto_start_ts = 0.0
+        self.logs: list[str] = []
+        self._on_history_changed = mock.Mock()
+
+    def _push_log(self, message: str) -> None:
+        self.logs.append(message)
+
+
+class LaunchedAutoStopTests(unittest.TestCase):
+    def test_auto_stop_rules_match_grace_and_timeout(self) -> None:
+        """90 с без игры, 3 с после закрытия, живой трекер и ручной режим."""
+        host = _AutoHost()
+        empty, stop = advance_auto_stop(host, now_m=89.9, running_slugs=set(), empty_since=0.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 0.0)
+        self.assertFalse(host.auto_seen_any_game)
+
+        empty, stop = advance_auto_stop(host, now_m=90.0, running_slugs=set(), empty_since=0.0)
+        self.assertTrue(stop)
+        self.assertTrue(any("90с" in line for line in host.logs))
+
+        host = _AutoHost()
+        host.auto_start_ts = 0.0
+        empty, stop = advance_auto_stop(host, now_m=100.0, running_slugs={"game"}, empty_since=0.0)
+        self.assertFalse(stop)
+        self.assertTrue(host.auto_seen_any_game)
+        self.assertEqual(empty, 0.0)
+
+        empty, stop = advance_auto_stop(host, now_m=100.0, running_slugs=set(), empty_since=0.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 100.0)
+        empty, stop = advance_auto_stop(host, now_m=102.9, running_slugs=set(), empty_since=empty)
+        self.assertFalse(stop)
+        empty, stop = advance_auto_stop(host, now_m=103.0, running_slugs=set(), empty_since=empty)
+        self.assertTrue(stop)
+        self.assertTrue(any("Все игры закрыты" in line for line in host.logs))
+        self.assertFalse(any("90с" in line for line in host.logs))
+
+        host = _AutoHost()
+        host.auto_seen_any_game = True
+        host.trackers["game"] = object()
+        empty, stop = advance_auto_stop(host, now_m=200.0, running_slugs=set(), empty_since=50.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 0.0)
+
+        host.auto_started = False
+        host.auto_seen_any_game = True
+        empty, stop = advance_auto_stop(host, now_m=500.0, running_slugs=set(), empty_since=10.0)
+        self.assertFalse(stop)
+        self.assertEqual(empty, 10.0)
+
+    def test_launched_loop_stops_after_game_closes(self) -> None:
+        """Автозапуск видит игру даже после 90 с и останавливается через 3 с после закрытия."""
+        host = _AutoHost()
+        meta = GameMeta(slug="game", title="Game", process_name="game")
+        prof = GameProfile(process_name="game")
+        host._lib.list_games.return_value = [(meta, prof)]
+        clock = {"t": 100.0}
+        script = [{"game"}, set(), set()]
+        sleeps = {"n": 0}
+        stop_evt = threading.Event()
+
+        class _FakeTracker:
+            def __init__(self, profile: GameProfile, **_kwargs: object) -> None:
+                self.profile = profile
+                self.debug = False
+                self.accumulator = mock.Mock()
+
+            async def step(self, **kwargs: object) -> GameState:
+                running = kwargs.get("running_procs")
+                names = set(self.profile.all_process_names())
+                if isinstance(running, (set, frozenset)) and names.intersection(running):
+                    return GameState.FOCUSED
+                return GameState.NOT_RUNNING
+
+            def finalize(self) -> None:
+                return None
+
+        def _mono() -> float:
+            return clock["t"]
+
+        def _names() -> set[str]:
+            if script:
+                return set(script.pop(0))
+            return set()
+
+        async def _sleep(_sec: float) -> None:
+            sleeps["n"] += 1
+            clock["t"] += 3.0
+            if sleeps["n"] > 4:
+                stop_evt.set()
+                raise AssertionError("автотрекинг не остановился после закрытия игры")
+
+        probe = mock.Mock()
+        probe.get_running_process_names.side_effect = _names
+        presence = mock.Mock(return_value="")
+        with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.GameTimeTracker", _FakeTracker
+        ), mock.patch("launcher.launched_time.current_presence", presence), mock.patch(
+            "launcher.launched_time.time.monotonic", _mono
+        ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
+            asyncio.run(run_launched_time_loop(host, stop_evt))
+
+        self.assertGreaterEqual(presence.call_count, 1)
+        for call in presence.call_args_list:
+            self.assertEqual(call.kwargs["stick_deadzone"], prof.gamepad_stick_deadzone)
+            self.assertEqual(call.kwargs["trigger_deadzone"], prof.gamepad_trigger_deadzone)
+
+        self.assertEqual(sleeps["n"], 2)
+        self.assertTrue(host.auto_seen_any_game)
+        self.assertTrue(any("Все игры закрыты" in line for line in host.logs))
+        self.assertFalse(any("90с" in line for line in host.logs))
+        self.assertEqual(host.trackers, {})
+
+    def test_launched_loop_stops_when_game_never_appears(self) -> None:
+        """Автозапуск без процесса завершается на 90-й секунде, не дожидаясь ручной остановки."""
+        host = _AutoHost()
+        stop_evt = threading.Event()
+
+        async def _sleep(_sec: float) -> None:
+            stop_evt.set()
+            raise AssertionError("цикл ушёл в сон вместо остановки по таймауту")
+
+        probe = mock.Mock()
+        probe.get_running_process_names.return_value = set()
+        with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.time.monotonic", return_value=90.0
+        ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
+            asyncio.run(run_launched_time_loop(host, stop_evt))
+
+        self.assertFalse(stop_evt.is_set())
+        self.assertTrue(any("90с" in line for line in host.logs))
+
+    def test_manual_launched_loop_does_not_stop_itself(self) -> None:
+        """Ручной учёт не смотрит ни на 90 с ожидания, ни на пустой список процессов."""
+        host = _AutoHost()
+        host.auto_started = False
+        stop_evt = threading.Event()
+        sleeps = {"n": 0}
+
+        async def _sleep(_sec: float) -> None:
+            sleeps["n"] += 1
+            stop_evt.set()
+
+        probe = mock.Mock()
+        probe.get_running_process_names.return_value = set()
+        with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.time.monotonic", return_value=500.0
+        ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
+            asyncio.run(run_launched_time_loop(host, stop_evt))
+
+        self.assertEqual(sleeps["n"], 1)
+        self.assertEqual(host.logs, [])
+        self.assertFalse(host.auto_seen_any_game)
+
+    def test_main_does_not_start_tracking_on_boot(self) -> None:
+        """Окно на macOS не включает учёт само: только вручную или из запуска игры."""
+        tree = ast.parse(Path("src/launcher/main.py").read_text(encoding="utf-8"))
+        main_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = [
+            node.func.attr
+            for node in ast.walk(main_fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "start_tracking"
+        ]
+        self.assertEqual(calls, [])
+
+
+class ClipboardCopyTests(unittest.TestCase):
+    """Копирование мастер-промпта на macOS идёт в системный буфер, не только в WKWebView."""
+
+    def test_darwin_writes_general_pasteboard(self) -> None:
+        import types
+
+        from launcher import api_helpers
+
+        recorded: dict = {}
+
+        class _Pasteboard:
+            @staticmethod
+            def generalPasteboard():
+                return _Pasteboard()
+
+            def clearContents(self) -> None:
+                recorded["cleared"] = True
+
+            def writeObjects_(self, objects) -> bool:
+                recorded["objects"] = list(objects)
+                return True
+
+        class _NSString:
+            @staticmethod
+            def stringWithString_(text: str) -> str:
+                return text
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSPasteboard = _Pasteboard
+        foundation = types.ModuleType("Foundation")
+        foundation.NSString = _NSString
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": appkit, "Foundation": foundation}
+        ):
+            self.assertTrue(api_helpers.copy_text_to_clipboard("привет"))
+        self.assertTrue(recorded["cleared"])
+        self.assertEqual(recorded["objects"], ["привет"])
+
+    def test_darwin_pbcopy_when_appkit_missing(self) -> None:
+        import subprocess
+
+        from launcher import api_helpers
+
+        calls: dict = {}
+
+        def _run(cmd, input=None, **kwargs):
+            calls["cmd"] = list(cmd)
+            calls["input"] = input
+            calls["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": None}
+        ), mock.patch("launcher.api_helpers.boot_log"), mock.patch("subprocess.run", _run):
+            self.assertTrue(api_helpers.copy_text_to_clipboard("ёжик"))
+        self.assertEqual(calls["cmd"], ["/usr/bin/pbcopy"])
+        self.assertEqual(calls["input"], "ёжик".encode("utf-8"))
+        self.assertNotIn("shell", calls["kwargs"])
+
+    def test_darwin_pbcopy_after_pasteboard_error(self) -> None:
+        import subprocess
+        import types
+
+        from launcher import api_helpers
+
+        calls: dict = {}
+
+        class _Pasteboard:
+            @staticmethod
+            def generalPasteboard():
+                raise RuntimeError("pasteboard")
+
+        class _NSString:
+            @staticmethod
+            def stringWithString_(text: str) -> str:
+                return text
+
+        def _run(cmd, input=None, **_kwargs):
+            calls["input"] = input
+            return subprocess.CompletedProcess(cmd, 0)
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSPasteboard = _Pasteboard
+        foundation = types.ModuleType("Foundation")
+        foundation.NSString = _NSString
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": appkit, "Foundation": foundation}
+        ), mock.patch("launcher.api_helpers.boot_log"), mock.patch("subprocess.run", _run):
+            self.assertTrue(api_helpers.copy_text_to_clipboard("промпт"))
+        self.assertEqual(calls["input"], "промпт".encode("utf-8"))
+
+    def test_pbcopy_nonzero_returns_false(self) -> None:
+        import subprocess
+
+        from launcher import api_helpers
+
+        def _run(cmd, input=None, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 1)
+
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": None}
+        ), mock.patch("launcher.api_helpers.boot_log"), mock.patch("subprocess.run", _run):
+            self.assertFalse(api_helpers.copy_text_to_clipboard("x"))
+
+    def test_other_platform_leaves_clipboard_alone(self) -> None:
+        from launcher import api_helpers
+
+        with mock.patch.object(api_helpers, "IS_MACOS", False), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch("subprocess.run") as run:
+            self.assertFalse(api_helpers.copy_text_to_clipboard("x"))
+        run.assert_not_called()
+
+    def test_windows_keeps_unicode_clipboard_path(self) -> None:
+        from launcher import api_helpers
+
+        with mock.patch.object(api_helpers, "IS_WINDOWS", True), mock.patch.object(
+            api_helpers, "IS_MACOS", False
+        ), mock.patch.object(
+            api_helpers, "_copy_text_to_windows_clipboard", return_value=True
+        ) as win, mock.patch("subprocess.run") as run:
+            self.assertTrue(api_helpers.copy_text_to_clipboard(None))
+        win.assert_called_once_with("")
+        run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
