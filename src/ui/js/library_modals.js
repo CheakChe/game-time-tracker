@@ -5,7 +5,7 @@
  */
 
 import { callApi, hasApiMethod, isApiReady } from "./api.js";
-import { esc, fmtDur, isSafeUiUrl, manualAddCopy, storeLabel } from "./utils.js";
+import { esc, fmtDur, isSafeUiUrl, storeLabel } from "./utils.js";
 import { APP_HOOKS, NET_SOURCE_META, STATE, gameBySlug } from "./state.js";
 import {
   closeModal,
@@ -277,13 +277,12 @@ function _renderNetRaKeyStatus(pol) {
   const unreadable = !!pol.ra_api_key_unreadable;
   const protectedKey = !!pol.ra_api_key_protected;
   const dpapiAvail = !!pol.dpapi_available;
-  const secretStore = "Windows DPAPI";
 
   if (hasKey) {
     if (raInp) raInp.placeholder = "Ключ сохранён — оставьте пустым, чтобы не менять";
     if (stEl) {
       stEl.textContent = protectedKey
-        ? `✓ Ключ сохранён и защищён через ${secretStore}. Оставьте поле пустым, чтобы не менять.`
+        ? "✓ Ключ сохранён и защищён через Windows DPAPI. Оставьте поле пустым, чтобы не менять."
         : "✓ Ключ сохранён. Оставьте поле пустым, чтобы не менять.";
     }
     setHidden(clrBtn, false);
@@ -297,7 +296,7 @@ function _renderNetRaKeyStatus(pol) {
     if (raInp) raInp.placeholder = "Вставьте ключ с retroachievements.org/settings";
     if (stEl) {
       stEl.textContent = dpapiAvail
-        ? `Ключ не задан. При сохранении будет зашифрован через ${secretStore}.`
+        ? "Ключ не задан. При сохранении будет зашифрован через Windows DPAPI."
         : "Ключ не задан.";
     }
     setHidden(clrBtn, true);
@@ -378,17 +377,8 @@ async function saveNetPolicyModal() {
 
 /* Manual Add Game Modal */
 function openAddManualModal() {
-  const copy = manualAddCopy(STATE.platform);
-  const exeLabel = document.getElementById("manExeLabel");
-  const exeHint = document.getElementById("manExeHint");
-  const procLabel = document.getElementById("manProcLabel");
   const exePath = document.getElementById("manExePath");
   const proc = document.getElementById("manProc");
-  if (exeLabel) exeLabel.textContent = copy.exeLabel;
-  if (exeHint) exeHint.textContent = copy.exeHint;
-  if (procLabel) procLabel.textContent = copy.procLabel;
-  if (exePath) exePath.placeholder = copy.exePlaceholder;
-  if (proc) proc.placeholder = copy.procPlaceholder;
   document.getElementById("manTitle").value = "";
   if (exePath) exePath.value = "";
   if (proc) proc.value = "";
@@ -461,7 +451,7 @@ async function confirmAddManual() {
   const proc = document.getElementById("manProc").value.trim();
   const args = document.getElementById("manArgs").value.trim();
   const fetchCover = document.getElementById("manFetchCover").checked;
-  if (!title && !proc) { showToast(manualAddCopy(STATE.platform).needNameToast); return; }
+  if (!title && !proc) { showToast("Укажите название или .exe"); return; }
   closeModal("manualModal");
   const chosen = (fetchCover && _manSelectedCandIdx >= 0 && _manCandidates[_manSelectedCandIdx])
     ? _manCandidates[_manSelectedCandIdx]

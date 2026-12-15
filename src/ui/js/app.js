@@ -5,7 +5,7 @@
  */
 
 import { callApi, isApiReady } from "./api.js";
-import { esc, fmtDur, manualAddCopy, storeLabel, trackingToggleState } from "./utils.js";
+import { esc, fmtDur, storeLabel, trackingToggleState } from "./utils.js";
 import {
   ACH_UI,
   LAUNCHING_SLUGS,
@@ -199,7 +199,7 @@ async function renderMain() {
         title: "Добро пожаловать в Game Time Tracker",
         subtitle: "Просканируйте установленные игры из Steam, Epic, GOG, Minecraft и Horizon или добавьте игру вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.",
         actionHtml: `<button class="btn btn-primary" data-action="scan-open">Сканировать игры</button>
-          <button class="btn" data-action="manual-open">${manualAddCopy(STATE.platform).emptyButton}</button>`,
+          <button class="btn" data-action="manual-open">+ Добавить .exe вручную</button>`,
       });
     } else {
       main.innerHTML = renderEmptyState({

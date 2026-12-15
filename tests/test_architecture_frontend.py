@@ -244,6 +244,30 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
                     unknown.append(f"{p.name}: неизвестный атрибут {attr}")
         self.assertEqual(unknown, [], "Неподдерживаемые data-dyn-* атрибуты:\n" + "\n".join(unknown))
 
+    def test_canonical_windows_copy_is_static_html(self):
+        """Подписи Windows заданы в index.html и не перезаписываются из JS при открытии модалок."""
+        html = (UI_DIR / "index.html").read_text(encoding="utf-8")
+        for phrase in (
+            "Системный трей и запуск Windows",
+            "Запускать автоматически при входе в Windows (HKCU Run)",
+            "Исполняемый файл (.exe)",
+            "C:\\Games\\...\\Game.exe",
+            "Имя процесса для трекера (.exe)",
+        ):
+            self.assertIn(phrase, html)
+        js = "\n".join(
+            _strip_js_comments(p.read_text(encoding="utf-8"))
+            for p in UI_JS_DIR.glob("*.js")
+        )
+        for marker in (
+            "manualAddCopy",
+            "_applyPlatformSettingsCopy",
+            "appSettingsPlatformTitle",
+            "manExeLabel",
+            'secretStore',
+        ):
+            self.assertNotIn(marker, js)
+
     def test_frontend_js_unit_helpers_via_node(self):
         """Юнит-проверка ключевых JS-хелперов (utils.js, state.js, applyDynamicStyles) через Node.js."""
         from pathlib import Path
@@ -258,7 +282,7 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             runner = Path(td) / "run_tests.mjs"
             runner.write_text(
                 """import assert from "node:assert/strict";
-import { esc, fmtDur, fmtBytes, manualAddCopy, trackingToggleState } from "./js/utils.js";
+import { esc, fmtDur, fmtBytes, trackingToggleState } from "./js/utils.js";
 import { ANALYTICS_CACHE, STATE, gameBySlug, invalidateAnalyticsCache } from "./js/state.js";
 globalThis.window = { addEventListener() {} };
 const { applyDynamicStyles, buildGameContextMenuHtml, renderEmptyState, renderErrorBanner, setHidden, withBusyButton } = await import("./js/ui_primitives.js");
@@ -279,10 +303,6 @@ const blocked = trackingToggleState({ os: "linux", live_tracking: false, launche
 assert.equal(blocked.canTrack, false);
 assert.equal(blocked.label, "Запустить трекинг");
 assert.equal(trackingToggleState(null, false, false).label, "Запустить трекинг");
-assert.equal(manualAddCopy({ os: "macos" }).emptyButton, "+ Добавить .exe вручную");
-assert.equal(manualAddCopy({ os: "macos" }).needNameToast, "Укажите название или .exe");
-assert.equal(manualAddCopy({ os: "windows" }).needNameToast, "Укажите название или .exe");
-assert.equal(manualAddCopy({ os: "macos" }).exeLabel, manualAddCopy({ os: "windows" }).exeLabel);
 assert.equal(STATE.platform.menu_bar, false);
 assert.equal(STATE.platform.login_item, false);
 assert.equal(STATE.platform.keychain, false);

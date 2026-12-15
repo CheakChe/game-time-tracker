@@ -224,18 +224,6 @@ function trackingToggleState(platform, running, autoStarted) {
   return { fullTrack, canTrack, label: "Запустить трекинг", title: "" };
 }
 
-function manualAddCopy(_platform) {
-  return {
-    emptyButton: "+ Добавить .exe вручную",
-    needNameToast: "Укажите название или .exe",
-    exeLabel: "Исполняемый файл (.exe)",
-    exePlaceholder: "C:\\Games\\...\\Game.exe",
-    exeHint: "Укажите путь к .exe — по нему автоматически определятся размер, дата обновления и версия игры.",
-    procLabel: "Имя процесса для трекера (.exe)",
-    procPlaceholder: "Game.exe",
-  };
-}
-
 function debounce(fn, waitMs = 200) {
   let timer = null;
   return (...args) => {
@@ -247,7 +235,6 @@ function debounce(fn, waitMs = 200) {
 export {
   debounce,
   esc,
-  manualAddCopy,
   fmtBytes,
   fmtDur,
   fmtReleaseDate,

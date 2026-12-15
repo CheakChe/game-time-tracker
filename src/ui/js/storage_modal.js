@@ -187,21 +187,7 @@ async function runImportAppSettingsJson(btnEl = null) {
   });
 }
 
-function _applyPlatformSettingsCopy() {
-  const title = document.getElementById("appSettingsPlatformTitle");
-  const closeText = document.getElementById("appSettingCloseToTrayText");
-  const startText = document.getElementById("appSettingStartMinText");
-  const autoText = document.getElementById("appSettingAutostartText");
-  if (title) title.textContent = "Системный трей и запуск Windows";
-  if (closeText) {
-    closeText.textContent = "Сворачивать в системный трей при закрытии окна (трекер продолжит работу в фоне)";
-  }
-  if (startText) startText.textContent = "Запускать свёрнутым в трей при автозапуске Windows";
-  if (autoText) autoText.textContent = "Запускать автоматически при входе в Windows (HKCU Run)";
-}
-
 async function refreshAppSettingsModal() {
-  _applyPlatformSettingsCopy();
   if (!isApiReady()) return;
   const res = await callApi("get_app_settings", [], { silent: true });
   if (!res || !res.ok || !res.settings) return;
