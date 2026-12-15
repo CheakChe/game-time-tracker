@@ -40,6 +40,73 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertTrue(_is_real_state("FOCUSED", "horizon-launcher", {}, {}, {}))
         self.assertTrue(_is_real_state("GAMEPLAY", "horizon-launcher", {}, {}, {}))
 
+    def test_gamepad_holds_gameplay_until_idle_timeout(self) -> None:
+        """Игра с контроллера не становится AFK, пока стик или кнопка живы короче idle_timeout."""
+        import launcher.macos_presence as presence
+
+        presence._reset_gamepad_idle()
+        clock = {"now": 1000.0}
+        samples = [[(1, 0, 0, 0, 0, 0, 0)]]
+
+        def _mono() -> float:
+            return clock["now"]
+
+        try:
+            with mock.patch("launcher.macos_presence.time.monotonic", _mono), mock.patch.object(
+                presence, "idle_seconds", return_value=90.0
+            ), mock.patch.object(presence, "_connected_gamepad_samples", side_effect=lambda: list(samples[0])):
+                idle = presence._session_idle_seconds(7849, 30)
+                self.assertEqual(presence.describe_presence(["hades"], {"hades"}, 30, "hades", idle), "front")
+
+                samples[0] = [(0, 0, 0, 100, 0, 0, 0)]
+                clock["now"] = 1020.0
+                idle = presence._session_idle_seconds(7849, 30)
+                self.assertEqual(presence.describe_presence(["hades"], {"hades"}, 30, "hades", idle), "front")
+
+                clock["now"] = 1040.0
+                idle = presence._session_idle_seconds(7849, 30)
+                self.assertEqual(presence.describe_presence(["hades"], {"hades"}, 30, "hades", idle), "idle")
+
+                presence._reset_gamepad_idle()
+                samples[0] = [(0, 0, 0, 15000, 0, 0, 0)]
+                idle = presence._session_idle_seconds(20000, 30)
+                self.assertEqual(idle, 90.0)
+                idle = presence._session_idle_seconds(1000, 30)
+                self.assertEqual(presence.describe_presence(["hades"], {"hades"}, 30, "hades", idle), "front")
+
+            with mock.patch.object(presence.sys, "platform", "darwin"), mock.patch.object(
+                presence, "_frontmost_application", return_value=("hades", 7)
+            ), mock.patch.object(presence, "_frontmost_runtime_markers", return_value=set()), mock.patch.object(
+                presence, "_session_idle_seconds", return_value=1.0
+            ) as session_idle:
+                mark = presence.current_presence(
+                    ["hades"], {"hades"}, 30, stick_deadzone=111, trigger_deadzone=9
+                )
+            self.assertEqual(mark, "front")
+            session_idle.assert_called_once_with(111, 9)
+        finally:
+            presence._reset_gamepad_idle()
+
+    def test_hid_controls_match_xinput_deadzone(self) -> None:
+        """Ось HID в центре — покой, край и кнопка — тот же порог, что у XInput."""
+        from launcher.macos_presence import _connected_gamepad_samples, _xinput_sample_from_controls
+        from tracker.system_probe import is_gamepad_active_sample
+
+        center = _xinput_sample_from_controls((
+            (1, 0x30, 128, 0, 255),
+            (1, 0x31, 128, 0, 255),
+            (1, 0x32, 0, 0, 255),
+            (1, 0x39, 8, 0, 8),
+        ))
+        self.assertFalse(is_gamepad_active_sample(*center, 7849, 30))
+        held = _xinput_sample_from_controls(((1, 0x30, 255, 0, 255),))
+        self.assertTrue(is_gamepad_active_sample(*held, 7849, 30))
+        pressed = _xinput_sample_from_controls(((9, 1, 1, 0, 1),))
+        self.assertEqual(pressed[0], 1)
+        self.assertTrue(is_gamepad_active_sample(*pressed, 7849, 30))
+        self.assertEqual(_xinput_sample_from_controls(((1, 0x39, 0, 0, 8),))[0], 1)
+        self.assertIsInstance(_connected_gamepad_samples(), list)
+
     def test_java_front_uses_only_that_process_jar(self) -> None:
         """Minecraft в фокусе, если jar есть в cmdline передней java, а не любой java в системе."""
         from launcher.macos_presence import _frontmost_runtime_markers, describe_presence
@@ -880,6 +947,193 @@ class KeychainSecretTests(unittest.TestCase):
             keychain_store._SECURITY_OK = None
             INTEGRATION_HEALTH.clear()
 
+    def test_config_write_failure_after_keychain_store_is_not_success(self) -> None:
+        """Связка не должна пережить сбой app_config.json, а API не закрывает сохранение успехом."""
+        import json
+        import types
+
+        import launcher.config as l_cfg
+        import library.secrets as sec
+        from launcher.api_system import SystemApiMixin
+        from library.network import INTEGRATION_HEALTH, get_network_policy, get_ra_api_key, set_network_policy
+
+        calls: list[tuple[str, bytes]] = []
+
+        def _security(update_status: int, add_status: int = 0) -> types.ModuleType:
+            security = types.ModuleType("Security")
+            security.kSecClass = "class"
+            security.kSecClassGenericPassword = "generic"
+            security.kSecAttrService = "service"
+            security.kSecAttrAccount = "account"
+            security.kSecValueData = "value"
+
+            def _update(_query, attrs):
+                calls.append(("update", bytes(attrs["value"])))
+                return update_status
+
+            def _add(attrs, _result):
+                calls.append(("add", bytes(attrs["value"])))
+                return add_status
+
+            def _delete(_query):
+                calls.append(("delete", b""))
+                return 0
+
+            security.SecItemUpdate = _update
+            security.SecItemAdd = _add
+            security.SecItemDelete = _delete
+            return security
+
+        class _Host:
+            def __init__(self, path: Path) -> None:
+                self._path = path
+
+            def _reject_if_maintenance(self):
+                return None
+
+            @property
+            def _config_path(self) -> Path:
+                return self._path
+
+        def _boom(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        previous_security = sys.modules.get("Security")
+        previous_policy = get_network_policy()
+        sec.reset_secret_backend()
+        sec.disable_keychain_backend()
+        try:
+            sec.enable_keychain_backend()
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "app_config.json"
+                original = json.dumps({"network": {"offline_mode": False}}, ensure_ascii=False)
+                cfg_path.write_text(original, encoding="utf-8")
+                set_network_policy(offline_mode=False, ra_api_key="")
+                sys.modules["Security"] = _security(-25300)
+                with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
+                    "library.secrets.keychain_available", return_value=True
+                ), mock.patch("launcher.config.write_config_atomic", side_effect=_boom):
+                    with self.assertRaises(OSError):
+                        l_cfg.save_network_policy(
+                            {"offline_mode": True, "ra_api_key": "new-secret"},
+                            config_path=cfg_path,
+                        )
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), original)
+                    self.assertEqual(get_ra_api_key(), "")
+                    self.assertFalse(get_network_policy()["offline_mode"])
+                    self.assertEqual([name for name, _payload in calls], ["update", "add", "delete"])
+                    self.assertNotIn(b"new-secret", cfg_path.read_bytes())
+
+                    calls.clear()
+                    res = SystemApiMixin.set_network_policy(
+                        _Host(cfg_path),
+                        {"offline_mode": True, "ra_api_key": "new-secret"},
+                    )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res.get("code"), "config_write_failed")
+                self.assertNotIn("new-secret", res.get("message") or "")
+                self.assertEqual(cfg_path.read_text(encoding="utf-8"), original)
+                self.assertEqual(get_ra_api_key(), "")
+
+                held = json.dumps(
+                    {"network": {"offline_mode": False, "ra_api_key": "keychain:ra_api_key"}},
+                    ensure_ascii=False,
+                )
+                cfg_path.write_text(held, encoding="utf-8")
+                set_network_policy(offline_mode=False, ra_api_key="old-secret")
+                calls.clear()
+                sys.modules["Security"] = _security(0)
+                with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
+                    "library.secrets.keychain_available", return_value=True
+                ), mock.patch("launcher.config.write_config_atomic", side_effect=_boom):
+                    with self.assertRaises(OSError):
+                        l_cfg.save_network_policy(
+                            {"offline_mode": True, "ra_api_key": "new-secret"},
+                            config_path=cfg_path,
+                        )
+                    self.assertEqual([item[0] for item in calls], ["update", "update"])
+                    self.assertEqual(calls[0][1], b"new-secret")
+                    self.assertEqual(calls[1][1], b"old-secret")
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
+                    self.assertEqual(get_ra_api_key(), "old-secret")
+                    self.assertFalse(get_network_policy()["offline_mode"])
+
+                    calls.clear()
+                    with self.assertRaises(OSError):
+                        l_cfg.save_network_policy({"offline_mode": True}, config_path=cfg_path)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
+                    self.assertEqual(get_ra_api_key(), "old-secret")
+                    self.assertFalse(get_network_policy()["offline_mode"])
+
+            sec.set_secret_backend(lambda raw: b"B" + raw, lambda raw: raw[1:])
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "app_config.json"
+                original = json.dumps(
+                    {"network": {"offline_mode": False, "enabled_sources": {"steam": True}}},
+                    ensure_ascii=False,
+                )
+                cfg_path.write_text(original, encoding="utf-8")
+                set_network_policy(offline_mode=False, enabled_sources={"steam": True}, ra_api_key="old-secret")
+                with mock.patch("launcher.config.write_config_atomic", side_effect=_boom):
+                    with self.assertRaises(OSError):
+                        l_cfg.save_network_policy(
+                            {"offline_mode": True, "enabled_sources": {"steam": False}},
+                            config_path=cfg_path,
+                        )
+                self.assertEqual(cfg_path.read_text(encoding="utf-8"), original)
+                self.assertFalse(get_network_policy()["offline_mode"])
+                self.assertEqual(get_ra_api_key(), "old-secret")
+                self.assertNotIn(b"dpapi:", cfg_path.read_bytes())
+        finally:
+            if previous_security is None:
+                sys.modules.pop("Security", None)
+            else:
+                sys.modules["Security"] = previous_security
+            sec.disable_keychain_backend()
+            sec.reset_secret_backend()
+            set_network_policy(
+                offline_mode=previous_policy.get("offline_mode"),
+                enabled_sources=previous_policy.get("enabled_sources"),
+                ra_api_key=previous_policy.get("ra_api_key", ""),
+            )
+            l_cfg._set_secret_status(protected=False, unreadable=False)
+            import library.keychain_store as keychain_store
+
+            keychain_store._SECURITY_OK = None
+            INTEGRATION_HEALTH.clear()
+
+
+class BundleOpenTests(unittest.TestCase):
+    def test_app_bundle_is_revealed_in_finder_not_launched(self) -> None:
+        """«Открыть папку» для .app показывает бандл в Finder и не собирает `open <bundle>`."""
+        from launcher.runtime import open_argv_for_path, open_path_in_os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "Notes.app"
+            (bundle / "Contents").mkdir(parents=True)
+            (bundle / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            plain = root / "Hades"
+            plain.mkdir()
+            log_file = root / "session_debug.log"
+            log_file.write_text("log", encoding="utf-8")
+            bare = root / "PythonBundle"
+            (bare / "Contents").mkdir(parents=True)
+            (bare / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+
+            self.assertEqual(open_argv_for_path(bundle, "darwin"), ["open", "-R", str(bundle)])
+            self.assertEqual(open_argv_for_path(bare, "darwin"), ["open", "-R", str(bare)])
+            self.assertEqual(open_argv_for_path(plain, "darwin"), ["open", str(plain)])
+            self.assertEqual(open_argv_for_path(log_file, "darwin"), ["open", str(log_file)])
+            self.assertEqual(open_argv_for_path(plain, "linux"), ["xdg-open", str(plain)])
+
+            with mock.patch("launcher.runtime.IS_WINDOWS", False), mock.patch(
+                "launcher.runtime.sys.platform", "darwin"
+            ), mock.patch("launcher.runtime.subprocess.Popen") as popen:
+                open_path_in_os(bundle)
+            popen.assert_called_once_with(["open", "-R", str(bundle)])
+
 
 class ProcessResolveTests(unittest.TestCase):
     """Живой статус, учёт запуска и «Закрыть игру» видят один и тот же процесс."""
@@ -1265,12 +1519,18 @@ class LaunchedAutoStopTests(unittest.TestCase):
 
         probe = mock.Mock()
         probe.get_running_process_names.side_effect = _names
+        presence = mock.Mock(return_value="")
         with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
             "launcher.launched_time.GameTimeTracker", _FakeTracker
-        ), mock.patch("launcher.launched_time.current_presence", return_value=""), mock.patch(
+        ), mock.patch("launcher.launched_time.current_presence", presence), mock.patch(
             "launcher.launched_time.time.monotonic", _mono
         ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
             asyncio.run(run_launched_time_loop(host, stop_evt))
+
+        self.assertGreaterEqual(presence.call_count, 1)
+        for call in presence.call_args_list:
+            self.assertEqual(call.kwargs["stick_deadzone"], prof.gamepad_stick_deadzone)
+            self.assertEqual(call.kwargs["trigger_deadzone"], prof.gamepad_trigger_deadzone)
 
         self.assertEqual(sleeps["n"], 2)
         self.assertTrue(host.auto_seen_any_game)

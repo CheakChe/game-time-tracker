@@ -13,7 +13,8 @@ import base64
 import binascii
 import ctypes
 import threading
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple
 
 from tracker.platform_gate import SUPPORTS_DPAPI
 
@@ -37,6 +38,8 @@ __all__ = [
     "protect_config_secrets",
     "unprotect_config_secrets",
     "forget_config_secret",
+    "secret_store_transaction",
+    "secret_transaction_set_disk",
 ]
 
 DPAPI_PREFIX: str = "dpapi:"
@@ -211,6 +214,9 @@ class _KeychainBackend:
     def protect(self, plaintext: str, *, account: str) -> str:
         name = account.strip() or "secret"
         store_secret(name, plaintext)
+        # Откат живёт в secret_store_transaction: ссылка keychain: попадает в JSON
+        # только вместе с атомарной записью. Без транзакции запись в связку — сама цель.
+        note_keychain_write(name)
         return f"{KEYCHAIN_PREFIX}{name}"
 
     def unprotect(self, stored: str) -> str:
@@ -306,6 +312,79 @@ def is_protected_secret(value: Any) -> bool:
         return False
     clean = value.strip()
     return clean.startswith(DPAPI_PREFIX) or clean.startswith(KEYCHAIN_PREFIX)
+
+
+class _SecretTx:
+    """Одна попытка записать секреты вместе с app_config.json."""
+
+    def __init__(self, previous_plain: Dict[str, str]) -> None:
+        self.previous = {str(key): str(value or "") for key, value in previous_plain.items()}
+        self.disk_has_ref: Dict[str, bool] = {}
+        self.touched: List[str] = []
+
+
+_secret_tx_state = threading.local()
+
+
+def note_keychain_write(account: str) -> None:
+    """Помечает учётную запись, которую нужно откатить, если JSON так и не записался."""
+    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
+    if not stack:
+        return
+    name = str(account or "").strip()
+    if name and name not in stack[-1].touched:
+        stack[-1].touched.append(name)
+
+
+def secret_transaction_set_disk(disk_has_ref: Dict[str, bool]) -> None:
+    """Запоминает, была ли на диске ссылка `keychain:` или блоб `dpapi:` до этой записи."""
+    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
+    if not stack:
+        return
+    stack[-1].disk_has_ref = {str(key): bool(value) for key, value in disk_has_ref.items()}
+
+
+def _rollback_secret_tx(frame: _SecretTx) -> None:
+    """Возвращает связку к тому, что уже лежит в JSON.
+
+    Новая запись без ссылки в файле удаляется. Если ссылка уже была, в связку
+    возвращается прежний открытый текст. Ошибка отката не подменяет исходный сбой записи.
+    """
+    for name in reversed(frame.touched):
+        old = str(frame.previous.get(name) or "").strip()
+        has_ref = bool(frame.disk_has_ref.get(name))
+        try:
+            if has_ref and old and not is_protected_secret(old):
+                store_secret(name, old)
+            elif not has_ref:
+                delete_secret(name)
+        except (OSError, ValueError):
+            INTEGRATION_HEALTH.record_error(
+                "secrets_dpapi",
+                "protect",
+                "Не удалось откатить секрет в связке ключей после сбоя записи настроек",
+            )
+
+
+@contextmanager
+def secret_store_transaction(previous_plain: Dict[str, str]) -> Iterator[None]:
+    """Держит запись в связку до конца атомарной записи JSON.
+
+    Успех снимает откат. Любое исключение возвращает связку назад и пробрасывается дальше.
+    """
+    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
+    if stack is None:
+        stack = []
+        _secret_tx_state.stack = stack
+    frame = _SecretTx(previous_plain)
+    stack.append(frame)
+    try:
+        yield
+    except BaseException:
+        _rollback_secret_tx(frame)
+        raise
+    finally:
+        stack.pop()
 
 
 def protect_secret(plaintext: str, *, account: str = "") -> Tuple[str, bool]:

@@ -145,6 +145,11 @@ class SystemApiMixin:
                 "Не удалось защитить ключ. Файл настроек не изменён.",
                 code="secret_protect_failed",
             )
+        except (OSError, TypeError, ValueError):
+            return api_err(
+                "Не удалось записать настройки сети. Файл не изменён.",
+                code="config_write_failed",
+            )
         public_pol = get_public_network_policy()
         if public_pol.get("offline_mode"):
             msg = "Включён офлайн-режим: внешние запросы отключены."

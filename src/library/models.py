@@ -206,7 +206,7 @@ FORBIDDEN_POSIX_SCRIPT_EXTS = frozenset({
 _WINDOWS_SCRIPT_EXTS = frozenset({
     ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".pif", ".lnk",
 })
-_POSIX_BINARY_SUFFIXES = (".exe", ".com", ".bin", ".appimage")
+_POSIX_BINARY_SUFFIXES = (".exe", ".com", ".bin", ".appimage", ".app")
 # python3.12, perl5.34, ruby3.2 — те же интерпретаторы с суффиксом версии.
 _POSIX_VERSIONED_INTERPRETER_RE = re.compile(
     r"^(?:python[23]?(?:\.\d+)+|perl\d+(?:\.\d+)*|ruby\d+(?:\.\d+)*)$"
@@ -218,12 +218,21 @@ def _is_unc_or_control_path(raw_path: str) -> bool:
 
 
 def _posix_interpreter_basename(basename: str) -> str:
-    """Имя файла без безопасного бинарного суффикса, чтобы python3.exe не обходил запрет python3."""
+    """Имя без бинарных суффиксов: ``python3.exe`` и ``Python.app`` не обходят запрет ``python``.
+
+    Суффиксы снимаются по кругу, поэтому ``python.exe.app`` тоже схлопывается в ``python``.
+    ``Hades.app`` становится ``hades`` и в запретный список не попадает.
+    """
     name = basename.lower()
-    for ext in _POSIX_BINARY_SUFFIXES:
-        if name.endswith(ext) and len(name) > len(ext):
-            return name[: -len(ext)]
-    return name
+    while True:
+        stripped = False
+        for ext in _POSIX_BINARY_SUFFIXES:
+            if name.endswith(ext) and len(name) > len(ext):
+                name = name[: -len(ext)]
+                stripped = True
+                break
+        if not stripped:
+            return name
 
 
 def is_safe_local_executable_path(exe_path: str) -> bool:
@@ -234,7 +243,8 @@ def is_safe_local_executable_path(exe_path: str) -> bool:
     (``sh``, ``python3``, ``osascript``, ``open`` и остальные из ``FORBIDDEN_POSIX_EXECUTABLES``,
     включая версии вроде ``python3.12``) и расширения скриптов
     (``.command``, ``.scpt``, ``.sh``, ``.py`` и остальные из ``FORBIDDEN_POSIX_SCRIPT_EXTS``).
-    Бандл ``.app`` и бинарник без расширения остаются допустимыми.
+    Бандл ``.app`` игры и бинарник без расширения остаются допустимыми.
+    Суффикс ``.app`` снимается так же, как ``.exe``: ``Python.app`` запрещён.
     """
     s = str(exe_path or "").strip()
     if _is_unc_or_control_path(s):

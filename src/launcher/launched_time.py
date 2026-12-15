@@ -2,7 +2,7 @@
 
 Каркас цикла общий с живым трекингом Windows (`game_loop.run_game_loop`).
 Здесь только платформенный тик: без захвата экрана и без OCR. На macOS
-дополнительно отмечается передний план и простой — это «в фокусе», без чистой игры.
+передний план пишется как GAMEPLAY, простой клавиатуры, мыши и геймпада — как AFK.
 
 Автозапуск по кнопке «Играть» останавливается сам: 90 с, если процесс так и
 не появился, и 3 с после закрытия всех игр. Ручной учёт крутится, пока его
@@ -123,6 +123,8 @@ class _LaunchedTimePlatform:
                     tracker.profile.all_process_names(),
                     self._running,
                     float(tracker.profile.idle_timeout_sec),
+                    stick_deadzone=int(tracker.profile.gamepad_stick_deadzone),
+                    trigger_deadzone=int(tracker.profile.gamepad_trigger_deadzone),
                 ),
             )
             apply_tick_sample(

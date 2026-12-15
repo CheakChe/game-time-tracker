@@ -666,7 +666,14 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
         for path in blocked:
             self.assertFalse(is_safe_local_executable_path(path), path)
         if not IS_WINDOWS:
-            for path in ("/usr/local/bin/python3.exe", "/usr/local/bin/sh.exe"):
+            for path in (
+                "/usr/local/bin/python3.exe",
+                "/usr/local/bin/sh.exe",
+                "/Library/Frameworks/Python.framework/Versions/3.12/Python.app",
+                "/usr/local/bin/python3.app",
+                "/usr/local/bin/python.exe.app",
+                "/Applications/Utilities/Open.app",
+            ):
                 self.assertFalse(is_safe_local_executable_path(path), path)
             for path in (
                 "/Applications/Hades.app",
@@ -688,6 +695,19 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
         self.assertEqual(cleaned["executable_path"], "")
         self.assertEqual(cleaned["launch_args"], "")
 
+        raw_app = json.dumps({
+            "slug": "py_app",
+            "title": "Python",
+            "process_name": "Python",
+            "executable_path": "/Applications/Python.app",
+            "launch_args": "--version",
+            "install_dir": "/Applications/Notes.app",
+        }).encode("utf-8")
+        cleaned_app = json.loads(_sanitize_imported_meta_bytes(raw_app).decode("utf-8"))
+        self.assertEqual(cleaned_app["executable_path"], "")
+        self.assertEqual(cleaned_app["launch_args"], "")
+        self.assertEqual(cleaned_app["install_dir"], "/Applications/Notes.app")
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mgr = GameLibraryManager(root / "games")
@@ -697,6 +717,22 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             )
             with mock.patch("library.manager.subprocess.Popen") as popen:
                 ok, msg = mgr.launch_game("evil")
+            self.assertFalse(ok)
+            self.assertIn("интерпретатор", msg.lower())
+            popen.assert_not_called()
+
+            mgr.save_game(
+                GameMeta(
+                    slug="pyapp",
+                    title="Python",
+                    process_name="Python",
+                    executable_path="/Applications/Python.app",
+                    launch_args="--version",
+                ),
+                GameProfile(process_name="Python"),
+            )
+            with mock.patch("library.manager.subprocess.Popen") as popen:
+                ok, msg = mgr.launch_game("pyapp")
             self.assertFalse(ok)
             self.assertIn("интерпретатор", msg.lower())
             popen.assert_not_called()
@@ -723,7 +759,13 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             (app / "Contents").mkdir(parents=True)
             (app / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
             mgr.save_game(
-                GameMeta(slug="hades_app", title="Hades", process_name="Hades", executable_path=str(app)),
+                GameMeta(
+                    slug="hades_app",
+                    title="Hades",
+                    process_name="Hades",
+                    executable_path=str(app),
+                    launch_args="--windowed",
+                ),
                 GameProfile(process_name="Hades"),
             )
             with mock.patch("library.manager.has_symlink_in_path", return_value=False), mock.patch(
@@ -732,7 +774,7 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 ok, msg = mgr.launch_game("hades_app")
             self.assertTrue(ok, msg)
             popen.assert_called_once()
-            self.assertEqual(popen.call_args.args[0][:2], ["open", str(app)])
+            self.assertEqual(popen.call_args.args[0], ["open", str(app), "--args", "--windowed"])
 
     def test_storage_maintenance_corrupt_json_backup_autobackup_and_cover_security(self):
         """v4.3: битый meta/achievements.json не удаляет обложки/иконки; backup санитизирует auto_backup; set_custom_cover блокирует UNC/симлинки."""

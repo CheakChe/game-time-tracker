@@ -3,21 +3,41 @@
 Имя процесса берётся из пути исполняемого файла переднего приложения.
 Если это java, javaw или dotnet, к сравнению добавляются jar/dll только
 этого процесса: они живут в RAM и не пишутся в журнал.
-Простой — время с последнего события ввода в текущей сессии.
+Простой — минимум из клавиатуры/мыши (Quartz) и геймпада (IOHID), как
+`WindowsSystemProbe.get_idle_seconds` с XInput. Имя java само по себе
+игру не включает.
 Если AppKit или Quartz недоступны, учёт остаётся «запущена, не в фокусе».
 """
 
 from __future__ import annotations
 
 import sys
-from typing import Iterable, Set, Tuple
+import threading
+import time
+from typing import Iterable, List, Optional, Set, Tuple
 
 from launcher.runtime import boot_log
-from tracker.system_probe import psutil, runtime_markers_for_name
+from tracker.system_probe import is_gamepad_active_sample, psutil, runtime_markers_for_name
 
 __all__ = ["current_presence", "describe_presence", "frontmost_process_name", "idle_seconds"]
 
 _presence_error_logged = False
+_gamepad_error_logged = False
+_gamepad_lock = threading.Lock()
+_last_gamepad_mono = 0.0
+
+# Generic Desktop: джойстик, геймпад, multi-axis. Клавиатура (0x06) и мышь сюда не входят.
+_HID_DESKTOP_USAGES = (4, 5, 8)
+_HID_PAGE_DESKTOP = 0x01
+_HID_PAGE_BUTTON = 0x09
+_HID_STICK_USAGE = {0x30: 0, 0x31: 1, 0x33: 2, 0x34: 3}
+_HID_EXTRA_STICK = {0x32: 2, 0x35: 3}
+_HID_TRIGGER_USAGE = {0x32: 0, 0x35: 1}
+_HID_HAT_USAGE = 0x39
+_HID_INPUT_TYPES = frozenset({1, 2, 3})
+_HidControl = Tuple[int, int, int, int, int]
+_hid_api: Optional[object] = None
+_hid_unavailable = False
 
 
 def describe_presence(
@@ -97,8 +117,257 @@ def _frontmost_runtime_markers(process_name: str, pid: int) -> Set[str]:
     return runtime_markers_for_name(low, cmdline)
 
 
+def _reset_gamepad_idle() -> None:
+    """Сбрасывает отметку геймпада. Нужно тестам, чтобы тики не делили одно время."""
+    global _last_gamepad_mono
+    with _gamepad_lock:
+        _last_gamepad_mono = 0.0
+
+
+def _note_gamepad_activity() -> None:
+    global _last_gamepad_mono
+    with _gamepad_lock:
+        _last_gamepad_mono = time.monotonic()
+
+
+def _gamepad_idle_seconds() -> Optional[float]:
+    """Секунды с последнего ненулевого сэмпла. None — в этом процессе геймпад ещё не оживал."""
+    with _gamepad_lock:
+        seen = _last_gamepad_mono
+    if seen <= 0:
+        return None
+    return max(0.0, time.monotonic() - seen)
+
+
+def _axis_to_signed(value: int, logical_min: int, logical_max: int) -> int:
+    """Линейно переводит ось HID в диапазон стика XInput, центр диапазона — ноль."""
+    span = logical_max - logical_min
+    if span <= 0:
+        return 0
+    norm = ((int(value) - logical_min) / span) * 2.0 - 1.0
+    norm = max(-1.0, min(1.0, norm))
+    return max(-32767, min(32767, int(round(norm * 32767))))
+
+
+def _axis_to_trigger(value: int, logical_min: int, logical_max: int) -> int:
+    span = logical_max - logical_min
+    if span <= 0:
+        return 0
+    norm = (int(value) - logical_min) / span
+    norm = max(0.0, min(1.0, norm))
+    return max(0, min(255, int(round(norm * 255))))
+
+
+def _hat_is_down(value: int, logical_min: int, logical_max: int) -> bool:
+    """8 и 15 — типичные нейтрали крестовины. Направление внутри диапазона — нажатие."""
+    if value in (8, 15, -1):
+        return False
+    return logical_min <= value <= logical_max and (logical_max - logical_min) >= 7
+
+
+def _prefer_abs(current: int, new: int) -> int:
+    return new if abs(new) > abs(current) else current
+
+
+def _xinput_sample_from_controls(
+    controls: Iterable[_HidControl],
+) -> Tuple[int, int, int, int, int, int, int]:
+    """Сводит элементы одного устройства к сэмплу, который понимает `is_gamepad_active_sample`."""
+    buttons = 0
+    triggers = [0, 0]
+    sticks = [0, 0, 0, 0]
+    for page, usage, value, logical_min, logical_max in controls:
+        if page == _HID_PAGE_BUTTON and value:
+            buttons = 1
+            continue
+        if page != _HID_PAGE_DESKTOP:
+            continue
+        if usage == _HID_HAT_USAGE and _hat_is_down(value, logical_min, logical_max):
+            buttons = 1
+            continue
+        if usage in _HID_STICK_USAGE or (usage in _HID_EXTRA_STICK and logical_min < 0):
+            slot = _HID_STICK_USAGE[usage] if usage in _HID_STICK_USAGE else _HID_EXTRA_STICK[usage]
+            sticks[slot] = _prefer_abs(sticks[slot], _axis_to_signed(value, logical_min, logical_max))
+            continue
+        if usage in _HID_TRIGGER_USAGE and logical_min >= 0:
+            slot = _HID_TRIGGER_USAGE[usage]
+            triggers[slot] = max(triggers[slot], _axis_to_trigger(value, logical_min, logical_max))
+    return (buttons, triggers[0], triggers[1], sticks[0], sticks[1], sticks[2], sticks[3])
+
+
+def _load_hid_api() -> object:
+    """Один IOHIDManager на процесс. Клавиатура и мышь в выборку не попадают."""
+    import ctypes
+
+    import objc
+    from Foundation import NSArray, NSDictionary
+
+    iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    iokit.IOHIDManagerCreate.restype = ctypes.c_void_p
+    iokit.IOHIDManagerCreate.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    iokit.IOHIDManagerSetDeviceMatchingMultiple.restype = None
+    iokit.IOHIDManagerSetDeviceMatchingMultiple.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    iokit.IOHIDManagerOpen.restype = ctypes.c_int32
+    iokit.IOHIDManagerOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    iokit.IOHIDManagerCopyDevices.restype = ctypes.c_void_p
+    iokit.IOHIDManagerCopyDevices.argtypes = [ctypes.c_void_p]
+    iokit.IOHIDDeviceCopyMatchingElements.restype = ctypes.c_void_p
+    iokit.IOHIDDeviceCopyMatchingElements.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+    iokit.IOHIDDeviceGetValue.restype = ctypes.c_int32
+    iokit.IOHIDDeviceGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    iokit.IOHIDValueGetIntegerValue.restype = ctypes.c_int64
+    iokit.IOHIDValueGetIntegerValue.argtypes = [ctypes.c_void_p]
+    for name in (
+        "IOHIDElementGetUsagePage",
+        "IOHIDElementGetUsage",
+        "IOHIDElementGetType",
+    ):
+        fn = getattr(iokit, name)
+        fn.restype = ctypes.c_uint32
+        fn.argtypes = [ctypes.c_void_p]
+    for name in ("IOHIDElementGetLogicalMin", "IOHIDElementGetLogicalMax"):
+        fn = getattr(iokit, name)
+        fn.restype = ctypes.c_int64
+        fn.argtypes = [ctypes.c_void_p]
+    cf.CFSetGetCount.restype = ctypes.c_ssize_t
+    cf.CFSetGetCount.argtypes = [ctypes.c_void_p]
+    cf.CFSetGetValues.restype = None
+    cf.CFSetGetValues.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    cf.CFArrayGetCount.restype = ctypes.c_ssize_t
+    cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+    cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+    cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t]
+    cf.CFRelease.restype = None
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+    manager = iokit.IOHIDManagerCreate(None, 0)
+    if not manager:
+        raise OSError("IOHIDManagerCreate")
+    matches = NSArray.arrayWithArray_([
+        NSDictionary.dictionaryWithDictionary_({"DeviceUsagePage": _HID_PAGE_DESKTOP, "DeviceUsage": usage})
+        for usage in _HID_DESKTOP_USAGES
+    ])
+    iokit.IOHIDManagerSetDeviceMatchingMultiple(manager, objc.pyobjc_id(matches))
+    if iokit.IOHIDManagerOpen(manager, 0) != 0:
+        raise OSError("IOHIDManagerOpen")
+    return iokit, cf, manager, ctypes
+
+
+def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
+    global _hid_api, _hid_unavailable, _gamepad_error_logged
+    if _hid_unavailable:
+        return None
+    if _hid_api is not None:
+        return _hid_api  # type: ignore[return-value]
+    try:
+        _hid_api = _load_hid_api()
+    except Exception as exc:
+        _hid_unavailable = True
+        if not _gamepad_error_logged:
+            _gamepad_error_logged = True
+            boot_log(f"[PRESENCE] Геймпад macOS недоступен, простой считается по клавиатуре и мыши: {type(exc).__name__}")
+        return None
+    return _hid_api  # type: ignore[return-value]
+
+
+def _device_controls(api: Tuple[object, object, int, object], device: int) -> List[_HidControl]:
+    iokit, cf, _manager, ctypes = api
+    elements = iokit.IOHIDDeviceCopyMatchingElements(device, None, 0)
+    if not elements:
+        return []
+    found: List[_HidControl] = []
+    try:
+        count = int(cf.CFArrayGetCount(elements))
+        for index in range(count):
+            element = cf.CFArrayGetValueAtIndex(elements, index)
+            if not element or int(iokit.IOHIDElementGetType(element)) not in _HID_INPUT_TYPES:
+                continue
+            logical_min = int(iokit.IOHIDElementGetLogicalMin(element))
+            logical_max = int(iokit.IOHIDElementGetLogicalMax(element))
+            if logical_max <= logical_min:
+                continue
+            out = ctypes.c_void_p()
+            if iokit.IOHIDDeviceGetValue(device, element, ctypes.byref(out)) != 0 or not out.value:
+                continue
+            found.append((
+                int(iokit.IOHIDElementGetUsagePage(element)),
+                int(iokit.IOHIDElementGetUsage(element)),
+                int(iokit.IOHIDValueGetIntegerValue(out.value)),
+                logical_min,
+                logical_max,
+            ))
+    finally:
+        cf.CFRelease(elements)
+    return found
+
+
+def _connected_gamepad_samples() -> List[Tuple[int, int, int, int, int, int, int]]:
+    """Текущие сэмплы геймпадов в шкале XInput. Нет устройств или IOHID — пустой список."""
+    global _gamepad_error_logged
+    if sys.platform != "darwin":
+        return []
+    api = _hid_api_or_none()
+    if api is None:
+        return []
+    iokit, cf, manager, ctypes = api
+    try:
+        devices = iokit.IOHIDManagerCopyDevices(manager)
+    except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        devices = None
+        if not _gamepad_error_logged:
+            _gamepad_error_logged = True
+            boot_log(f"[PRESENCE] Геймпад macOS недоступен, простой считается по клавиатуре и мыши: {type(exc).__name__}")
+    if not devices:
+        return []
+    samples: List[Tuple[int, int, int, int, int, int, int]] = []
+    try:
+        count = int(cf.CFSetGetCount(devices))
+        buf = (ctypes.c_void_p * count)() if count > 0 else ()
+        if count > 0:
+            cf.CFSetGetValues(devices, buf)
+        for device in buf:
+            if not device:
+                continue
+            controls = _device_controls(api, device)
+            if controls:
+                samples.append(_xinput_sample_from_controls(controls))
+    except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        if not _gamepad_error_logged:
+            _gamepad_error_logged = True
+            boot_log(f"[PRESENCE] Геймпад macOS недоступен, простой считается по клавиатуре и мыши: {type(exc).__name__}")
+        return []
+    finally:
+        cf.CFRelease(devices)
+    return samples
+
+
+def _poll_gamepads(stick_deadzone: int, trigger_deadzone: int) -> None:
+    """Как XInput: зажатая кнопка и отклонённый стик — это всё ещё ввод, не только смена пакета."""
+    try:
+        stick = int(stick_deadzone)
+        trigger = int(trigger_deadzone)
+    except (TypeError, ValueError):
+        stick, trigger = 7849, 30
+    for sample in _connected_gamepad_samples():
+        buttons, lt, rt, lx, ly, rx, ry = sample
+        if is_gamepad_active_sample(buttons, lt, rt, lx, ly, rx, ry, stick, trigger):
+            _note_gamepad_activity()
+            return
+
+
+def _session_idle_seconds(stick_deadzone: int, trigger_deadzone: int) -> float:
+    """Минимум простоя указателя и геймпада. Геймпад без единого сэмпла в минимум не входит."""
+    pointer = idle_seconds()
+    _poll_gamepads(stick_deadzone, trigger_deadzone)
+    gamepad = _gamepad_idle_seconds()
+    if gamepad is None:
+        return pointer
+    return min(pointer, gamepad)
+
+
 def idle_seconds() -> float:
-    """Секунды с последнего ввода в сессии. Вне macOS и при ошибке Quartz — 0."""
+    """Секунды с последнего события клавиатуры или мыши. Вне macOS и при ошибке Quartz — 0."""
     if sys.platform != "darwin":
         return 0.0
     try:
@@ -115,8 +384,18 @@ def idle_seconds() -> float:
         return 0.0
 
 
-def current_presence(process_names: Iterable[str], running_procs: Set[str], idle_limit_sec: float) -> str:
-    """Метка фокуса для цикла учёта запуска. На Windows и Linux всегда пустая."""
+def current_presence(
+    process_names: Iterable[str],
+    running_procs: Set[str],
+    idle_limit_sec: float,
+    *,
+    stick_deadzone: int = 7849,
+    trigger_deadzone: int = 30,
+) -> str:
+    """Метка фокуса для цикла учёта запуска. На Windows и Linux всегда пустая.
+
+    stick_deadzone и trigger_deadzone — пороги профиля, те же числа, что у XInput.
+    """
     global _presence_error_logged
     if sys.platform != "darwin":
         return ""
@@ -127,7 +406,7 @@ def current_presence(process_names: Iterable[str], running_procs: Set[str], idle
             running_procs,
             idle_limit_sec,
             front_name,
-            idle_seconds(),
+            _session_idle_seconds(stick_deadzone, trigger_deadzone),
             _frontmost_runtime_markers(front_name, front_pid),
         )
     except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:

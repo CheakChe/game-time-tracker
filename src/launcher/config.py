@@ -32,6 +32,8 @@ from library.secrets import (
     is_protected_secret,
     forget_config_secret,
     protect_config_secrets,
+    secret_store_transaction,
+    secret_transaction_set_disk,
     unprotect_config_secrets,
 )
 from tracker.io_utils import atomic_write_json, loads_json_bounded, read_text_bounded
@@ -111,8 +113,15 @@ def _update_config_section(
     section: str,
     updater: Callable[[Any], Any],
     err_label: str,
+    *,
+    strict: bool = False,
 ) -> None:
-    """Атомарно обновляет одну секцию app_config.json под _CONFIG_LOCK."""
+    """Атомарно обновляет одну секцию app_config.json под _CONFIG_LOCK.
+
+    ``strict=True`` пробрасывает сбой записи: сетевые настройки нельзя подтвердить,
+    если файл остался прежним. Геометрия окна и прочие фоновые секции по-прежнему
+    только пишут ошибку в boot-лог.
+    """
     with _CONFIG_LOCK:
         try:
             data = _read_config_dict_unlocked(config_path)
@@ -122,6 +131,8 @@ def _update_config_section(
             raise
         except (OSError, TypeError, ValueError) as e:
             boot_log(f"[CONFIG] Failed to save {err_label}: {e}")
+            if strict:
+                raise
 
 
 def load_window_state(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
@@ -214,6 +225,15 @@ def get_public_network_policy() -> Dict[str, Any]:
     }
 
 
+def _restore_network_memory(previous: Dict[str, Any]) -> None:
+    """Возвращает сетевую политику в памяти к снимку до неудачной записи."""
+    set_network_policy(
+        offline_mode=previous.get("offline_mode"),
+        enabled_sources=previous.get("enabled_sources") if isinstance(previous.get("enabled_sources"), dict) else None,
+        ra_api_key=previous.get("ra_api_key") if isinstance(previous.get("ra_api_key"), str) else "",
+    )
+
+
 def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
     """
     Загружает секцию `network` из app_config.json, расшифровывает DPAPI-секреты
@@ -238,21 +258,23 @@ def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
             )
         elif needs_migration:
             try:
-                migrated_net, any_enc = protect_config_secrets(raw)
+                with secret_store_transaction({key: "" for key in CONFIG_SECRET_KEYS}):
+                    secret_transaction_set_disk({
+                        key: is_protected_secret(raw.get(key)) for key in CONFIG_SECRET_KEYS
+                    })
+                    migrated_net, any_enc = protect_config_secrets(raw)
+                    if any_enc:
+                        data["network"] = migrated_net
+                        write_config_atomic(config_path, data)
+                        ra_protected = is_protected_secret(migrated_net.get("ra_api_key"))
+                        boot_log(f"[CONFIG] Секреты в {config_path.name} мигрированы в формат DPAPI.")
             except SecretProtectError as e:
-                any_enc = False
                 boot_log(
                     f"[CONFIG] Не удалось защитить секреты при чтении {config_path.name}: {e}. "
                     "Файл оставлен без изменений."
                 )
-            if any_enc:
-                try:
-                    data["network"] = migrated_net
-                    write_config_atomic(config_path, data)
-                    ra_protected = is_protected_secret(migrated_net.get("ra_api_key"))
-                    boot_log(f"[CONFIG] Секреты в {config_path.name} мигрированы в формат DPAPI.")
-                except (OSError, TypeError, ValueError) as e:
-                    boot_log(f"[CONFIG] Не удалось мигрировать секреты в DPAPI: {e}")
+            except (OSError, TypeError, ValueError) as e:
+                boot_log(f"[CONFIG] Не удалось мигрировать секреты в DPAPI: {e}")
 
     _set_secret_status(protected=ra_protected, unreadable=ra_unreadable)
     return set_network_policy(
@@ -274,6 +296,10 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
 
     Если активный бэкенд не смог защитить новый ключ, файл не переписывается,
     память откатывается и бросается `SecretProtectError`.
+
+    Если связка ключей уже обновлена, а атомарная запись JSON не удалась, файл и
+    память тоже откатываются, новая запись связки удаляется, а заменённое значение
+    возвращается. Исключение уходит вызывающему: API не отвечает успехом.
     """
     clear_ra = bool(policy.get("clear_ra_api_key", False))
     has_ra_param = "ra_api_key" in policy
@@ -301,18 +327,35 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
             for sk in CONFIG_SECRET_KEYS:
                 if sk == "ra_api_key" and not disk_net.get("ra_api_key") and is_protected_secret(prev.get(sk)):
                     disk_net[sk] = prev[sk]
+        disk_flags: Dict[str, bool] = {}
+        prev_section = prev if isinstance(prev, dict) else {}
+        for sk in CONFIG_SECRET_KEYS:
+            stored = prev_section.get(sk)
+            disk_flags[sk] = is_protected_secret(stored)
+            new_plain = str(disk_net.get(sk) or "").strip()
+            old_plain = str(previous.get(sk) or "").strip()
+            if new_plain and new_plain == old_plain and is_protected_secret(stored):
+                disk_net[sk] = str(stored).strip()
+        secret_transaction_set_disk(disk_flags)
         protected_net, _ = protect_config_secrets(disk_net)
         disk_protected = is_protected_secret(protected_net.get("ra_api_key"))
         return protected_net
 
+    prev_plain = {sk: str(previous.get(sk) or "") for sk in CONFIG_SECRET_KEYS}
     try:
-        _update_config_section(config_path, "network", _build_disk_network, "network policy")
+        with secret_store_transaction(prev_plain):
+            _update_config_section(
+                config_path,
+                "network",
+                _build_disk_network,
+                "network policy",
+                strict=True,
+            )
     except SecretProtectError:
-        set_network_policy(
-            offline_mode=previous.get("offline_mode"),
-            enabled_sources=previous.get("enabled_sources") if isinstance(previous.get("enabled_sources"), dict) else None,
-            ra_api_key=previous.get("ra_api_key") if isinstance(previous.get("ra_api_key"), str) else "",
-        )
+        _restore_network_memory(previous)
+        raise
+    except (OSError, TypeError, ValueError):
+        _restore_network_memory(previous)
         raise
     if clear_ra or (has_ra_param and not str(ra_arg or "").strip()):
         forget_config_secret("ra_api_key")

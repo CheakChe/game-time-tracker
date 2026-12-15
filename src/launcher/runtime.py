@@ -58,6 +58,7 @@ __all__ = [
     "get_webview_storage_dir",
     "init_boot_logging",
     "is_win32_window_maximized",
+    "open_argv_for_path",
     "open_path_in_os",
     "resolve_runtime_paths",
     "send_win32_wm_close",
@@ -410,14 +411,43 @@ def show_fatal_box(title: str, message: str) -> None:
             pass
 
 
+def _is_launchable_bundle_dir(target: Path) -> bool:
+    """Каталог, который `open` запустил бы как приложение, а не показал в Finder."""
+    try:
+        if not target.is_dir():
+            return False
+        if target.name.lower().endswith(".app"):
+            return True
+        return (target / "Contents" / "Info.plist").is_file()
+    except OSError:
+        return False
+
+
+def open_argv_for_path(target: Path, platform_name: str | None = None) -> list[str]:
+    """Аргументы открытия пути. Для бандла macOS это `open -R`: Finder, не запуск.
+
+    На Windows список пустой: там используется `os.startfile`.
+    """
+    name = sys.platform if platform_name is None else platform_name
+    text = str(target)
+    if name == "darwin":
+        if _is_launchable_bundle_dir(target):
+            return ["open", "-R", text]
+        return ["open", text]
+    if name == "win32":
+        return []
+    return ["xdg-open", text]
+
+
 def open_path_in_os(target: Path) -> None:
-    """Открывает файл или папку средствами ОС (Windows Explorer / macOS open / xdg-open)."""
+    """Открывает файл или папку средствами ОС (Windows Explorer / macOS Finder / xdg-open).
+
+    Каталог `.app` на macOS показывается в Finder и не запускается.
+    """
     if IS_WINDOWS or sys.platform == "win32":
         os.startfile(str(target))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(target)])
-    else:
-        subprocess.Popen(["xdg-open", str(target)])
+        return
+    subprocess.Popen(open_argv_for_path(target, sys.platform))
 
 
 def set_win32_app_id(app_id: str = "GameTimeTracker.Launcher.1") -> None:
