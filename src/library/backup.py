@@ -439,6 +439,16 @@ def _iter_validated_backup_members(
         yield kind, slug, fname, raw
 
 
+def _config_bytes_for_import(app_config_path: Path, config_bytes: bytes, *, portable: bool) -> bytes:
+    """Готовит app_config.json к записи. Неразобранный документ сюда не проходит."""
+    if portable:
+        return merge_portable_app_config_bytes(app_config_path, config_bytes)
+    safe_cfg = sanitize_app_config_bytes_for_backup(config_bytes)
+    if app_config_path.is_file():
+        return merge_preserved_secrets_into_config_bytes(app_config_path, safe_cfg)
+    return safe_cfg
+
+
 def import_backup_zip(
     base_dir: Path,
     games_dir: Path,
@@ -533,6 +543,11 @@ def import_backup_zip(
                         atomic_write_bytes(target, raw)
                         seen_slugs.add(slug)
 
+                # Секреты разбираются до подмены games/: отказ не должен записать исходные байты.
+                merged_cfg: Optional[bytes] = None
+                if config_bytes is not None:
+                    merged_cfg = _config_bytes_for_import(app_config_path, config_bytes, portable=False)
+
                 # Атомарная подмена каталога games/ с откатом при сбое
                 moved_old = False
                 try:
@@ -549,9 +564,7 @@ def import_backup_zip(
                     raise
                 if moved_old and rollback_dir.exists():
                     shutil.rmtree(rollback_dir, ignore_errors=True)
-                if config_bytes is not None:
-                    safe_cfg = sanitize_app_config_bytes_for_backup(config_bytes)
-                    merged_cfg = merge_preserved_secrets_into_config_bytes(app_config_path, safe_cfg)
+                if merged_cfg is not None:
                     atomic_write_bytes(app_config_path, merged_cfg)
                     config_restored = True
                 games_replaced = len(seen_slugs)
@@ -578,15 +591,20 @@ def import_backup_zip(
                 elif slug:
                     by_slug.setdefault(slug, []).append((kind, fname, raw))
 
-            if config_bytes is not None:
-                if not app_config_path.is_file():
-                    safe_cfg = sanitize_app_config_bytes_for_backup(config_bytes)
-                    atomic_write_bytes(app_config_path, safe_cfg)
-                    config_restored = True
-                elif apply_app_config:
-                    merged_cfg = merge_portable_app_config_bytes(app_config_path, config_bytes)
-                    atomic_write_bytes(app_config_path, merged_cfg)
-                    config_restored = True
+            if config_bytes is not None and (not app_config_path.is_file() or apply_app_config):
+                try:
+                    merged_cfg = _config_bytes_for_import(
+                        app_config_path,
+                        config_bytes,
+                        portable=app_config_path.is_file() and apply_app_config,
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    return {
+                        "ok": False,
+                        "message": f"{exc}. Текущие данные не изменены.",
+                    }
+                atomic_write_bytes(app_config_path, merged_cfg)
+                config_restored = True
 
             for slug, items in by_slug.items():
                 safe_slug = validate_slug(slug)

@@ -1740,5 +1740,114 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 {"close_to_tray": True, "start_minimized_to_tray": False, "autostart": False},
             )
 
+class TestBackupConfigParseRefusal(unittest.TestCase):
+    """Неразобранный app_config.json из архива не записывается поверх локального ключа."""
+
+    def _deep_config(self, secret: str) -> bytes:
+        nest: object = {"x": 1}
+        for _ in range(20):
+            nest = {"n": nest}
+        return json.dumps({
+            "network": {"offline_mode": False, "ra_api_key": secret},
+            "pad": nest,
+        }).encode("utf-8")
+
+    def _write_zip(self, path: Path, payload: bytes) -> None:
+        from library.backup import BACKUP_FORMAT, BACKUP_VERSION, sha256_bytes
+
+        manifest = {
+            "format": BACKUP_FORMAT,
+            "version": BACKUP_VERSION,
+            "checksums": {"app_config.json": sha256_bytes(payload)},
+        }
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("app_config.json", payload)
+            zf.writestr("manifest.json", json.dumps(manifest).encode("utf-8"))
+
+    def test_deep_config_is_not_written_over_local_keychain(self) -> None:
+        from tracker.io_utils import check_json_nesting_depth
+
+        from library.backup import export_backup_zip
+        from library.backup_merge import merge_preserved_secrets_into_config_bytes, sanitize_app_config_bytes_for_backup
+
+        payload = self._deep_config("plain-from-archive")
+        with self.assertRaises(ValueError):
+            check_json_nesting_depth(payload.decode("utf-8"), max_depth=16)
+        with self.assertRaises(ValueError) as raised:
+            sanitize_app_config_bytes_for_backup(payload)
+        self.assertIn("не записывается", str(raised.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = glib.GameLibraryManager(root)
+            marker = root / "games" / "keep-game" / "meta.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text('{"title":"Keep"}', encoding="utf-8")
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text(
+                json.dumps({"network": {"offline_mode": False, "ra_api_key": "keychain:ra_api_key"}}),
+                encoding="utf-8",
+            )
+            before = cfg_path.read_bytes()
+            with self.assertRaises(ValueError):
+                merge_preserved_secrets_into_config_bytes(cfg_path, payload)
+            self.assertEqual(cfg_path.read_bytes(), before)
+
+            zpath = root / "deep.zip"
+            self._write_zip(zpath, payload)
+            replaced = mgr.import_backup_zip(zpath, mode="replace")
+            self.assertFalse(replaced["ok"])
+            self.assertIn("не записывается", replaced["message"])
+            self.assertEqual(cfg_path.read_bytes(), before)
+            self.assertNotIn(b"plain-from-archive", cfg_path.read_bytes())
+            self.assertTrue(marker.is_file())
+
+            merged = mgr.import_backup_zip(zpath, mode="merge", apply_app_config=True)
+            self.assertFalse(merged["ok"])
+            self.assertEqual(cfg_path.read_bytes(), before)
+
+            fresh = root / "fresh"
+            fresh.mkdir()
+            fresh_mgr = glib.GameLibraryManager(fresh)
+            created = fresh_mgr.import_backup_zip(zpath, mode="merge")
+            self.assertFalse(created["ok"])
+            self.assertFalse((fresh / "app_config.json").is_file())
+            self.assertIn("не записывается", created["message"])
+
+            cfg_path.write_bytes(payload)
+            dest = root / "out.zip"
+            with self.assertRaises(ValueError):
+                export_backup_zip(root / "games", cfg_path, dest)
+            self.assertFalse(dest.exists())
+
+    def test_config_larger_than_two_megabytes_still_drops_secret(self) -> None:
+        from library.backup_merge import sanitize_app_config_bytes_for_backup
+
+        raw = json.dumps({
+            "network": {"offline_mode": False, "ra_api_key": "plain-from-archive"},
+            "pad": "a" * (2 * 1024 * 1024),
+        }).encode("utf-8")
+        self.assertGreater(len(raw), 2 * 1024 * 1024)
+        sanitized = sanitize_app_config_bytes_for_backup(raw)
+        self.assertNotIn(b"plain-from-archive", sanitized)
+        self.assertIn(b'"ra_api_key": ""', sanitized)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = glib.GameLibraryManager(root)
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text(
+                json.dumps({"network": {"ra_api_key": "keychain:ra_api_key"}}),
+                encoding="utf-8",
+            )
+            zpath = root / "wide.zip"
+            self._write_zip(zpath, raw)
+            restored = mgr.import_backup_zip(zpath, mode="replace")
+            self.assertTrue(restored["ok"], restored)
+            text = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("keychain:ra_api_key", text)
+            self.assertNotIn("plain-from-archive", text)
+
+
 if __name__ == "__main__":
     unittest.main()

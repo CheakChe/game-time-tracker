@@ -45,6 +45,12 @@ __all__ = [
 ]
 
 BACKUP_MAX_ENTRY_BYTES = 64 * 1024 * 1024  # 64 МиБ на один файл
+# Член архива доходит до 64 МиБ; pretty-print после очистки может быть длиннее исходника.
+_APP_CONFIG_JSON_MAX_BYTES = BACKUP_MAX_ENTRY_BYTES * 2
+_APP_CONFIG_JSON_MAX_DEPTH = 16
+_CONFIG_PARSE_REFUSAL = (
+    "app_config.json не разобран: секреты не очищаются и файл не записывается"
+)
 APP_SETTINGS_DEFAULTS: Dict[str, bool] = {
     "close_to_tray": False,
     "start_minimized_to_tray": False,
@@ -168,14 +174,27 @@ def sanitize_ui_pref(key: str, value: Any) -> Tuple[bool, Any]:
     return False, None
 
 
-def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
-    """Очищает чувствительные API-ключи и токены из app_config.json перед упаковкой в .zip."""
+def _load_app_config_bytes(raw: bytes) -> Any:
+    """Разбирает app_config.json до лимита члена архива. Ошибка не подменяется исходными байтами."""
     try:
-        doc = loads_json_bounded(raw.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return raw
+        return loads_json_bounded(
+            raw.decode("utf-8"),
+            max_bytes=_APP_CONFIG_JSON_MAX_BYTES,
+            max_depth=_APP_CONFIG_JSON_MAX_DEPTH,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(_CONFIG_PARSE_REFUSAL) from exc
+
+
+def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
+    """Очищает чувствительные API-ключи и токены из app_config.json перед упаковкой в .zip.
+
+    Непустые CONFIG_SECRET_KEYS становятся "". Если документ не разбирается
+    (глубина больше 16, битый JSON, не объект), исходные байты не возвращаются.
+    """
+    doc = _load_app_config_bytes(raw)
     if not isinstance(doc, dict):
-        return raw
+        raise ValueError(_CONFIG_PARSE_REFUSAL)
     changed = False
     out = dict(doc)
     net = doc.get("network")
@@ -210,17 +229,24 @@ def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
 
 
 def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
-    """Сохраняет локальные API-ключи при восстановлении app_config.json, если в бэкапе они пусты."""
+    """Сохраняет локальные API-ключи при восстановлении app_config.json, если в бэкапе они пусты.
+
+    Локальный keychain: или dpapi: возвращается только когда во входящем значении пусто.
+    Если входящий документ не разбирается, исходные байты не возвращаются.
+    """
     if not existing_config_path.is_file():
+        loaded = _load_app_config_bytes(incoming_bytes)
+        if not isinstance(loaded, dict):
+            raise ValueError(_CONFIG_PARSE_REFUSAL)
         return incoming_bytes
     try:
-        ex_raw = read_bytes_bounded(existing_config_path, 2 * 1024 * 1024).decode("utf-8")
-        existing = loads_json_bounded(ex_raw, max_bytes=2 * 1024 * 1024, max_depth=16)
-        incoming = loads_json_bounded(incoming_bytes.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return incoming_bytes
+        ex_raw = read_bytes_bounded(existing_config_path, _APP_CONFIG_JSON_MAX_BYTES).decode("utf-8")
+        existing = _load_app_config_bytes(ex_raw.encode("utf-8"))
+        incoming = _load_app_config_bytes(incoming_bytes)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(_CONFIG_PARSE_REFUSAL) from exc
     if not isinstance(existing, dict) or not isinstance(incoming, dict):
-        return incoming_bytes
+        raise ValueError(_CONFIG_PARSE_REFUSAL)
     changed = False
     out = dict(incoming)
     ex_net = existing.get("network")
@@ -264,18 +290,15 @@ def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: 
     сохраняя window, секреты (включая DPAPI-блобы), target_dir и autostart получателя.
     """
     safe_incoming = sanitize_app_config_bytes_for_backup(incoming_bytes)
-    try:
-        incoming = loads_json_bounded(safe_incoming.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return safe_incoming
+    incoming = _load_app_config_bytes(safe_incoming)
     if not isinstance(incoming, dict):
-        return safe_incoming
+        raise ValueError(_CONFIG_PARSE_REFUSAL)
 
     existing: Dict[str, Any] = {}
     if existing_config_path.is_file():
         try:
-            ex_raw = read_bytes_bounded(existing_config_path, 2 * 1024 * 1024).decode("utf-8")
-            parsed_ex = loads_json_bounded(ex_raw, max_bytes=2 * 1024 * 1024, max_depth=16)
+            ex_raw = read_bytes_bounded(existing_config_path, _APP_CONFIG_JSON_MAX_BYTES)
+            parsed_ex = _load_app_config_bytes(ex_raw)
             if isinstance(parsed_ex, dict):
                 existing = parsed_ex
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):

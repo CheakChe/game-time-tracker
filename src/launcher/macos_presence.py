@@ -4,8 +4,10 @@
 Если это java, javaw или dotnet, к сравнению добавляются jar/dll только
 этого процесса: они живут в RAM и не пишутся в журнал.
 Простой — минимум из клавиатуры/мыши (Quartz) и геймпада (IOHID), как
-`WindowsSystemProbe.get_idle_seconds` с XInput. Имя java само по себе
-игру не включает.
+`WindowsSystemProbe.get_idle_seconds` с XInput. Менеджер HID ставится на
+run loop потока и этот цикл прокручивается перед перечислением устройств:
+без этого IOHIDManagerCopyDevices пуст и в минимум попадает только Quartz.
+Имя java само по себе игру не включает.
 Если AppKit или Quartz недоступны, учёт остаётся «запущена, не в фокусе».
 """
 
@@ -14,7 +16,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from typing import Iterable, List, Optional, Set, Tuple
+from typing import Any, Iterable, List, Optional, Set, Tuple
 
 from launcher.runtime import boot_log
 from tracker.system_probe import is_gamepad_active_sample, psutil, runtime_markers_for_name
@@ -38,6 +40,10 @@ _HID_INPUT_TYPES = frozenset({1, 2, 3})
 _HidControl = Tuple[int, int, int, int, int]
 _hid_api: Optional[object] = None
 _hid_unavailable = False
+_hid_run_loop_mode: Optional[int] = None
+# CFRunLoopRunResult.kCFRunLoopRunHandledSource — источник обработан, можно забрать ещё один.
+_HID_RUN_LOOP_HANDLED_SOURCE = 4
+_HID_RUN_LOOP_PUMP_ROUNDS = 8
 
 
 def describe_presence(
@@ -195,6 +201,27 @@ def _xinput_sample_from_controls(
     return (buttons, triggers[0], triggers[1], sticks[0], sticks[1], sticks[2], sticks[3])
 
 
+def _pump_hid_run_loop(cf: Any, mode: Optional[int] = None) -> None:
+    """Коротко прокручивает run loop, чтобы матчинг HID успел заполнить список устройств."""
+    chosen = _hid_run_loop_mode if mode is None else mode
+    if not chosen:
+        return
+    for _ in range(_HID_RUN_LOOP_PUMP_ROUNDS):
+        if int(cf.CFRunLoopRunInMode(chosen, 0.0, True)) != _HID_RUN_LOOP_HANDLED_SOURCE:
+            return
+
+
+def _schedule_and_open_hid_manager(iokit: Any, cf: Any, manager: int, mode: int) -> None:
+    """Schedule, затем Open. Без расписания IOHIDManagerCopyDevices остаётся пустым."""
+    run_loop = cf.CFRunLoopGetCurrent()
+    if not run_loop:
+        raise OSError("CFRunLoopGetCurrent")
+    iokit.IOHIDManagerScheduleWithRunLoop(manager, run_loop, mode)
+    if int(iokit.IOHIDManagerOpen(manager, 0)) != 0:
+        raise OSError("IOHIDManagerOpen")
+    _pump_hid_run_loop(cf, mode)
+
+
 def _load_hid_api() -> object:
     """Один IOHIDManager на процесс. Клавиатура и мышь в выборку не попадают."""
     import ctypes
@@ -210,6 +237,8 @@ def _load_hid_api() -> object:
     iokit.IOHIDManagerSetDeviceMatchingMultiple.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     iokit.IOHIDManagerOpen.restype = ctypes.c_int32
     iokit.IOHIDManagerOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    iokit.IOHIDManagerScheduleWithRunLoop.restype = None
+    iokit.IOHIDManagerScheduleWithRunLoop.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     iokit.IOHIDManagerCopyDevices.restype = ctypes.c_void_p
     iokit.IOHIDManagerCopyDevices.argtypes = [ctypes.c_void_p]
     iokit.IOHIDDeviceCopyMatchingElements.restype = ctypes.c_void_p
@@ -240,6 +269,10 @@ def _load_hid_api() -> object:
     cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t]
     cf.CFRelease.restype = None
     cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRunLoopGetCurrent.restype = ctypes.c_void_p
+    cf.CFRunLoopGetCurrent.argtypes = []
+    cf.CFRunLoopRunInMode.restype = ctypes.c_int32
+    cf.CFRunLoopRunInMode.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_bool]
 
     manager = iokit.IOHIDManagerCreate(None, 0)
     if not manager:
@@ -249,8 +282,13 @@ def _load_hid_api() -> object:
         for usage in _HID_DESKTOP_USAGES
     ])
     iokit.IOHIDManagerSetDeviceMatchingMultiple(manager, objc.pyobjc_id(matches))
-    if iokit.IOHIDManagerOpen(manager, 0) != 0:
-        raise OSError("IOHIDManagerOpen")
+    global _hid_run_loop_mode
+    mode_ref = ctypes.c_void_p.in_dll(cf, "kCFRunLoopDefaultMode")
+    mode = int(mode_ref.value or 0)
+    if not mode:
+        raise OSError("kCFRunLoopDefaultMode")
+    _hid_run_loop_mode = mode
+    _schedule_and_open_hid_manager(iokit, cf, manager, mode)
     return iokit, cf, manager, ctypes
 
 
@@ -312,6 +350,7 @@ def _connected_gamepad_samples() -> List[Tuple[int, int, int, int, int, int, int
         return []
     iokit, cf, manager, ctypes = api
     try:
+        _pump_hid_run_loop(cf)
         devices = iokit.IOHIDManagerCopyDevices(manager)
     except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
         devices = None

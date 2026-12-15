@@ -107,6 +107,49 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(_xinput_sample_from_controls(((1, 0x39, 0, 0, 8),))[0], 1)
         self.assertIsInstance(_connected_gamepad_samples(), list)
 
+    def test_hid_manager_schedules_run_loop_before_devices_are_copied(self) -> None:
+        """Без ScheduleWithRunLoop и прокрутки цикла CopyDevices пуст, и геймпад не входит в простой."""
+        import inspect
+
+        import launcher.macos_presence as presence
+
+        self.assertIn("_schedule_and_open_hid_manager", inspect.getsource(presence._load_hid_api))
+        order = []
+        iokit = mock.Mock()
+        cf = mock.Mock()
+        cf.CFRunLoopGetCurrent.return_value = 42
+
+        def _schedule(*args):
+            order.append(("schedule", args))
+
+        def _open(*args):
+            order.append(("open", args))
+            return 0
+
+        def _pump(*args):
+            order.append(("pump", args))
+            return 3
+
+        iokit.IOHIDManagerScheduleWithRunLoop.side_effect = _schedule
+        iokit.IOHIDManagerOpen.side_effect = _open
+        cf.CFRunLoopRunInMode.side_effect = _pump
+        presence._schedule_and_open_hid_manager(iokit, cf, 99, 7)
+        self.assertEqual([name for name, _args in order], ["schedule", "open", "pump"])
+        self.assertEqual(order[0][1], (99, 42, 7))
+        self.assertEqual(order[2][1][0], 7)
+
+        copy_order = []
+        copy_iokit = mock.Mock()
+        copy_iokit.IOHIDManagerCopyDevices.side_effect = lambda _manager: copy_order.append("copy")
+        api = (copy_iokit, mock.Mock(), 1, object())
+        with mock.patch.object(presence.sys, "platform", "darwin"), mock.patch.object(
+            presence, "_hid_api_or_none", return_value=api
+        ), mock.patch.object(
+            presence, "_pump_hid_run_loop", side_effect=lambda *_args, **_kwargs: copy_order.append("pump")
+        ):
+            self.assertEqual(presence._connected_gamepad_samples(), [])
+        self.assertEqual(copy_order, ["pump", "copy"])
+
     def test_java_front_uses_only_that_process_jar(self) -> None:
         """Minecraft в фокусе, если jar есть в cmdline передней java, а не любой java в системе."""
         from launcher.macos_presence import _frontmost_runtime_markers, describe_presence
