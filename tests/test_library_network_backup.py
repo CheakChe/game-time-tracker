@@ -2037,6 +2037,74 @@ class TestBackupGameFileParseRefusal(unittest.TestCase):
             self.assertFalse((root / "games" / "evil-game").exists())
             self.assertNotIn(b"/bin/bash", marker.read_bytes())
 
+    def test_merge_refuses_unparsed_game_json_before_config_and_games(self) -> None:
+        """Битый JSON новой игры или отсутствующего файла не пишет ни конфиг, ни уже просмотренные игры."""
+        from library.backup import import_backup_zip
+
+        good_meta = json.dumps({"title": "Good"}).encode("utf-8")
+        bad_meta = b"not-json"
+        bad_profile = b"{"
+        cfg = json.dumps({
+            "ui": {"lib_sort": "name"},
+            "network": {"offline_mode": True, "ra_api_key": "stolen"},
+        }).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games = root / "games"
+            keep_meta = games / "keep-game" / "meta.json"
+            keep_meta.parent.mkdir(parents=True)
+            keep_meta.write_text('{"title":"Keep"}', encoding="utf-8")
+            partial = games / "partial-game" / "meta.json"
+            partial.parent.mkdir(parents=True)
+            partial.write_text('{"title":"Partial"}', encoding="utf-8")
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "ui": {"lib_sort": "playtime"},
+                    "network": {"ra_api_key": "keychain:ra_api_key"},
+                }),
+                encoding="utf-8",
+            )
+            before_cfg = cfg_path.read_bytes()
+            before_keep = keep_meta.read_bytes()
+            before_partial = partial.read_bytes()
+
+            new_game_zip = root / "new-game.zip"
+            self._write_zip(new_game_zip, {
+                "app_config.json": cfg,
+                "games/good-game/meta.json": good_meta,
+                "games/good-game/assets/icon.png": b"\x89PNG",
+                "games/bad-game/meta.json": bad_meta,
+            })
+            refused = import_backup_zip(
+                root, games, cfg_path, new_game_zip, mode="merge", apply_app_config=True,
+            )
+            self.assertFalse(refused["ok"])
+            self.assertIn("meta.json не разобран и не записывается", refused["message"])
+            self.assertIn("Текущие данные не изменены", refused["message"])
+            self.assertEqual(cfg_path.read_bytes(), before_cfg)
+            self.assertFalse((games / "good-game").exists())
+            self.assertFalse((games / "bad-game").exists())
+            self.assertEqual(keep_meta.read_bytes(), before_keep)
+
+            missing_zip = root / "missing-profile.zip"
+            self._write_zip(missing_zip, {
+                "app_config.json": cfg,
+                "games/partial-game/profile.json": bad_profile,
+                "games/good-game/meta.json": good_meta,
+            })
+            missing = import_backup_zip(
+                root, games, cfg_path, missing_zip, mode="merge", apply_app_config=True,
+            )
+            self.assertFalse(missing["ok"])
+            self.assertIn("profile.json не разобран и не записывается", missing["message"])
+            self.assertIn("Текущие данные не изменены", missing["message"])
+            self.assertEqual(cfg_path.read_bytes(), before_cfg)
+            self.assertFalse((games / "partial-game" / "profile.json").exists())
+            self.assertFalse((games / "good-game").exists())
+            self.assertEqual(partial.read_bytes(), before_partial)
+
 
 if __name__ == "__main__":
     unittest.main()

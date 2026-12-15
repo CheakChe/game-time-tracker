@@ -569,6 +569,30 @@ def _commit_replaced_games(
     return wrote
 
 
+def _preflight_merge_game_json(
+    games_dir: Path,
+    by_slug: Dict[str, List[Tuple[str, str, bytes]]],
+    *,
+    max_entry_bytes: int,
+) -> None:
+    """Разбирает JSON, который merge запишет целиком, до любой записи на диск.
+
+    Уже лежащий файл уходит в слияние и здесь не читается: битый журнал или
+    каталог ачивок слияние пропускает и локальную копию не затирает. Новая игра
+    и отсутствующий файл проходят тот же санитайзер, что и последующая запись.
+    """
+    for slug, items in by_slug.items():
+        safe_slug = validate_slug(slug)
+        gdir = _ensure_within_root(games_dir / safe_slug, games_dir)
+        existed = gdir.is_dir() and any(gdir.iterdir())
+        for kind, fname, raw in items:
+            if kind != "game_file":
+                continue
+            if existed and (gdir / fname).is_file():
+                continue
+            _sanitize_imported_game_file_bytes(fname, raw, max_entry_bytes=max_entry_bytes)
+
+
 def import_backup_zip(
     base_dir: Path,
     games_dir: Path,
@@ -702,6 +726,19 @@ def import_backup_zip(
                     config_bytes = raw
                 elif slug:
                     by_slug.setdefault(slug, []).append((kind, fname, raw))
+
+            # Разбор до записи конфига и каталогов: неразобранный JSON не оставляет хвост.
+            try:
+                _preflight_merge_game_json(
+                    games_dir,
+                    by_slug,
+                    max_entry_bytes=max_entry_bytes,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "message": f"{exc}. Текущие данные не изменены.",
+                }
 
             if config_bytes is not None and (not app_config_path.is_file() or apply_app_config):
                 try:
