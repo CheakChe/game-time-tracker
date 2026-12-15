@@ -45,6 +45,7 @@ from launcher.config import (
     load_network_policy,
     load_ui_prefs,
 )
+from launcher.process_match import clear_resolve_cache
 from launcher.runtime import boot_log
 from launcher.tracking_loop import TrackingController, build_live_session_payload
 from library.manager import GameLibraryManager
@@ -212,6 +213,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
     def _games_dirty(self, val: bool) -> None:
         self._tracker_ctrl.games_dirty = bool(val)
         if val:
+            clear_resolve_cache()
             with self._lock:
                 self._live_games_cache = None
                 self._live_games_cache_ts = 0.0

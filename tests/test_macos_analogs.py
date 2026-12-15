@@ -16,6 +16,7 @@ from unittest import mock
 from launcher.api_helpers import close_game_processes, compute_live_game_status
 from launcher.launched_time import advance_auto_stop, run_launched_time_loop
 from launcher.process_match import (
+    clear_resolve_cache,
     matching_game_processes,
     runtime_match_profile,
     snapshot_running_process_names,
@@ -1782,6 +1783,12 @@ class BundleOpenTests(unittest.TestCase):
 class ProcessResolveTests(unittest.TestCase):
     """Живой статус, учёт запуска и «Закрыть игру» видят один и тот же процесс."""
 
+    def setUp(self) -> None:
+        clear_resolve_cache()
+
+    def tearDown(self) -> None:
+        clear_resolve_cache()
+
     def _proc(self, name: str, cmdline: list[str] | None = None, pid: int = 10) -> mock.Mock:
         proc = mock.Mock()
         proc.info = {"name": name, "pid": pid}
@@ -2290,6 +2297,100 @@ class ProcessResolveTests(unittest.TestCase):
         self.assertTrue(closed["ok"], closed)
         java.terminate.assert_called_once()
         finder.terminate.assert_not_called()
+
+    def test_resolve_cache_hits_until_cleared_or_expired(self) -> None:
+        """Повторный резолв берётся из кэша, сброс и TTL заставляют снова читать имена."""
+        meta = GameMeta(slug="game", title="Game", process_name="Game.exe")
+        prof = GameProfile(process_name="Game.exe")
+        calls = {"n": 0}
+        clock = {"t": 1_000.0}
+
+        def _count(_meta: object, source: GameProfile) -> GameProfile:
+            calls["n"] += 1
+            updated = copy.copy(source)
+            updated.process_names = ["Game"]
+            return updated
+
+        with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+            "launcher.process_match._profile_with_macos_names", side_effect=_count
+        ), mock.patch("launcher.process_match.time.monotonic", side_effect=lambda: clock["t"]):
+            first = runtime_match_profile(meta, prof)
+            second = runtime_match_profile(meta, prof)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(second.process_names, ["Game"])
+            self.assertEqual(first.process_name, "Game.exe")
+            clock["t"] = 1_009.9
+            runtime_match_profile(meta, prof)
+            self.assertEqual(calls["n"], 1)
+            clock["t"] = 1_010.0
+            runtime_match_profile(meta, prof)
+            self.assertEqual(calls["n"], 2)
+            runtime_match_profile(meta, prof)
+            self.assertEqual(calls["n"], 2)
+            clear_resolve_cache()
+            runtime_match_profile(meta, prof)
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(prof.process_names, [])
+
+    def test_resolve_cache_evicts_least_recent(self) -> None:
+        """Сверх лимита вытесняется самая старая запись, недавние остаются."""
+        from tracker.io_utils import BoundedStatCache
+
+        calls: list[str] = []
+
+        def _count(_meta: object, source: GameProfile) -> GameProfile:
+            calls.append(source.process_name)
+            return source
+
+        small = BoundedStatCache(maxsize=2)
+        names = ("Alpha.exe", "Beta.exe", "Gamma.exe")
+        with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+            "launcher.process_match._RESOLVE_CACHE", small
+        ), mock.patch("launcher.process_match._profile_with_macos_names", side_effect=_count):
+            for name in names:
+                runtime_match_profile(
+                    GameMeta(slug="game", title="Game", process_name=name),
+                    GameProfile(process_name=name),
+                )
+            self.assertEqual(len(small), 2)
+            calls.clear()
+            runtime_match_profile(
+                GameMeta(slug="game", title="Game", process_name="Gamma.exe"),
+                GameProfile(process_name="Gamma.exe"),
+            )
+            runtime_match_profile(
+                GameMeta(slug="game", title="Game", process_name="Alpha.exe"),
+                GameProfile(process_name="Alpha.exe"),
+            )
+        self.assertEqual(calls, ["Alpha.exe"])
+
+    def test_games_dirty_clears_resolve_cache(self) -> None:
+        """Сохранение игры сбрасывает резолв, не дожидаясь десятисекундного TTL."""
+        from launcher.api import LauncherApi
+
+        meta = GameMeta(slug="game", title="Game", process_name="Game.exe")
+        prof = GameProfile(process_name="Game.exe")
+        calls = {"n": 0}
+
+        def _count(_meta: object, source: GameProfile) -> GameProfile:
+            calls["n"] += 1
+            return source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = LauncherApi(Path(tmp), asset_port=0)
+            try:
+                with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+                    "launcher.process_match._profile_with_macos_names", side_effect=_count
+                ):
+                    runtime_match_profile(meta, prof)
+                    runtime_match_profile(meta, prof)
+                    self.assertEqual(calls["n"], 1)
+                    api._games_dirty = False
+                    api._games_dirty = True
+                    runtime_match_profile(meta, prof)
+                    self.assertEqual(calls["n"], 2)
+            finally:
+                api._shutdown()
 
 
 class _AutoHost:

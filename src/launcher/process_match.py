@@ -12,18 +12,18 @@ process_names. Канонический process_name не меняется — �
 from __future__ import annotations
 
 import copy
-import threading
 import time
 from pathlib import Path
 
 import tracker.system_probe as system_probe
 from library.scanners.fs_probe import macos_launch_process_names
 from library.scanners.macos_bundle import stored_name_needs_macos_resolve
-from tracker.io_utils import has_symlink_in_path
+from tracker.io_utils import BoundedStatCache, has_symlink_in_path
 from tracker.models import GameProfile
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 __all__ = [
+    "clear_resolve_cache",
     "matching_game_processes",
     "runtime_match_profile",
     "snapshot_running_process_names",
@@ -31,13 +31,16 @@ __all__ = [
 
 _RESOLVE_TTL_SEC = 10.0
 _RESOLVE_CACHE_MAX = 256
+# Сигнатура постоянная: ключ уже содержит пути и имена, свежесть — по TTL в значении.
+_RESOLVE_SIG = None
 # psutil на macOS отдаёт comm не длиннее 15–16 символов. Jar/dll из cmdline не режутся.
 _COMM_LIMITS = (15, 16)
 _ResolveKey = tuple[str, str, str, tuple[str, ...]]
 # process_names копии и флаг «не матчить канонический process_name».
 _ResolveExtra = tuple[tuple[str, ...], bool]
-_RESOLVE_CACHE: dict[_ResolveKey, tuple[float, _ResolveExtra | None]] = {}
-_RESOLVE_LOCK = threading.Lock()
+_RESOLVE_CACHE: BoundedStatCache[_ResolveKey, tuple[float, _ResolveExtra | None]] = BoundedStatCache(
+    maxsize=_RESOLVE_CACHE_MAX,
+)
 
 
 def _comm_alias_source(name: str) -> bool:
@@ -239,14 +242,13 @@ def _apply_resolved_names(prof: GameProfile, extra: _ResolveExtra) -> GameProfil
     return updated
 
 
+def clear_resolve_cache() -> None:
+    """Сбрасывает кэш резолва имён. Вызывается, когда библиотека игр изменилась."""
+    _RESOLVE_CACHE.clear()
+
+
 def _remember_resolved(key: _ResolveKey, extra: _ResolveExtra | None) -> None:
-    now = time.monotonic()
-    with _RESOLVE_LOCK:
-        _RESOLVE_CACHE[key] = (now, extra)
-        if len(_RESOLVE_CACHE) <= _RESOLVE_CACHE_MAX:
-            return
-        oldest = min(_RESOLVE_CACHE, key=lambda item: _RESOLVE_CACHE[item][0])
-        _RESOLVE_CACHE.pop(oldest, None)
+    _RESOLVE_CACHE.set(key, _RESOLVE_SIG, (time.monotonic(), extra), copy_result=False)
 
 
 def runtime_match_profile(meta: object | None, prof: GameProfile, *, fresh: bool = False) -> GameProfile:
@@ -256,20 +258,20 @@ def runtime_match_profile(meta: object | None, prof: GameProfile, *, fresh: bool
     На macOS Mach-O, jar, dll и усечённый comm (15–16 символов) дописываются
     в process_names, в том числе если в профиле уже лежит полное имя бинарника.
     .exe, .app и имя лаунчера в матчинг не входят.
-    Файл профиля не меняется. Повторный разбор папки кэшируется на 10 с;
-    ``fresh=True`` читает диск сразу.
+    Файл профиля не меняется. Повторный разбор папки лежит в BoundedStatCache 10 с;
+    ``fresh=True`` читает диск сразу. Смена библиотеки сбрасывает кэш через
+    ``clear_resolve_cache()``.
     """
     if not IS_MACOS or meta is None:
         return prof
     key = _resolve_key(meta, prof)
     if not fresh:
         now = time.monotonic()
-        with _RESOLVE_LOCK:
-            hit = _RESOLVE_CACHE.get(key)
-        if hit is not None and (now - hit[0]) < _RESOLVE_TTL_SEC:
-            if hit[1] is None:
+        hit, cached = _RESOLVE_CACHE.get(key, _RESOLVE_SIG, copy_result=False)
+        if hit and cached is not None and (now - cached[0]) < _RESOLVE_TTL_SEC:
+            if cached[1] is None:
                 return prof
-            return _apply_resolved_names(prof, hit[1])
+            return _apply_resolved_names(prof, cached[1])
     resolved = _profile_with_macos_names(meta, prof)
     if resolved is prof:
         _remember_resolved(key, None)
