@@ -432,9 +432,7 @@ class TrackingController:
             daemon=False,
         )
         self._worker_thread.start()
-        if SUPPORTS_LIVE_TRACKING:
-            return True, "Трекинг запущен."
-        return True, "Учёт времени запуска включён."
+        return True, "Трекинг запущен."
 
     def is_worker_alive(self) -> bool:
         """Возвращает True, если фоновый поток трекинга ещё не завершился."""

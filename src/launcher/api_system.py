@@ -517,7 +517,7 @@ class SystemApiMixin:
             auto_res = set_autostart_enabled(want_auto)
             if not auto_res.get("ok"):
                 if want_auto or auto_res.get("supported", False):
-                    return api_err(str(auto_res.get("error") or "Не удалось изменить автозапуск Windows."))
+                    return api_err(str(auto_res.get("error") or "Не удалось изменить автозапуск."))
                 updates["autostart"] = False
             else:
                 updates["autostart"] = bool(auto_res.get("enabled", want_auto))

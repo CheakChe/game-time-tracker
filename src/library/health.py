@@ -228,7 +228,7 @@ INTEGRATION_SPECS: Dict[str, Tuple[str, str]] = {
     "horizon_local": ("Horizon локально", "local"),
     "emulators_local": ("Эмуляторы (RetroArch / RPCS3 / PCSX2)", "local"),
     "local_scan": ("Автоподхват управления (конфиги игр)", "local"),
-    "secrets_dpapi": ("Хранилище секретов (DPAPI / Связка ключей)", "local"),
+    "secrets_dpapi": ("Системное хранилище ключей", "local"),
     "storage_maintenance": ("Обслуживание хранилища библиотеки", "local"),
     "win_registry": ("Реестр Windows / PE-версия", "local"),
     "dxgi_ocr": ("Захват экрана (DXGI) и WinRT OCR", "local"),

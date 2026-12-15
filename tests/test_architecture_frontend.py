@@ -245,14 +245,13 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
         self.assertEqual(unknown, [], "Неподдерживаемые data-dyn-* атрибуты:\n" + "\n".join(unknown))
 
     def test_canonical_windows_copy_is_static_html(self):
-        """Подписи Windows заданы в index.html и не перезаписываются из JS при открытии модалок."""
+        """Подписи заданы в index.html и не переписываются из JS под конкретную ОС."""
         html = (UI_DIR / "index.html").read_text(encoding="utf-8")
         for phrase in (
-            "Системный трей и запуск Windows",
-            "Запускать автоматически при входе в Windows (HKCU Run)",
-            "Исполняемый файл (.exe)",
-            "C:\\Games\\...\\Game.exe",
-            "Имя процесса для трекера (.exe)",
+            "Запуск и фоновая работа",
+            "Автозапуск при входе в систему",
+            "Исполняемый файл",
+            "Имя процесса для трекера",
         ):
             self.assertIn(phrase, html)
         js = "\n".join(
@@ -264,9 +263,18 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             "_applyPlatformSettingsCopy",
             "appSettingsPlatformTitle",
             "manExeLabel",
-            'secretStore',
+            "secretStore",
         ):
             self.assertNotIn(marker, js)
+        ui = html + "\n" + js
+        for marker in (
+            "HKCU",
+            "Windows DPAPI",
+            "DPAPI-ключ",
+            "(.exe)",
+            "Game.exe",
+        ):
+            self.assertNotIn(marker, ui)
 
     def test_frontend_js_unit_helpers_via_node(self):
         """Юнит-проверка ключевых JS-хелперов (utils.js, state.js, applyDynamicStyles) через Node.js."""

@@ -212,13 +212,13 @@ async function refreshAppSettingsModal() {
   }
   if (hintEl) {
     if (!res.autostart_supported) {
-      hintEl.textContent = "Автозапуск и системный трей Windows недоступны в текущей ОС.";
+      hintEl.textContent = "Автозапуск недоступен в текущей ОС.";
     } else if (res.autostart_registered && !res.autostart_path_matches) {
-      hintEl.textContent = "Автозапуск включён в реестре, но указывает на другой путь — нажмите «Сохранить», чтобы обновить команду.";
+      hintEl.textContent = "Автозапуск включён, но указывает на другой путь — нажмите «Сохранить», чтобы обновить команду.";
     } else if (res.autostart_registered) {
-      hintEl.textContent = "Автозапуск активен (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).";
+      hintEl.textContent = "Автозапуск при входе в систему активен.";
     } else {
-      hintEl.textContent = "При сворачивании в трей открыть окно или выйти можно через иконку в области уведомлений.";
+      hintEl.textContent = "При сворачивании открыть окно или выйти можно через иконку приложения.";
     }
   }
 }

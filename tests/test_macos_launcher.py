@@ -272,7 +272,7 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertFalse(caps["keychain"])
 
     def test_pick_exe_dialog_filter_follows_platform(self) -> None:
-        """На macOS диалог ручного добавления предлагает .app, на остальных ОС — .exe."""
+        """Подпись диалога одна — «Исполняемый файл»; маска *.app или *.exe зависит от ОС."""
         from launcher.api import LauncherApi
 
         captured: dict[str, object] = {}
@@ -294,12 +294,30 @@ class MacosLoginAndMenuTests(unittest.TestCase):
                     cancelled = api.pick_exe_file()
                 self.assertFalse(cancelled["ok"])
                 self.assertTrue(cancelled.get("cancelled"))
-                self.assertEqual(captured["file_types"], ("Приложения (*.app)", "Все файлы (*.*)"))
+                self.assertEqual(captured["file_types"], ("Исполняемый файл (*.app)", "Все файлы (*.*)"))
                 with mock.patch("launcher.api_library.IS_MACOS", False):
                     api.pick_exe_file()
-                self.assertEqual(captured["file_types"], ("Исполняемые файлы (*.exe)", "Все файлы (*.*)"))
+                self.assertEqual(captured["file_types"], ("Исполняемый файл (*.exe)", "Все файлы (*.*)"))
             finally:
                 api._shutdown()
+
+    def test_tracking_start_message_matches_windows_copy(self) -> None:
+        """Без захвата экрана старт трекинга сообщает ту же фразу, что и на Windows."""
+        from launcher.tracking_loop import TrackingController
+
+        lib = mock.Mock()
+        prof = mock.Mock(enabled=True)
+        lib.list_games.return_value = [(mock.Mock(), prof)]
+        ctrl = TrackingController(lib, threading.Lock(), lambda _msg: None, lambda: None)
+        with (
+            mock.patch("launcher.tracking_loop.threading.Thread") as thread_cls,
+            mock.patch("launcher.tracking_loop.SUPPORTS_LIVE_TRACKING", False),
+        ):
+            thread_cls.return_value = mock.Mock()
+            ok, msg = ctrl.start()
+        self.assertTrue(ok)
+        self.assertEqual(msg, "Трекинг запущен.")
+        ctrl.running = False
 
     @unittest.skipUnless(sys.platform == "darwin", "LaunchAgent только на macOS")
     def test_login_agent_roundtrip_does_not_use_winreg(self) -> None:

@@ -64,9 +64,9 @@ class LibraryApiMixin:
         if win_err:
             return win_err
         file_types = (
-            ("Приложения (*.app)", "Все файлы (*.*)")
+            ("Исполняемый файл (*.app)", "Все файлы (*.*)")
             if IS_MACOS
-            else ("Исполняемые файлы (*.exe)", "Все файлы (*.*)")
+            else ("Исполняемый файл (*.exe)", "Все файлы (*.*)")
         )
         p = open_file_dialog(
             self._window,

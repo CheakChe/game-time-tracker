@@ -25,7 +25,7 @@
         <button type="button" class="nav-tab" data-action="nav-set" data-nav="analytics">Аналитика</button>
       </nav>
       <div class="top-actions">
-        <button type="button" id="appSettingsBtn" class="btn" title="Настройки приложения (трей, автозапуск, перенос)"
+        <button type="button" id="appSettingsBtn" class="btn" title="Настройки приложения (автозапуск, перенос)"
           data-action="app-settings-open">Настройки</button>
         <button type="button" id="backupBtn" class="btn" title="Резервное копирование (.zip) и оптимизация хранилища"
           data-action="backup-open">Бэкап</button>
@@ -165,17 +165,17 @@
           <input id="manTitle" type="text" placeholder="Например: Hollow Knight" />
         </div>
         <div class="field">
-          <label id="manExeLabel">Исполняемый файл (.exe)</label>
+          <label id="manExeLabel">Исполняемый файл</label>
           <div class="u-d-flex u-gap-8px">
-            <input class="u-flex-1" id="manExePath" type="text" placeholder="C:\Games\...\Game.exe" />
+            <input class="u-flex-1" id="manExePath" type="text" placeholder="Путь к файлу игры" />
             <button type="button" class="btn" data-action="manual-pick-exe">Обзор...</button>
           </div>
-          <div class="u-fs-11d5px u-c-text-dim u-mt-4px" id="manExeHint">Укажите путь к .exe — по нему
+          <div class="u-fs-11d5px u-c-text-dim u-mt-4px" id="manExeHint">Укажите путь к исполняемому файлу — по нему
             автоматически определятся размер, дата обновления и версия игры.</div>
         </div>
         <div class="field">
-          <label id="manProcLabel">Имя процесса для трекера (.exe)</label>
-          <input id="manProc" type="text" placeholder="Game.exe" />
+          <label id="manProcLabel">Имя процесса для трекера</label>
+          <input id="manProc" type="text" placeholder="Game" />
         </div>
         <div class="field">
           <label>Аргументы запуска (опционально)</label>
@@ -215,11 +215,11 @@
           <button type="button" class="btn" data-action="import-clear-text">Очистить</button>
         </div>
         <div class="field">
-          <textarea id="importJsonText" rows="12" placeholder='{"process_name": "Game.exe", ...}'></textarea>
+          <textarea id="importJsonText" rows="12" placeholder='{"process_name": "Game", ...}'></textarea>
         </div>
         <label class="check-row">
           <input id="importApplySelected" type="checkbox" checked />
-          Применить к текущей выбранной игре (сохранить её .exe и пути логов)
+          Применить к текущей выбранной игре (сохранить её исполняемый файл и пути логов)
         </label>
         <label class="check-row">
           <input id="importMergeDefaults" type="checkbox" />
@@ -837,25 +837,25 @@
       </div>
       <div class="modal-body u-d-flex u-flex-column u-gap-14px">
         <div class="u-d-flex u-flex-column u-gap-10px u-p-12px-14px u-br-10px u-bg-bg-input u-bd-1px-solid-border">
-          <div id="appSettingsPlatformTitle" class="u-fs-13d5px u-fw-700 u-c-text-strong">Системный трей и запуск Windows</div>
+          <div id="appSettingsPlatformTitle" class="u-fs-13d5px u-fw-700 u-c-text-strong">Запуск и фоновая работа</div>
           <label class="check-row u-fs-12d5px">
             <input id="appSettingCloseToTrayCb" type="checkbox" />
-            <span id="appSettingCloseToTrayText">Сворачивать в системный трей при закрытии окна (трекер продолжит работу в фоне)</span>
+            <span id="appSettingCloseToTrayText">Сворачивать при закрытии окна (приложение продолжит работу в фоне)</span>
           </label>
           <label class="check-row u-fs-12d5px">
             <input id="appSettingStartMinCb" type="checkbox" />
-            <span id="appSettingStartMinText">Запускать свёрнутым в трей при автозапуске Windows</span>
+            <span id="appSettingStartMinText">Запускать свёрнутым при автозапуске</span>
           </label>
           <label class="check-row u-fs-12d5px">
             <input id="appSettingAutostartCb" type="checkbox" />
-            <span id="appSettingAutostartText">Запускать автоматически при входе в Windows (HKCU Run)</span>
+            <span id="appSettingAutostartText">Автозапуск при входе в систему</span>
           </label>
           <div id="appSettingsAutostartHint" class="u-fs-12px u-c-text-dim u-lh-1d45"></div>
         </div>
         <div class="u-d-flex u-flex-column u-gap-10px u-p-12px-14px u-br-10px u-bg-bg-input u-bd-1px-solid-border">
           <div class="u-fs-13d5px u-fw-700 u-c-text-strong">Перенос настроек приложения (JSON)</div>
           <div class="u-fs-12px u-c-text-dim u-lh-1d45">
-            Экспорт и импорт фильтров/сортировки UI, сетевой политики, параметров трея и расписания авто-бэкапа.
+            Экспорт и импорт фильтров/сортировки UI, сетевой политики и расписания авто-бэкапа.
             API-ключи, локальные пути и автозапуск системы не переносятся и не перезаписываются.
           </div>
           <div class="u-d-flex u-items-center u-justify-flex-end u-gap-8px u-flex-wrap">

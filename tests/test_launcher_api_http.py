@@ -2982,11 +2982,12 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 api._shutdown()
 
-    def test_storage_modal_autostart_registry_path_escaped(self):
-        r"""Путь реестра HKCU\... в storage_modal.js корректно экранирован двойными обратными слэшами."""
+    def test_storage_modal_autostart_hint_is_platform_neutral(self):
+        """Подсказка автозапуска не называет реестр и одинакова на всех ОС."""
         js_src = Path("src/ui/js/storage_modal.js").read_text(encoding="utf-8")
-        expected = r"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-        self.assertIn(expected, js_src)
+        self.assertIn("Автозапуск при входе в систему активен.", js_src)
+        self.assertNotIn("HKCU", js_src)
+        self.assertNotIn("реестр", js_src.lower())
 
     def test_json_file_import_handles_utf8_bom_and_autostart_platform_guard(self):
         """read_json_file_dialog и import_app_settings_json корректно читают UTF-8 BOM, а autostart без Windows не открывает реестр."""

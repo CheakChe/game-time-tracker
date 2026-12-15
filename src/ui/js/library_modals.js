@@ -282,21 +282,21 @@ function _renderNetRaKeyStatus(pol) {
     if (raInp) raInp.placeholder = "Ключ сохранён — оставьте пустым, чтобы не менять";
     if (stEl) {
       stEl.textContent = protectedKey
-        ? "✓ Ключ сохранён и защищён через Windows DPAPI. Оставьте поле пустым, чтобы не менять."
+        ? "✓ Ключ сохранён в системном хранилище ключей. Оставьте поле пустым, чтобы не менять."
         : "✓ Ключ сохранён. Оставьте поле пустым, чтобы не менять.";
     }
     setHidden(clrBtn, false);
   } else if (unreadable) {
     if (raInp) raInp.placeholder = "Введите новый ключ с retroachievements.org/settings";
     if (stEl) {
-      stEl.textContent = "⚠ Сохранённый DPAPI-ключ не удалось расшифровать (возможно, профиль перенесён с другого ПК). Введите ключ заново или очистите его.";
+      stEl.textContent = "⚠ Сохранённый ключ не удалось прочитать из системного хранилища (возможно, профиль перенесён с другого ПК). Введите ключ заново или очистите его.";
     }
     setHidden(clrBtn, false);
   } else {
     if (raInp) raInp.placeholder = "Вставьте ключ с retroachievements.org/settings";
     if (stEl) {
       stEl.textContent = dpapiAvail
-        ? "Ключ не задан. При сохранении будет зашифрован через Windows DPAPI."
+        ? "Ключ не задан. При сохранении он будет записан в системное хранилище ключей."
         : "Ключ не задан.";
     }
     setHidden(clrBtn, true);
@@ -451,7 +451,7 @@ async function confirmAddManual() {
   const proc = document.getElementById("manProc").value.trim();
   const args = document.getElementById("manArgs").value.trim();
   const fetchCover = document.getElementById("manFetchCover").checked;
-  if (!title && !proc) { showToast("Укажите название или .exe"); return; }
+  if (!title && !proc) { showToast("Укажите название или исполняемый файл"); return; }
   closeModal("manualModal");
   const chosen = (fetchCover && _manSelectedCandIdx >= 0 && _manCandidates[_manSelectedCandIdx])
     ? _manCandidates[_manSelectedCandIdx]

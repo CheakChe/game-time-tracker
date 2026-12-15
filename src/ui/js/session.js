@@ -74,7 +74,7 @@ function renderOverviewSubtab(container, g) {
       <div class="card">
         <div class="card-title">Детали</div>
         <div class="detail-row"><span class="detail-k">Магазин</span><span class="detail-v">${esc(storeLabel(m.store))}</span></div>
-        <div class="detail-row"><span class="detail-k">Процесс (.exe)</span><span class="detail-v u-ff-consolas-monospace">${esc(m.process_name)}</span></div>
+        <div class="detail-row"><span class="detail-k">Процесс</span><span class="detail-v u-ff-consolas-monospace">${esc(m.process_name)}</span></div>
         <div class="detail-row"><span class="detail-k">Разработчик</span><span class="detail-v">${esc(m.developer || "—")}</span></div>
         <div class="detail-row"><span class="detail-k">Дата выхода</span><span class="detail-v">${esc(fmtReleaseDate(m.release_date))}</span></div>
         <div class="detail-row"><span class="detail-k">Прохождение (HLTB)</span><span class="detail-v">${(() => {

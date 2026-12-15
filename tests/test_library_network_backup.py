@@ -1322,6 +1322,10 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 self.assertNotEqual(after["status"], "error")
 
                 # secrets_dpapi тоже переходит в ok после успешного protect/unprotect
+                self.assertEqual(
+                    l_net.INTEGRATION_SPECS["secrets_dpapi"][0],
+                    "Системное хранилище ключей",
+                )
                 l_net.INTEGRATION_HEALTH.record_error("secrets_dpapi", "unprotect", "fail")
                 l_sec.set_secret_backend(lambda b: b[::-1], lambda b: b[::-1])
                 try:

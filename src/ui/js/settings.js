@@ -86,10 +86,10 @@ function renderSettingsSubtab(container, g) {
 
       <div class="form-grid u-mb-14px">
         <div class="field"><label>Название игры</label><input id="setTitle" type="text" value="${esc(m.title)}" /></div>
-        <div class="field"><label>Процесс для трекера (.exe)</label><input id="setProc" type="text" value="${esc(p.process_name)}" /></div>
-        <div class="field"><label>Путь к .exe (для кнопки Играть)</label><input id="setExePath" type="text" value="${esc(m.executable_path)}" /></div>
+        <div class="field"><label>Процесс для трекера</label><input id="setProc" type="text" value="${esc(p.process_name)}" /></div>
+        <div class="field"><label>Путь к исполняемому файлу (для кнопки Играть)</label><input id="setExePath" type="text" value="${esc(m.executable_path)}" /></div>
         <div class="field"><label>URI запуска (Steam / Epic / Xbox / Ubisoft / EA)</label><input id="setLaunchUri" type="text" value="${esc(m.launch_uri)}" /></div>
-        <div class="field"><label>Доп. процессы (.exe через запятую)</label><input id="setProcNames" type="text" value="${esc((p.process_names || []).join(", "))}" placeholder="launcher.exe, game_dx12.exe" /></div>
+        <div class="field"><label>Доп. процессы (через запятую)</label><input id="setProcNames" type="text" value="${esc((p.process_names || []).join(", "))}" placeholder="launcher, game" /></div>
         <div class="field"><label>Фильтр заголовка окна (необязательно)</label><input id="setWinTitleFilter" type="text" value="${esc(p.window_title_filter || "")}" placeholder="Например: Final Fantasy" /></div>
         <div class="field">
           <label>Статус прохождения</label>
