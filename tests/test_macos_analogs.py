@@ -712,6 +712,36 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertTrue(disabled["ok"], disabled)
             self.assertFalse(plist.exists())
 
+    def test_login_agent_errors_do_not_mention_windows_registry(self) -> None:
+        """Сбой записи и удаления LaunchAgent не ссылается на реестр Windows."""
+        from launcher.macos_login import set_macos_login_enabled
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "GameTimeTracker"
+            exe.write_text("bin", encoding="utf-8")
+            agents = root / "LaunchAgents"
+            agents.mkdir()
+            plist = agents / "com.gametimetracker.launcher.plist"
+            plist.write_text("plist", encoding="utf-8")
+            with mock.patch.object(Path, "unlink", side_effect=OSError("denied")):
+                removed = set_macos_login_enabled(
+                    False, agents_dir=agents, frozen=True, executable=exe, app_dir=root
+                )
+            self.assertFalse(removed["ok"])
+            self.assertNotIn("Windows", removed["error"])
+            self.assertNotIn("реестр", removed["error"])
+            self.assertIn("автозапуск системы", removed["error"])
+
+            with mock.patch("launcher.macos_login.atomic_write_bytes", side_effect=OSError("denied")):
+                written = set_macos_login_enabled(
+                    True, agents_dir=agents, frozen=True, executable=exe, app_dir=root
+                )
+            self.assertFalse(written["ok"])
+            self.assertNotIn("Windows", written["error"])
+            self.assertNotIn("реестр", written["error"])
+            self.assertIn("автозапуск системы", written["error"])
+
     def test_status_menu_labels_and_dispatch(self) -> None:
         from launcher.macos_status import MacStatusController, build_status_menu_labels
 

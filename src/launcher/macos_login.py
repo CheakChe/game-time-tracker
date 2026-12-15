@@ -139,7 +139,7 @@ def set_macos_login_enabled(
                 "supported": True,
                 "enabled": True,
                 "command": "",
-                "error": f"Не удалось удалить автозапуск из реестра Windows: {exc}",
+                "error": f"Не удалось удалить автозапуск системы: {exc}",
             }
         _bootout_live_agent(folder)
         return {"ok": True, "supported": True, "enabled": False, "command": ""}
@@ -169,7 +169,7 @@ def set_macos_login_enabled(
             "supported": True,
             "enabled": False,
             "command": "",
-            "error": f"Не удалось записать автозапуск в реестр Windows: {exc}",
+            "error": f"Не удалось записать автозапуск системы: {exc}",
         }
     return {
         "ok": True,
