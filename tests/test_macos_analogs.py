@@ -426,9 +426,15 @@ class MacosLockTests(unittest.TestCase):
                     time.sleep(0.05)
                 else:
                     self.fail("держатель блокировки не записал pid")
-                with mock.patch.object(rt, "APP_DIR", root), mock.patch.object(rt, "IS_WINDOWS", False):
+                with (
+                    mock.patch.object(rt, "APP_DIR", root),
+                    mock.patch.object(rt, "IS_WINDOWS", False),
+                    mock.patch.object(rt, "_post_show_window_notification", return_value=True) as posted,
+                ):
                     self.assertFalse(rt.acquire_single_instance("Game Time Tracker"))
                 self.assertEqual(lock.read_text(encoding="utf-8").strip(), "424242")
+                if sys.platform == "darwin":
+                    posted.assert_called_once()
             finally:
                 proc.kill()
                 proc.wait(timeout=5)
@@ -436,6 +442,176 @@ class MacosLockTests(unittest.TestCase):
                 if handle not in (None, 0) and hasattr(handle, "close"):
                     handle.close()
                     rt._SINGLE_INSTANCE_HANDLE = None
+
+    def test_second_instance_asks_running_copy_to_show_window(self) -> None:
+        """Повторный запуск шлёт тот же сигнал, что трей Windows, и не переписывает lock-файл."""
+        import types
+
+        from launcher import runtime as rt
+
+        events: list[tuple] = []
+
+        class _RunningApp:
+            def activateWithOptions_(self, options: int) -> None:
+                events.append(("activate", int(options)))
+
+        class _Running:
+            @staticmethod
+            def runningApplicationWithProcessIdentifier_(pid: int):
+                events.append(("lookup", int(pid)))
+                return _RunningApp() if int(pid) == 424242 else None
+
+        class _Center:
+            @staticmethod
+            def defaultCenter():
+                return _Center
+
+            @staticmethod
+            def postNotificationName_object_userInfo_deliverImmediately_(name, obj, info, immediate) -> None:
+                events.append(("post", name, obj, info, bool(immediate)))
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSRunningApplication = _Running
+        appkit.NSApplicationActivateIgnoringOtherApps = 2
+        appkit.NSApplicationActivateAllWindows = 1
+        foundation = types.ModuleType("Foundation")
+        foundation.NSDistributedNotificationCenter = _Center
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / ".launcher.lock"
+            lock.write_text("424242", encoding="utf-8")
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
+            ):
+                rt._activate_locked_macos_instance(lock)
+            self.assertEqual(lock.read_text(encoding="utf-8").strip(), "424242")
+        self.assertEqual(
+            events,
+            [
+                ("post", rt.SHOW_WINDOW_SIGNAL, None, None, True),
+                ("lookup", 424242),
+                ("activate", 3),
+            ],
+        )
+
+    def test_missing_running_app_still_posts_show_without_touching_lock(self) -> None:
+        """Даже если pid в файле уже не процесс, живая копия получает просьбу показать окно."""
+        import types
+
+        from launcher import runtime as rt
+
+        events: list[str] = []
+
+        class _Running:
+            @staticmethod
+            def runningApplicationWithProcessIdentifier_(_pid: int):
+                events.append("lookup")
+                return None
+
+        class _Center:
+            @staticmethod
+            def defaultCenter():
+                return _Center
+
+            @staticmethod
+            def postNotificationName_object_userInfo_deliverImmediately_(*_args) -> None:
+                events.append("post")
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSRunningApplication = _Running
+        appkit.NSApplicationActivateIgnoringOtherApps = 2
+        appkit.NSApplicationActivateAllWindows = 1
+        foundation = types.ModuleType("Foundation")
+        foundation.NSDistributedNotificationCenter = _Center
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / ".launcher.lock"
+            lock.write_text("7", encoding="utf-8")
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
+            ):
+                rt._activate_locked_macos_instance(lock)
+            self.assertEqual(lock.read_text(encoding="utf-8").strip(), "7")
+        self.assertEqual(events, ["post", "lookup"])
+
+    def test_dock_window_is_deminiaturized_without_unzooming(self) -> None:
+        """Свёрнутое в Dock окно разворачивается, развёрнутое на весь экран не уменьшается."""
+        import types
+
+        from launcher import runtime as rt
+
+        calls: list[str] = []
+
+        class _Mini:
+            def isMiniaturized(self) -> bool:
+                return True
+
+            def deminiaturize_(self, sender) -> None:
+                calls.append(f"demini:{sender!r}")
+
+            def zoom_(self, _sender) -> None:
+                calls.append("zoom")
+
+        class _Zoomed:
+            def isMiniaturized(self) -> bool:
+                return False
+
+            def deminiaturize_(self, _sender) -> None:
+                calls.append("demini-zoomed")
+
+            def zoom_(self, _sender) -> None:
+                calls.append("zoom")
+
+        class _App:
+            def windows(self):
+                return [_Zoomed(), _Mini()]
+
+        class _Thread:
+            @staticmethod
+            def isMainThread() -> bool:
+                return True
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSApp = _App()
+        foundation = types.ModuleType("Foundation")
+        foundation.NSThread = _Thread
+        with (
+            mock.patch.object(rt, "IS_WINDOWS", False),
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
+        ):
+            self.assertTrue(rt.focus_existing_launcher_window("Game Time Tracker", via_tray=False))
+        self.assertEqual(calls, ["demini:None"])
+
+    def test_show_signal_uses_the_same_open_path_as_the_menu(self) -> None:
+        """Сигнал повторного запуска вызывает window.show(), как пункт «Открыть», и не вызывает restore()."""
+        from launcher.macos_status import MacStatusController
+        from launcher.main import _status_callbacks
+
+        shown: list[str] = []
+
+        class _Win:
+            def show(self) -> None:
+                shown.append("show")
+
+            def restore(self) -> None:
+                shown.append("restore")
+
+            def maximize(self) -> None:
+                shown.append("maximize")
+
+        on_show, _toggle, _quit, _running = _status_callbacks(
+            win_title="Game Time Tracker",
+            api=mock.Mock(_tracking_running=False),
+            get_window=lambda: _Win(),
+            force_quit_event=threading.Event(),
+            cleanup_once=lambda: None,
+        )
+        menu = MacStatusController(on_show=on_show)
+        with mock.patch("launcher.main.focus_existing_launcher_window", return_value=True) as focus:
+            self.assertTrue(menu.dispatch("open"))
+        self.assertEqual(shown, ["show"])
+        focus.assert_called_once_with("Game Time Tracker", via_tray=False)
 
 
 class MacosLoginAndMenuTests(unittest.TestCase):
@@ -604,6 +780,64 @@ class MacStatusControllerTests(unittest.TestCase):
             tools = pyobjc_tools
         modules = {"AppKit": appkit, "Foundation": foundation, "PyObjCTools": tools}
         return modules, removed, scheduled
+
+    def test_show_notification_calls_the_open_callback(self) -> None:
+        """Слушатель строки меню на сигнал повторного запуска вызывает тот же показ, что пункт «Открыть»."""
+        import launcher.macos_status as status
+        from launcher.runtime import SHOW_WINDOW_SIGNAL
+
+        recorded: dict[str, object] = {}
+        seen: list[str] = []
+
+        class _Center:
+            @staticmethod
+            def defaultCenter():
+                return _Center
+
+            @staticmethod
+            def addObserver_selector_name_object_(observer, selector, name, obj) -> None:
+                recorded["add"] = (observer, selector, name, obj)
+
+            @staticmethod
+            def removeObserver_(observer) -> None:
+                recorded["removed"] = observer
+
+        class _NSObject:
+            @classmethod
+            def alloc(cls):
+                return cls.__new__(cls)
+
+        def _objc_super(_cls, obj):
+            proxy = mock.Mock()
+            proxy.init.return_value = obj
+            return proxy
+
+        objc_mod = mock.Mock()
+        objc_mod.super = _objc_super
+        modules, _removed, _scheduled = self._patched_status_runtime(main_thread=True)
+        modules["objc"] = objc_mod
+        modules["Foundation"].NSObject = _NSObject
+        modules["Foundation"].NSDistributedNotificationCenter = _Center
+        saved = status._DELEGATE_CLS
+        status._DELEGATE_CLS = None
+        try:
+            with (
+                mock.patch.dict(sys.modules, modules),
+                mock.patch.object(sys, "platform", "darwin"),
+            ):
+                menu = status.MacStatusController(on_show=lambda: seen.append("open"))
+                self.assertTrue(menu.start())
+                observer, selector, name, obj = recorded["add"]
+                self.assertIs(observer, menu._delegate)
+                self.assertEqual(selector, "onShowRequested:")
+                self.assertEqual(name, SHOW_WINDOW_SIGNAL)
+                self.assertIsNone(obj)
+                menu._delegate.onShowRequested_(None)
+                self.assertEqual(seen, ["open"])
+                menu.stop()
+                self.assertIs(recorded["removed"], observer)
+        finally:
+            status._DELEGATE_CLS = saved
 
     def test_delegate_class_is_created_once(self) -> None:
         """Повторный start() и второй экземпляр не объявляют ObjC-класс заново."""

@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from launcher.runtime import APP_ICON_ICO_PATH, APP_ICON_PNG_PATH, boot_log, ensure_ico_from_png
+from launcher.runtime import APP_ICON_ICO_PATH, APP_ICON_PNG_PATH, SHOW_WINDOW_SIGNAL, boot_log, ensure_ico_from_png
 from tracker.capture import IS_WINDOWS
 
 __all__ = [
@@ -31,7 +31,7 @@ __all__ = [
 ]
 
 TRAY_WINDOW_CLASS: str = "GameTimeTrackerTrayWnd"
-TRAY_SHOW_WINDOW_MSG_NAME: str = "GameTimeTracker_ShowWindow"
+TRAY_SHOW_WINDOW_MSG_NAME: str = SHOW_WINDOW_SIGNAL
 
 CMD_OPEN: int = 1001
 CMD_TOGGLE_TRACKING: int = 1002

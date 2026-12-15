@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from launcher.runtime import boot_log
+from launcher.runtime import SHOW_WINDOW_SIGNAL, boot_log
 
 __all__ = ["MacStatusController", "build_status_menu_labels"]
 
@@ -73,6 +73,11 @@ def _status_delegate_class():
                 if ctrl is not None:
                     ctrl.dispatch("quit")
 
+            def onShowRequested_(self, _notification) -> None:
+                ctrl = self.controller
+                if ctrl is not None:
+                    ctrl.dispatch("open")
+
         _DELEGATE_CLS = StatusMenuDelegate
         return StatusMenuDelegate
 
@@ -100,6 +105,7 @@ class MacStatusController:
         self._item = None
         self._delegate = None
         self._active = False
+        self._watching_show = False
 
     @property
     def is_active(self) -> bool:
@@ -163,6 +169,7 @@ class MacStatusController:
             self._delegate = delegate
             self._item = item
             self._active = True
+            self._watching_show = _bind_show_observer(delegate)
             return True
         except Exception as exc:
             boot_log(f"[MENU] Не удалось создать иконку в строке меню: {type(exc).__name__}: {exc}")
@@ -176,9 +183,14 @@ class MacStatusController:
         нестабилен: если поток уже главный — снимаем сразу, иначе через callAfter.
         """
         item = self._item
+        delegate = self._delegate
+        watching = self._watching_show
         self._item = None
         self._delegate = None
         self._active = False
+        self._watching_show = False
+        if watching and delegate is not None:
+            _unbind_show_observer(delegate)
         if item is None or sys.platform != "darwin":
             return
         _remove_status_item(item)
@@ -198,6 +210,33 @@ class MacStatusController:
             button.setTitle_("GTT")
         if button is not None and hasattr(button, "setToolTip_"):
             button.setToolTip_("Game Time Tracker")
+
+
+def _bind_show_observer(delegate: object) -> bool:
+    """Слушает тот же сигнал, что трей Windows получает как GameTimeTracker_ShowWindow."""
+    try:
+        from Foundation import NSDistributedNotificationCenter
+
+        NSDistributedNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+            delegate,
+            "onShowRequested:",
+            SHOW_WINDOW_SIGNAL,
+            None,
+        )
+        return True
+    except (ImportError, OSError, AttributeError, TypeError, ValueError) as exc:
+        boot_log(f"[MENU] Не удалось слушать повторный запуск: {type(exc).__name__}")
+        return False
+
+
+def _unbind_show_observer(delegate: object) -> None:
+    """Снимает слушатель показа. Повторный stop этим делегатом больше не пользуется."""
+    try:
+        from Foundation import NSDistributedNotificationCenter
+
+        NSDistributedNotificationCenter.defaultCenter().removeObserver_(delegate)
+    except (ImportError, OSError, AttributeError, TypeError, ValueError) as exc:
+        boot_log(f"[MENU] Не удалось снять слушатель повторного запуска: {type(exc).__name__}")
 
 
 def _is_appkit_main_thread() -> bool:

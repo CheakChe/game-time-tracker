@@ -7,7 +7,9 @@ r"""
   и встроенные иконки) для корректной работы как из исходников, так и в PyInstaller;
 - пошаговое логирование старта в launcher_boot.log и перенаправление stdout/stderr под pythonw.exe;
 - Win32 single-instance mutex, установку AppUserModelID и иконки окна (.ico из .png),
-  проверку maximized-состояния, мягкое закрытие окон через WM_CLOSE и открытие путей в ОС.
+  проверку maximized-состояния, мягкое закрытие окон через WM_CLOSE и открытие путей в ОС;
+- на macOS повторный запуск тем же сигналом `GameTimeTracker_ShowWindow` просит уже
+  открытый экземпляр показать окно и развернуть его из Dock, без записи на диск.
 """
 
 from __future__ import annotations
@@ -62,9 +64,13 @@ __all__ = [
     "open_path_in_os",
     "resolve_runtime_paths",
     "send_win32_wm_close",
+    "SHOW_WINDOW_SIGNAL",
     "set_win32_app_id",
     "show_fatal_box",
 ]
+
+# Одно имя и для Win32 RegisterWindowMessage, и для уведомления между процессами macOS.
+SHOW_WINDOW_SIGNAL: str = "GameTimeTracker_ShowWindow"
 
 APP_VERSION: str = "1.1.0"
 IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
@@ -554,16 +560,71 @@ def is_win32_window_maximized(title: str) -> Optional[bool]:
     return None
 
 
+def _on_appkit_main_thread() -> bool:
+    """True на главном потоке. Если AppKit ещё не импортирован — считаем текущий поток главным."""
+    try:
+        from Foundation import NSThread
+
+        return bool(NSThread.isMainThread())
+    except (ImportError, OSError, AttributeError, TypeError):
+        return True
+
+
+def _raise_own_macos_windows_now() -> bool:
+    """Разворачивает окна этого процесса из Dock. `sharedApplication` не вызывает и на диск не пишет."""
+    try:
+        from AppKit import NSApp
+    except ImportError as exc:
+        boot_log(f"AppKit недоступен, свёрнутое окно не развёрнуто: {exc}")
+        return False
+    app = NSApp() if callable(NSApp) else NSApp
+    if app is None:
+        return False
+    try:
+        windows = list(app.windows() or [])
+    except (OSError, AttributeError, TypeError) as exc:
+        boot_log(f"Не удалось получить окна уже запущенной копии: {type(exc).__name__}")
+        return False
+    restored = False
+    for window in windows:
+        try:
+            if not window.isMiniaturized():
+                continue
+            window.deminiaturize_(None)
+            restored = True
+        except (OSError, AttributeError, TypeError) as exc:
+            boot_log(f"Не удалось развернуть окно из Dock: {type(exc).__name__}")
+    return restored
+
+
+def _raise_own_macos_windows() -> bool:
+    """Аналог ShowWindow(SW_RESTORE) для своих окон. Чужой процесс этим вызовом не поднимается."""
+    if sys.platform != "darwin":
+        return False
+    if _on_appkit_main_thread():
+        return _raise_own_macos_windows_now()
+    try:
+        from PyObjCTools import AppHelper
+
+        AppHelper.callAfter(_raise_own_macos_windows_now)
+        return True
+    except (ImportError, OSError, AttributeError, TypeError) as exc:
+        boot_log(f"Не удалось запланировать разворот окна из Dock: {type(exc).__name__}")
+        return False
+
+
 def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray: bool = True) -> bool:
-    """Активирует уже запущенное окно лаунчера (при via_tray=True пробуждает его через системный трей)."""
+    """Показывает уже запущенное окно: на Windows через трей или ShowWindow, на macOS разворачивает свои окна из Dock."""
     if not IS_WINDOWS:
+        if sys.platform == "darwin":
+            return _raise_own_macos_windows()
         return False
     try:
         user32 = _load_win32_user32()
         if via_tray:
             tray_hwnd = user32.FindWindowW("GameTimeTrackerTrayWnd", None)
             if tray_hwnd:
-                show_msg = user32.RegisterWindowMessageW("GameTimeTracker_ShowWindow")
+                show_msg = user32.RegisterWindowMessageW(SHOW_WINDOW_SIGNAL)
                 if show_msg:
                     user32.PostMessageW(tray_hwnd, show_msg, 0, 0)
                     return True
@@ -582,31 +643,66 @@ def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray
     return False
 
 
-def _activate_locked_macos_instance(lock_path: Path) -> None:
-    """Поднимает уже запущенное окно, если второй экземпляр не получил flock."""
-    if sys.platform != "darwin":
-        return
-    pid = 0
+def _read_lock_pid(lock_path: Path) -> int:
+    """Читает pid из lock-файла. При ошибке возвращает 0 и файл не меняет."""
     try:
         text = read_text_bounded(lock_path, 64, errors="replace").strip()
-        pid = int(text) if text.isdigit() else 0
+        return int(text) if text.isdigit() else 0
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         boot_log(f"Не удалось прочитать pid уже запущенного экземпляра: {type(exc).__name__}")
-        return
-    if pid <= 0 or pid == os.getpid():
-        return
+        return 0
+
+
+def _post_show_window_notification() -> bool:
+    """Просит уже запущенную копию показать окно. На диск не пишет."""
     try:
-        from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
+        from Foundation import NSDistributedNotificationCenter
+    except ImportError as exc:
+        boot_log(f"Foundation недоступен, окно уже запущенной копии не поднято: {exc}")
+        return False
+    try:
+        center = NSDistributedNotificationCenter.defaultCenter()
+        center.postNotificationName_object_userInfo_deliverImmediately_(
+            SHOW_WINDOW_SIGNAL,
+            None,
+            None,
+            True,
+        )
+        return True
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
+        boot_log(f"Не удалось попросить уже запущенную копию показать окно: {type(exc).__name__}")
+        return False
+
+
+def _activate_macos_application(pid: int) -> None:
+    """Выводит процесс на передний план. Скрытое и свёрнутое окно поднимает сама эта копия."""
+    try:
+        import AppKit
     except ImportError as exc:
         boot_log(f"AppKit недоступен, окно уже запущенной копии не поднято: {exc}")
         return
     try:
-        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
         if app is None:
             return
-        app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
-    except (OSError, AttributeError, TypeError) as exc:
+        ignore_others = int(AppKit.NSApplicationActivateIgnoringOtherApps)
+        all_windows = int(getattr(AppKit, "NSApplicationActivateAllWindows", 0) or 0)
+        app.activateWithOptions_(ignore_others | all_windows)
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
         boot_log(f"Не удалось активировать уже запущенное окно: {type(exc).__name__}")
+
+
+def _activate_locked_macos_instance(lock_path: Path) -> None:
+    """Просит уже запущенную копию показать окно, если второй экземпляр не получил flock."""
+    if sys.platform != "darwin":
+        return
+    pid = _read_lock_pid(lock_path)
+    if pid == os.getpid():
+        return
+    _post_show_window_notification()
+    if pid <= 0:
+        return
+    _activate_macos_application(pid)
 
 
 def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
