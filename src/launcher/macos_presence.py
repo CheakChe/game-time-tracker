@@ -4,10 +4,14 @@
 Если это java, javaw или dotnet, к сравнению добавляются jar/dll только
 этого процесса: они живут в RAM и не пишутся в журнал.
 Простой — минимум из клавиатуры/мыши (Quartz) и геймпада (IOHID), как
-`WindowsSystemProbe.get_idle_seconds` с XInput. Менеджер HID ставится на
-run loop потока и этот цикл прокручивается перед перечислением устройств:
-без этого IOHIDManagerCopyDevices пуст и в минимум попадает только Quartz.
-Имя java само по себе игру не включает.
+`WindowsSystemProbe.get_idle_seconds` с XInput. Менеджер HID создаётся
+на потоке, который его опрашивает, и снимается с run loop до выхода
+этого потока: следующий запуск трекинга — новый поток и новый менеджер.
+Менеджер с чужого run loop не читается. Цикл прокручивается перед
+перечислением устройств: без расписания IOHIDManagerCopyDevices пуст
+и в минимум попадает только Quartz.
+Имя java, javaw и dotnet само по себе игру не включает: передним считается
+только процесс, в чьей командной строке есть jar или dll этой игры.
 Если AppKit или Quartz недоступны, учёт остаётся «запущена, не в фокусе».
 """
 
@@ -21,7 +25,16 @@ from typing import Any, Iterable, List, Optional, Set, Tuple
 from launcher.runtime import boot_log
 from tracker.system_probe import is_gamepad_active_sample, psutil, runtime_markers_for_name
 
-__all__ = ["current_presence", "describe_presence", "frontmost_process_name", "idle_seconds"]
+__all__ = [
+    "current_presence",
+    "describe_presence",
+    "frontmost_process_name",
+    "idle_seconds",
+    "release_gamepad_monitor",
+]
+
+# Имя хоста есть у любой такой программы. Игру отличает jar или dll в cmdline этого процесса.
+_HOST_PROCESS_NAMES = frozenset({"java", "javaw", "dotnet"})
 
 _presence_error_logged = False
 _gamepad_error_logged = False
@@ -41,9 +54,20 @@ _HidControl = Tuple[int, int, int, int, int]
 _hid_api: Optional[object] = None
 _hid_unavailable = False
 _hid_run_loop_mode: Optional[int] = None
+_hid_owner_ident: Optional[int] = None
+_hid_run_loop: Optional[int] = None
 # CFRunLoopRunResult.kCFRunLoopRunHandledSource — источник обработан, можно забрать ещё один.
 _HID_RUN_LOOP_HANDLED_SOURCE = 4
 _HID_RUN_LOOP_PUMP_ROUNDS = 8
+
+
+def _front_is_this_game(front: str, names: Set[str], markers: Set[str]) -> bool:
+    """java/javaw/dotnet совпадают только по jar/dll cmdline, не по имени хоста."""
+    if not front:
+        return False
+    if front in _HOST_PROCESS_NAMES:
+        return not markers.isdisjoint(names)
+    return front in names or not markers.isdisjoint(names)
 
 
 def describe_presence(
@@ -57,6 +81,7 @@ def describe_presence(
     """front — игра на переднем плане, idle — на переднем плане и без ввода, иначе пусто.
 
     front_markers — jar/dll переднего java/dotnet, не маркеры всех процессов в системе.
+    Имя java, javaw или dotnet в списке профиля само по себе передний план не даёт.
     """
     names = {str(name).strip().lower() for name in process_names if str(name).strip()}
     running = {str(name).strip().lower() for name in running_procs}
@@ -64,7 +89,7 @@ def describe_presence(
         return ""
     front = str(front_name or "").strip().lower()
     markers = {str(item).strip().lower() for item in front_markers if str(item).strip()}
-    if not front or (front not in names and markers.isdisjoint(names)):
+    if not _front_is_this_game(front, names, markers):
         return ""
     try:
         limit = float(idle_limit_sec)
@@ -213,17 +238,20 @@ def _pump_hid_run_loop(cf: Any, mode: Optional[int] = None) -> None:
 
 def _schedule_and_open_hid_manager(iokit: Any, cf: Any, manager: int, mode: int) -> None:
     """Schedule, затем Open. Без расписания IOHIDManagerCopyDevices остаётся пустым."""
+    global _hid_owner_ident, _hid_run_loop
     run_loop = cf.CFRunLoopGetCurrent()
     if not run_loop:
         raise OSError("CFRunLoopGetCurrent")
     iokit.IOHIDManagerScheduleWithRunLoop(manager, run_loop, mode)
     if int(iokit.IOHIDManagerOpen(manager, 0)) != 0:
         raise OSError("IOHIDManagerOpen")
+    _hid_run_loop = int(run_loop)
+    _hid_owner_ident = threading.get_ident()
     _pump_hid_run_loop(cf, mode)
 
 
 def _load_hid_api() -> object:
-    """Один IOHIDManager на процесс. Клавиатура и мышь в выборку не попадают."""
+    """IOHIDManager потока, который его создал. Клавиатура и мышь в выборку не попадают."""
     import ctypes
 
     import objc
@@ -239,6 +267,10 @@ def _load_hid_api() -> object:
     iokit.IOHIDManagerOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     iokit.IOHIDManagerScheduleWithRunLoop.restype = None
     iokit.IOHIDManagerScheduleWithRunLoop.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    iokit.IOHIDManagerUnscheduleFromRunLoop.restype = ctypes.c_int32
+    iokit.IOHIDManagerUnscheduleFromRunLoop.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    iokit.IOHIDManagerClose.restype = ctypes.c_int32
+    iokit.IOHIDManagerClose.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     iokit.IOHIDManagerCopyDevices.restype = ctypes.c_void_p
     iokit.IOHIDManagerCopyDevices.argtypes = [ctypes.c_void_p]
     iokit.IOHIDDeviceCopyMatchingElements.restype = ctypes.c_void_p
@@ -292,12 +324,24 @@ def _load_hid_api() -> object:
     return iokit, cf, manager, ctypes
 
 
+def _drop_foreign_hid_api() -> None:
+    """Забывает менеджер другого потока. Его run loop отсюда не трогаем."""
+    global _hid_api, _hid_owner_ident, _hid_run_loop
+    _hid_api = None
+    _hid_owner_ident = None
+    _hid_run_loop = None
+
+
 def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
-    global _hid_api, _hid_unavailable, _gamepad_error_logged
+    """Менеджер этого потока. Чужой run loop не опрашивается: сэмплы на нём не обновляются."""
+    global _hid_api, _hid_unavailable, _gamepad_error_logged, _hid_owner_ident
     if _hid_unavailable:
         return None
-    if _hid_api is not None:
+    ident = threading.get_ident()
+    if _hid_api is not None and _hid_owner_ident == ident:
         return _hid_api  # type: ignore[return-value]
+    if _hid_api is not None:
+        _drop_foreign_hid_api()
     try:
         _hid_api = _load_hid_api()
     except Exception as exc:
@@ -306,7 +350,38 @@ def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
             _gamepad_error_logged = True
             boot_log(f"[PRESENCE] Геймпад macOS недоступен, простой считается по клавиатуре и мыши: {type(exc).__name__}")
         return None
+    _hid_owner_ident = ident
     return _hid_api  # type: ignore[return-value]
+
+
+def release_gamepad_monitor() -> None:
+    """Снимает IOHIDManager с run loop этого потока. Следующий запуск создаёт новый.
+
+    Вызывается из worker до выхода потока. Чужой поток менеджер не закрывает:
+    Unschedule с мёртвого run loop не вызывается.
+    """
+    global _hid_api, _hid_owner_ident, _hid_run_loop
+    ident = threading.get_ident()
+    api = _hid_api
+    owner = _hid_owner_ident
+    loop = _hid_run_loop
+    mode = _hid_run_loop_mode
+    if api is None or owner != ident:
+        return
+    _hid_api = None
+    _hid_owner_ident = None
+    _hid_run_loop = None
+    iokit, cf, manager, _ctypes = api  # type: ignore[misc]
+    try:
+        if loop and mode:
+            try:
+                iokit.IOHIDManagerUnscheduleFromRunLoop(manager, loop, mode)
+            except (OSError, AttributeError, TypeError, ValueError) as exc:
+                boot_log(f"[PRESENCE] Не удалось снять геймпад с run loop: {type(exc).__name__}")
+        iokit.IOHIDManagerClose(manager, 0)
+        cf.CFRelease(manager)
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
+        boot_log(f"[PRESENCE] Не удалось закрыть геймпад: {type(exc).__name__}")
 
 
 def _device_controls(api: Tuple[object, object, int, object], device: int) -> List[_HidControl]:

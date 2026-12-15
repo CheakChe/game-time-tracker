@@ -449,6 +449,97 @@ def _config_bytes_for_import(app_config_path: Path, config_bytes: bytes, *, port
     return safe_cfg
 
 
+class _GamesReplaceRollbackError(OSError):
+    """Прежний каталог games/ не удалось вернуть после сбоя записи."""
+
+    def __init__(self, cause: BaseException, rollback_name: str) -> None:
+        self.rollback_name = rollback_name
+        super().__init__(str(cause))
+
+
+def _restore_previous_games_dir(games_dir: Path, rollback_dir: Path) -> None:
+    """Кладёт прежний games/ на место и убирает уже подложенный каталог из архива."""
+    if not rollback_dir.is_dir():
+        raise OSError(f"нет каталога {rollback_dir.name}")
+    discarded = games_dir.parent / f".games_discard_{uuid.uuid4().hex[:8]}"
+    moved_new = False
+    try:
+        if games_dir.exists():
+            os.replace(games_dir, discarded)
+            moved_new = True
+        os.replace(rollback_dir, games_dir)
+    except OSError:
+        if moved_new and discarded.exists() and not games_dir.exists():
+            try:
+                os.replace(discarded, games_dir)
+            except OSError:
+                pass
+        raise
+    finally:
+        if discarded.exists() and games_dir.is_dir():
+            shutil.rmtree(discarded, ignore_errors=True)
+
+
+def _rollback_games_swap(
+    games_dir: Path,
+    rollback_dir: Path,
+    *,
+    moved_old: bool,
+    swapped: bool,
+) -> None:
+    """Возвращает библиотеку, если подмена или запись конфига не завершились."""
+    if swapped and moved_old:
+        try:
+            _restore_previous_games_dir(games_dir, rollback_dir)
+        except OSError as exc:
+            raise _GamesReplaceRollbackError(exc, rollback_dir.name) from exc
+        return
+    if swapped and not moved_old:
+        if games_dir.exists():
+            shutil.rmtree(games_dir, ignore_errors=True)
+        if games_dir.exists():
+            raise _GamesReplaceRollbackError(OSError(games_dir.name), "")
+        return
+    if moved_old and rollback_dir.exists() and not games_dir.exists():
+        try:
+            os.replace(rollback_dir, games_dir)
+        except OSError as exc:
+            raise _GamesReplaceRollbackError(exc, rollback_dir.name) from exc
+
+
+def _commit_replaced_games(
+    games_dir: Path,
+    stage_dir: Path,
+    rollback_dir: Path,
+    app_config_path: Path,
+    merged_cfg: Optional[bytes],
+) -> bool:
+    """Подменяет games/ и пишет конфиг. Прежний каталог удаляется только после записи.
+
+    Сбой записи возвращает прежний games/. `_GamesReplaceRollbackError` значит,
+    что на диске уже каталог из архива, а прежний вернуть не удалось.
+    """
+    moved_old = False
+    swapped = False
+    try:
+        if games_dir.exists():
+            os.replace(games_dir, rollback_dir)
+            moved_old = True
+        os.replace(stage_dir, games_dir)
+        swapped = True
+        if merged_cfg is None:
+            wrote = False
+        else:
+            atomic_write_bytes(app_config_path, merged_cfg)
+            wrote = True
+    except Exception:
+        _rollback_games_swap(games_dir, rollback_dir, moved_old=moved_old, swapped=swapped)
+        raise
+    if moved_old and rollback_dir.exists():
+        shutil.rmtree(rollback_dir, ignore_errors=True)
+    return wrote
+
+
 def import_backup_zip(
     base_dir: Path,
     games_dir: Path,
@@ -527,7 +618,6 @@ def import_backup_zip(
             rollback_dir = base_dir / f".games_rollback_{uuid.uuid4().hex[:8]}"
             config_bytes: Optional[bytes] = None
             seen_slugs = set()
-            rollback_failed = False
             try:
                 stage_dir.mkdir(parents=True, exist_ok=True)
                 for kind, slug, fname, raw in members:
@@ -543,43 +633,35 @@ def import_backup_zip(
                         atomic_write_bytes(target, raw)
                         seen_slugs.add(slug)
 
-                # Секреты разбираются до подмены games/: отказ не должен записать исходные байты.
+                # Разбор до подмены games/: неразобранный документ не пишется.
+                # Прежний каталог удаляется только после успешной записи конфига.
                 merged_cfg: Optional[bytes] = None
                 if config_bytes is not None:
                     merged_cfg = _config_bytes_for_import(app_config_path, config_bytes, portable=False)
 
-                # Атомарная подмена каталога games/ с откатом при сбое
-                moved_old = False
-                try:
-                    if games_dir.exists():
-                        os.replace(games_dir, rollback_dir)
-                        moved_old = True
-                    os.replace(stage_dir, games_dir)
-                except OSError:
-                    if moved_old and rollback_dir.exists() and not games_dir.exists():
-                        try:
-                            os.replace(rollback_dir, games_dir)
-                        except OSError:
-                            rollback_failed = True
-                    raise
-                if moved_old and rollback_dir.exists():
-                    shutil.rmtree(rollback_dir, ignore_errors=True)
-                if merged_cfg is not None:
-                    atomic_write_bytes(app_config_path, merged_cfg)
-                    config_restored = True
+                config_restored = _commit_replaced_games(
+                    games_dir,
+                    stage_dir,
+                    rollback_dir,
+                    app_config_path,
+                    merged_cfg,
+                )
                 games_replaced = len(seen_slugs)
+            except _GamesReplaceRollbackError as e:
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                where = f" Прежний каталог: {e.rollback_name}." if e.rollback_name else ""
+                safety = f" Страховочная копия: {safety_backup}." if safety_backup else ""
+                return {
+                    "ok": False,
+                    "message": (
+                        f"Ошибка восстановления в режиме замены: {e}.{where}{safety} "
+                        "Каталог игр уже заменён архивом. Восстановите прежнюю библиотеку из страховочной копии."
+                    ),
+                }
             except Exception as e:
                 if stage_dir.exists():
                     shutil.rmtree(stage_dir, ignore_errors=True)
-                if rollback_failed:
-                    return {
-                        "ok": False,
-                        "message": (
-                            f"Критическая ошибка восстановления и отката: {e}. "
-                            f"Прежний каталог игр остался в {rollback_dir.name}"
-                            + (f", страховочная копия: {safety_backup}." if safety_backup else ".")
-                        ),
-                    }
                 return {"ok": False, "message": f"Ошибка восстановления в режиме замены: {e}. Текущие данные сохранены."}
         else:
             # merge: группируем файлы по играм

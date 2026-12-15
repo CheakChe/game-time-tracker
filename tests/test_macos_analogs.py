@@ -150,16 +150,84 @@ class MacosPresenceTests(unittest.TestCase):
             self.assertEqual(presence._connected_gamepad_samples(), [])
         self.assertEqual(copy_order, ["pump", "copy"])
 
+    def test_hid_manager_follows_the_tracking_thread(self) -> None:
+        """Второй запуск трекинга — новый поток. Менеджер мёртвого run loop не опрашивается."""
+        import inspect
+
+        import launcher.macos_presence as presence
+        from launcher.tracking_loop import TrackingController
+
+        self.assertIn("release_gamepad_monitor", inspect.getsource(TrackingController._run_worker))
+        saved = (
+            presence._hid_api,
+            presence._hid_unavailable,
+            presence._hid_owner_ident,
+            presence._hid_run_loop,
+            presence._hid_run_loop_mode,
+        )
+        presence._hid_unavailable = False
+        presence._hid_run_loop_mode = 7
+        stale_iokit = mock.Mock()
+        stale_cf = mock.Mock()
+        presence._hid_api = (stale_iokit, stale_cf, 1, object())
+        presence._hid_owner_ident = threading.get_ident()
+        presence._hid_run_loop = 99
+        try:
+            presence.release_gamepad_monitor()
+            stale_iokit.IOHIDManagerUnscheduleFromRunLoop.assert_called_once_with(1, 99, 7)
+            stale_iokit.IOHIDManagerClose.assert_called_once_with(1, 0)
+            stale_cf.CFRelease.assert_called_once_with(1)
+            self.assertIsNone(presence._hid_api)
+            self.assertIsNone(presence._hid_owner_ident)
+
+            presence._hid_api = (stale_iokit, stale_cf, 1, object())
+            presence._hid_owner_ident = threading.get_ident() + 1
+            presence._hid_run_loop = 99
+            new_iokit = mock.Mock()
+            new_cf = mock.Mock()
+            new_cf.CFRunLoopRunInMode.return_value = 3
+            new_iokit.IOHIDManagerCopyDevices.return_value = None
+            new_api = (new_iokit, new_cf, 2, object())
+            with mock.patch.object(presence.sys, "platform", "darwin"), mock.patch.object(
+                presence, "_load_hid_api", return_value=new_api
+            ) as load:
+                self.assertEqual(presence._connected_gamepad_samples(), [])
+                self.assertEqual(presence._connected_gamepad_samples(), [])
+            self.assertEqual(load.call_count, 1)
+            stale_iokit.IOHIDManagerCopyDevices.assert_not_called()
+            self.assertEqual(new_iokit.IOHIDManagerCopyDevices.call_count, 2)
+            new_iokit.IOHIDManagerCopyDevices.assert_called_with(2)
+            self.assertEqual(presence._hid_owner_ident, threading.get_ident())
+            self.assertIs(presence._hid_api, new_api)
+        finally:
+            (
+                presence._hid_api,
+                presence._hid_unavailable,
+                presence._hid_owner_ident,
+                presence._hid_run_loop,
+                presence._hid_run_loop_mode,
+            ) = saved
+
     def test_java_front_uses_only_that_process_jar(self) -> None:
-        """Minecraft в фокусе, если jar есть в cmdline передней java, а не любой java в системе."""
+        """Minecraft в фокусе, если jar есть в cmdline передней java, а не любой java в системе.
+
+        Имя java в профиле (ручной ввод, так процесс виден в Activity Monitor) само по себе
+        передний план не включает: cmdline idea.jar остаётся пустой меткой.
+        """
         from launcher.macos_presence import _frontmost_runtime_markers, describe_presence
 
-        names = ["1.20.4.jar"]
-        running = {"java", "1.20.4.jar", "gson.jar"}
+        names = ["java", "1.20.4.jar"]
+        running = {"java", "javaw", "dotnet", "1.20.4.jar", "gson.jar", "idea.jar", "game.dll"}
         self.assertEqual(describe_presence(names, running, 30, "java", 1, ["1.20.4.jar", "gson.jar"]), "front")
         self.assertEqual(describe_presence(names, running, 30, "java", 40, ["1.20.4.jar"]), "idle")
         self.assertEqual(describe_presence(names, running, 30, "java", 1, ["idea.jar"]), "")
+        self.assertEqual(describe_presence(names, running, 30, "Java", 1, ["idea.jar"]), "")
         self.assertEqual(describe_presence(names, running, 30, "java", 1), "")
+        self.assertEqual(describe_presence(["java"], running, 30, "java", 1, ["1.20.4.jar"]), "")
+        self.assertEqual(describe_presence(["javaw", "1.20.4.jar"], running, 30, "javaw", 1, ["idea.jar"]), "")
+        self.assertEqual(describe_presence(["dotnet", "game.dll"], running, 30, "dotnet", 1, ["other.dll"]), "")
+        self.assertEqual(describe_presence(["dotnet", "game.dll"], running, 30, "dotnet", 1, ["game.dll"]), "front")
+        self.assertEqual(describe_presence(["1.20.4.jar"], running, 30, "java", 1, ["1.20.4.jar"]), "front")
 
         proc = mock.Mock()
         proc.cmdline.return_value = ["/usr/bin/java", "/Games/1.20.4/1.20.4.jar", "/libs/gson.jar"]

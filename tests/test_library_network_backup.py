@@ -1192,6 +1192,87 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             self.assertIsNotNone(dst_mgr.get_game("existing_game"))
             self.assertIsNone(dst_mgr.get_game("new_game"))
 
+    def test_replace_restores_games_when_config_write_fails(self):
+        """Сбой записи app_config после подмены games/ возвращает прежний каталог.
+
+        Сообщение «Текущие данные сохранены» допустимо только когда библиотека снова прежняя.
+        Если вернуть каталог не удалось, ответ указывает страховочную копию.
+        """
+        from unittest import mock
+
+        from library import backup as backup_mod
+        from library.backup import export_backup_zip, import_backup_zip
+        from library.manager import GameLibraryManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_root = root / "src"
+            dst_root = root / "dst"
+            src_mgr = GameLibraryManager(src_root)
+            dst_mgr = GameLibraryManager(dst_root)
+            src_mgr.add_game("New Game", "new.exe")
+            dst_mgr.add_game("Existing Game", "existing.exe")
+            (src_root / "app_config.json").write_text(
+                json.dumps({"network": {"offline_mode": False, "ra_api_key": "from_archive"}}),
+                encoding="utf-8",
+            )
+            archive = root / "incoming.zip"
+            exp = export_backup_zip(src_mgr.games_dir, src_root / "app_config.json", archive)
+            self.assertTrue(exp["ok"], exp)
+            config_path = dst_root / "app_config.json"
+            config_path.write_text(
+                json.dumps({"network": {"offline_mode": True, "ra_api_key": "local_only_key"}}),
+                encoding="utf-8",
+            )
+            config_before = config_path.read_bytes()
+            old_meta = dst_mgr.games_dir / "existing_game" / "meta.json"
+            self.assertTrue(old_meta.is_file())
+
+            real_write = backup_mod.atomic_write_bytes
+
+            def _fail_config(path, data):
+                if Path(path).resolve() == config_path.resolve():
+                    raise OSError("нет места")
+                real_write(path, data)
+
+            with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config):
+                res = import_backup_zip(
+                    dst_root,
+                    dst_mgr.games_dir,
+                    config_path,
+                    archive,
+                    mode="replace",
+                )
+            self.assertFalse(res["ok"])
+            self.assertIn("нет места", res["message"])
+            self.assertIn("Текущие данные сохранены", res["message"])
+            self.assertEqual(config_path.read_bytes(), config_before)
+            self.assertTrue(old_meta.is_file())
+            self.assertFalse((dst_mgr.games_dir / "new_game").exists())
+            self.assertFalse(any(path.name.startswith(".games_rollback_") for path in dst_root.iterdir()))
+            self.assertTrue((dst_root / "backup_before_restore.zip").is_file())
+
+            def _fail_restore(*_args, **_kwargs):
+                raise OSError("откат не записался")
+
+            with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config), mock.patch.object(
+                backup_mod, "_restore_previous_games_dir", side_effect=_fail_restore
+            ):
+                stuck = import_backup_zip(
+                    dst_root,
+                    dst_mgr.games_dir,
+                    config_path,
+                    archive,
+                    mode="replace",
+                )
+            self.assertFalse(stuck["ok"])
+            self.assertNotIn("Текущие данные сохранены", stuck["message"])
+            self.assertIn("backup_before_restore.zip", stuck["message"])
+            self.assertIn("Каталог игр уже заменён архивом", stuck["message"])
+            self.assertTrue(any(path.name.startswith(".games_rollback_") for path in dst_root.iterdir()))
+            self.assertTrue((dst_mgr.games_dir / "new_game" / "meta.json").is_file())
+            self.assertFalse(old_meta.is_file())
+
     def test_http_get_text_retry_records_ok_on_first_attempt_and_dpapi_health(self):
         """_http_get_text с retries>1 фиксирует ok при успехе с 1-й попытки, а secrets.py — для secrets_dpapi."""
         from unittest import mock

@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from launcher.game_loop import apply_tick_sample, finalize_tracker, run_game_loop
 from launcher.launched_time import run_launched_time_loop
+from launcher.macos_presence import release_gamepad_monitor
 from launcher.process_match import snapshot_running_process_names
 from launcher.runtime import boot_log
 from library.manager import GameLibraryManager
@@ -471,6 +472,7 @@ class TrackingController:
             boot_log(f"WORKER ERROR:\n{tb}")
             self._push_log(f"[!] Ошибка рабочего потока: {e}")
         finally:
+            release_gamepad_monitor()
             if self._stop_event is stop_evt:
                 self.running = False
                 self.auto_started = False
