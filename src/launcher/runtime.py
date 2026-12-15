@@ -432,6 +432,7 @@ def _is_launchable_bundle_dir(target: Path) -> bool:
 def open_argv_for_path(target: Path, platform_name: str | None = None) -> list[str]:
     """Аргументы открытия пути. Для бандла macOS это `open -R`: Finder, не запуск.
 
+    Путь на macOS абсолютный: имя `-Game.app` не становится флагом `open`.
     На Windows список пустой: там используется `os.startfile`.
     """
     if platform_name is None:
@@ -443,11 +444,14 @@ def open_argv_for_path(target: Path, platform_name: str | None = None) -> list[s
             name = "linux"
     else:
         name = platform_name
-    text = str(target)
     if name == "darwin":
+        # absolute(), не resolve(): симлинк `.app` остаётся собой и уходит в `-R`.
+        shown = target if target.is_absolute() else target.absolute()
+        text = str(shown)
         if _is_launchable_bundle_dir(target):
             return ["open", "-R", text]
         return ["open", text]
+    text = str(target)
     if name == "win32":
         return []
     return ["xdg-open", text]

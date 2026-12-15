@@ -723,6 +723,8 @@ print("ok")
 class BundleOpenTests(unittest.TestCase):
     def test_app_bundle_is_revealed_in_finder_not_launched(self) -> None:
         """«Открыть папку» для .app показывает бандл в Finder и не собирает `open <bundle>`."""
+        import os
+
         from launcher.runtime import open_argv_for_path, open_path_in_os
 
         with tempfile.TemporaryDirectory() as td:
@@ -737,12 +739,33 @@ class BundleOpenTests(unittest.TestCase):
             bare = root / "PythonBundle"
             (bare / "Contents").mkdir(parents=True)
             (bare / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            dashed = root / "-Game.app"
+            (dashed / "Contents").mkdir(parents=True)
+            (dashed / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            dashed_dir = root / "-Notes"
+            dashed_dir.mkdir()
 
             self.assertEqual(open_argv_for_path(bundle, "darwin"), ["open", "-R", str(bundle)])
             self.assertEqual(open_argv_for_path(bare, "darwin"), ["open", "-R", str(bare)])
+            self.assertEqual(open_argv_for_path(dashed, "darwin"), ["open", "-R", str(dashed)])
+            self.assertTrue(str(dashed).startswith("/"))
             self.assertEqual(open_argv_for_path(plain, "darwin"), ["open", str(plain)])
             self.assertEqual(open_argv_for_path(log_file, "darwin"), ["open", str(log_file)])
             self.assertEqual(open_argv_for_path(plain, "linux"), ["xdg-open", str(plain)])
+
+            previous = os.getcwd()
+            try:
+                os.chdir(root)
+                revealed = open_argv_for_path(Path("-Game.app"), "darwin")
+                opened = open_argv_for_path(Path("-Notes"), "darwin")
+            finally:
+                os.chdir(previous)
+            self.assertEqual(revealed[:2], ["open", "-R"])
+            self.assertTrue(revealed[2].startswith("/"))
+            self.assertTrue(revealed[2].endswith("/-Game.app"))
+            self.assertEqual(opened, ["open", opened[1]])
+            self.assertTrue(opened[1].startswith("/"))
+            self.assertTrue(opened[1].endswith("/-Notes"))
 
             with mock.patch("launcher.runtime.IS_WINDOWS", False), mock.patch(
                 "launcher.runtime.IS_MACOS", True

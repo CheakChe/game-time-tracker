@@ -785,6 +785,7 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                     title="Trick",
                     process_name="Trick",
                     executable_path=str(trick),
+                    launch_args="-g -n",
                 ),
                 GameProfile(process_name="Trick"),
             )
@@ -793,10 +794,24 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             ) as popen:
                 ok, msg = mgr.launch_game("trick_app")
             self.assertTrue(ok, msg)
-            opened = popen.call_args.args[0]
-            self.assertEqual(opened[0], "open")
-            self.assertTrue(opened[1].startswith("/"))
-            self.assertEqual(opened[1], str(trick.resolve()))
+            self.assertEqual(
+                popen.call_args.args[0],
+                ["open", str(trick.resolve()), "--args", "-g", "-n"],
+            )
+
+            mgr.save_game(
+                GameMeta(
+                    slug="steam_uri",
+                    title="Steam",
+                    process_name="steam",
+                    launch_uri="steam://rungameid/1145360",
+                ),
+                GameProfile(process_name="steam"),
+            )
+            with mock.patch("library.manager.subprocess.Popen") as popen:
+                ok, msg = mgr.launch_game("steam_uri")
+            self.assertTrue(ok, msg)
+            self.assertEqual(popen.call_args.args[0], ["open", "steam://rungameid/1145360"])
 
     def test_storage_maintenance_corrupt_json_backup_autobackup_and_cover_security(self):
         """v4.3: битый meta/achievements.json не удаляет обложки/иконки; backup санитизирует auto_backup; set_custom_cover блокирует UNC/симлинки."""

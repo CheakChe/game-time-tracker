@@ -803,7 +803,8 @@ class GameLibraryManager:
                     cwd = safe_idir or str(Path(meta.executable_path).parent)
                     subprocess.Popen(cmd, cwd=cwd)
                 elif IS_MACOS and is_macos_app_bundle(exe_p):
-                    # resolve(): путь начинается с «/», и open не примет «-Имя.app» за флаг.
+                    # resolve(): путь с «/», затем --args, затем shlex (posix=False).
+                    # -g/-n после --args open не забирает себе.
                     cmd = ["open", str(exe_p.resolve())]
                     if parsed_args:
                         cmd.append("--args")
