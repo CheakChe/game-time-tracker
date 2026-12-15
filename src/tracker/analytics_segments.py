@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .io_utils import iter_jsonl_records
-from .state import GameState
+from .state import GameState, as_play_state
 from .timeline_crud import parse_iso_safe
 
 __all__ = [
@@ -55,8 +55,7 @@ def _is_real_state(
     inv_val = inv_map[game_key_low] if (game_key_low and game_key_low in inv_map) else inv_map.get(proc_low, True)
     cut_val = cut_map[game_key_low] if (game_key_low and game_key_low in cut_map) else cut_map.get(proc_low, True)
     cs_entry = cs_map[game_key_low] if (game_key_low and game_key_low in cs_map) else cs_map.get(proc_low, {})
-    if state == GameState.FOCUSED.value:
-        state = GameState.GAMEPLAY.value
+    state = as_play_state(state)
     return (
         state == GameState.GAMEPLAY.value
         or (state == GameState.INVENTORY.value and inv_val)
@@ -323,15 +322,14 @@ def _load_smoothed_records(
             elif process_filter_low and proc_low != process_filter_low:
                 continue
 
-            if gkey or (
-                rec.get("type") == "interval"
-                and str(rec.get("state") or "") == GameState.FOCUSED.value
-            ):
+            raw_state = str(rec.get("state") or "")
+            play_state = as_play_state(raw_state)
+            if gkey or (rec.get("type") == "interval" and play_state != raw_state):
                 rec = dict(rec)
                 if gkey:
                     rec["_game_key"] = gkey
-                if str(rec.get("state") or "") == GameState.FOCUSED.value:
-                    rec["state"] = GameState.GAMEPLAY.value
+                if play_state != raw_state:
+                    rec["state"] = play_state
             dedup_scope = gkey.lower() if gkey else proc_low
 
             if rec.get("type") == "interval":
