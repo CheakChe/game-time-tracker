@@ -15,7 +15,11 @@ from unittest import mock
 
 from launcher.api_helpers import close_game_processes, compute_live_game_status
 from launcher.launched_time import advance_auto_stop, run_launched_time_loop
-from launcher.process_match import runtime_match_profile, snapshot_running_process_names
+from launcher.process_match import (
+    matching_game_processes,
+    runtime_match_profile,
+    snapshot_running_process_names,
+)
 from launcher.tracking_loop import TrackingController
 from library.models import GameMeta
 from tracker.analytics_segments import _is_real_state
@@ -1820,6 +1824,18 @@ class ProcessResolveTests(unittest.TestCase):
         with mock.patch("launcher.process_match.IS_WINDOWS", True), mock.patch("tracker.system_probe.psutil", fake):
             names = snapshot_running_process_names()
         self.assertEqual(names, {"game.exe"})
+
+    def test_close_match_does_not_construct_posix_probe(self) -> None:
+        """«Закрыть игру» матчит процессы общей функцией, без класса PosixProcessProbe."""
+        meta = GameMeta(slug="game", title="Game", process_name="game.exe")
+        prof = GameProfile(process_name="game.exe")
+        game = self._proc("game.exe", pid=4)
+        fake = self._psutil([game])
+        with mock.patch("tracker.system_probe.psutil", fake), mock.patch(
+            "tracker.system_probe.PosixProcessProbe", side_effect=AssertionError("posix")
+        ):
+            matched = matching_game_processes(meta, prof)
+        self.assertEqual([proc.pid for proc in matched], [4])
 
     def test_close_matches_saved_name_and_reports_missing(self) -> None:
         """Точное имя по-прежнему закрывается, чужой процесс — нет."""

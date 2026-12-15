@@ -314,4 +314,4 @@ def snapshot_running_process_names() -> set[str]:
 def matching_game_processes(meta: object, prof: GameProfile) -> list[object]:
     """psutil-процессы игры: эффективное имя или jar/dll из cmdline java/dotnet."""
     names = set(runtime_match_profile(meta, prof, fresh=True).all_process_names())
-    return system_probe.PosixProcessProbe().iter_matching_processes(names)
+    return system_probe.iter_matching_processes(names)

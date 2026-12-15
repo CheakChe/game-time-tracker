@@ -25,6 +25,7 @@ __all__ = [
     "extract_gamepad_roles",
     "WindowsSystemProbe",
     "PosixProcessProbe",
+    "iter_matching_processes",
     "process_names_match",
     "runtime_markers_for_name",
     "runtime_markers_match",
@@ -692,6 +693,40 @@ def process_names_match(wanted: object, observed: object) -> bool:
     return runtime_markers_match(names, running)
 
 
+def iter_matching_processes(names: set[str]) -> list[object]:
+    """psutil-процессы, чьё имя или jar/dll из cmdline java/dotnet входит в names.
+
+    Общая для всех ОС: «Закрыть игру» не создаёт PosixProcessProbe.
+    java, javaw и dotnet не выбираются по голому имени хоста: смотрится cmdline.
+    Если и у профиля, и у этого процесса есть хвост пути, голое имя
+    jar/dll процесс не выбирает. Чужая версия с тем же client.jar не закрывается.
+    """
+    if psutil is None:
+        return []
+    wanted = {str(name or "").strip().lower() for name in names if str(name or "").strip()}
+    if not wanted:
+        return []
+    matched: list[object] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            raw_name = str(proc.info.get("name") or "")
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+        low = raw_name.strip().lower()
+        if low and low in wanted and not _runtime_suffix(low):
+            matched.append(proc)
+            continue
+        if not _runtime_suffix(low):
+            continue
+        try:
+            cmdline = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+        if runtime_markers_match(wanted, runtime_markers_for_name(low, cmdline)):
+            matched.append(proc)
+    return matched
+
+
 def runtime_markers_for_name(process_name: str, cmdline: object) -> set[str]:
     """Имена jar/dll из cmdline именно этого процесса. Для прочих имён пусто.
 
@@ -773,36 +808,8 @@ class PosixProcessProbe:
         return names
 
     def iter_matching_processes(self, names: set[str]) -> list[object]:
-        """Процессы, чьё имя или jar/dll из cmdline java/dotnet входит в names.
-
-        java, javaw и dotnet не выбираются по голому имени хоста: смотрится cmdline.
-        Если и у профиля, и у этого процесса есть хвост пути, голое имя
-        jar/dll процесс не выбирает. Чужая версия с тем же client.jar не закрывается.
-        """
-        if psutil is None:
-            return []
-        wanted = {str(name or "").strip().lower() for name in names if str(name or "").strip()}
-        if not wanted:
-            return []
-        matched: list[object] = []
-        for proc in psutil.process_iter(["pid", "name"]):
-            try:
-                raw_name = str(proc.info.get("name") or "")
-            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                continue
-            low = raw_name.strip().lower()
-            if low and low in wanted and not _runtime_suffix(low):
-                matched.append(proc)
-                continue
-            if not _runtime_suffix(low):
-                continue
-            try:
-                cmdline = proc.cmdline()
-            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                continue
-            if runtime_markers_match(wanted, runtime_markers_for_name(low, cmdline)):
-                matched.append(proc)
-        return matched
+        """Тот же отбор, что у модульной iter_matching_processes."""
+        return iter_matching_processes(names)
 
     def is_process_running(self, process_name: str) -> bool:
         return str(process_name or "").lower() in self.get_running_process_names()
