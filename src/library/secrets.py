@@ -38,7 +38,6 @@ __all__ = [
     "unprotect_secret",
     "protect_config_secrets",
     "unprotect_config_secrets",
-    "forget_config_secret",
     "secret_store_transaction",
     "secret_transaction_set_disk",
 ]
@@ -534,27 +533,18 @@ def unprotect_secret(stored: str) -> Tuple[str, bool, bool]:
     return plain, True, False
 
 
-def forget_config_secret(account: str) -> None:
-    """Удаляет секрет из активного хранилища после явной очистки. Блоб DPAPI только в JSON."""
-    if account not in CONFIG_SECRET_KEYS:
-        return
-    backend = _active_backend()
-    if backend is None:
-        return
-    try:
-        backend.delete(account)
-    except (OSError, ValueError, RuntimeError, ImportError):
-        INTEGRATION_HEALTH.record_error(
-            "secrets_dpapi",
-            "protect",
-            "Не удалось удалить секрет из связки ключей",
-        )
-
-
 def protect_config_secrets(network_dict: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    """Возвращает копию секции `network` с зашифрованными значениями для всех `CONFIG_SECRET_KEYS`."""
+    """Возвращает копию секции `network` с зашифрованными значениями для всех `CONFIG_SECRET_KEYS`.
+
+    Пустая строка не шифруется. Если транзакция уже видит на диске ссылку
+    `keychain:<имя>`, это имя ставится в очередь `retire` и удаляется только
+    после успешной записи JSON — тем же путём, что прежняя запись при смене ключа.
+    Логическое имя поля (`ra_api_key`) для этого не используется: после ротации
+    в файле лежит `keychain:ra_api_key_<hex>`.
+    """
     out = dict(network_dict)
     any_encrypted = False
+    frame = _current_secret_tx()
     for key in CONFIG_SECRET_KEYS:
         val = out.get(key)
         if isinstance(val, str) and val.strip():
@@ -562,6 +552,12 @@ def protect_config_secrets(network_dict: Dict[str, Any]) -> Tuple[Dict[str, Any]
             out[key] = protected
             if enc:
                 any_encrypted = True
+            continue
+        if frame is None:
+            continue
+        previous = frame.disk_accounts.get(key, "")
+        if previous and previous not in frame.retire:
+            frame.retire.append(previous)
     return out, any_encrypted
 
 

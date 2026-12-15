@@ -31,7 +31,6 @@ from library.secrets import (
     SecretProtectError,
     is_dpapi_available,
     is_protected_secret,
-    forget_config_secret,
     protect_config_secrets,
     secret_store_transaction,
     secret_transaction_set_disk,
@@ -307,6 +306,10 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
     Сбой записи удаляет эту новую запись и не трогает прежнюю — даже когда
     открытый текст в память не попал. Исключение уходит вызывающему: API не
     отвечает успехом.
+
+    Очистка не шифрует пустую строку и не удаляет логическое имя поля.
+    Учётная запись из текущей ссылки ``keychain:`` снимается только после
+    успешной записи JSON. Сбой записи оставляет и файл, и эту запись.
     """
     clear_ra = bool(policy.get("clear_ra_api_key", False))
     has_ra_param = "ra_api_key" in policy
@@ -370,8 +373,6 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
     except (OSError, TypeError, ValueError):
         _restore_network_memory(previous)
         raise
-    if clear_ra or (has_ra_param and not str(ra_arg or "").strip()):
-        forget_config_secret("ra_api_key")
 
     if clear_ra or has_ra_param:
         _set_secret_status(protected=disk_protected, unreadable=False)

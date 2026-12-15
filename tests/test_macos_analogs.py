@@ -1324,6 +1324,143 @@ class KeychainSecretTests(unittest.TestCase):
             keychain_store._SECURITY_OK = None
             INTEGRATION_HEALTH.clear()
 
+    def test_clear_removes_rotated_keychain_entry_after_json(self) -> None:
+        """Смена ключа ротирует имя. Очистка удаляет эту запись после JSON, а не логическое ra_api_key."""
+        import json
+        import types
+
+        import launcher.config as l_cfg
+        import library.secrets as sec
+        from library.network import INTEGRATION_HEALTH, get_network_policy, get_ra_api_key, set_network_policy
+
+        deleted: list[str] = []
+
+        def _boxed(initial: dict[str, bytes]) -> types.ModuleType:
+            items = dict(initial)
+            security = types.ModuleType("Security")
+            security.kSecClass = "class"
+            security.kSecClassGenericPassword = "generic"
+            security.kSecAttrService = "service"
+            security.kSecAttrAccount = "account"
+            security.kSecValueData = "value"
+            security.items = items
+
+            def _update(query, attrs):
+                account = query["account"]
+                if account not in items:
+                    return -25300
+                items[account] = bytes(attrs["value"])
+                return 0
+
+            def _add(attrs, _result):
+                items[attrs["account"]] = bytes(attrs["value"])
+                return 0
+
+            def _delete(query):
+                deleted.append(query["account"])
+                items.pop(query["account"], None)
+                return 0
+
+            security.SecItemUpdate = _update
+            security.SecItemAdd = _add
+            security.SecItemDelete = _delete
+            return security
+
+        def _boom(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        previous_security = sys.modules.get("Security")
+        previous_policy = get_network_policy()
+        sec.reset_secret_backend()
+        sec.disable_keychain_backend()
+        try:
+            sec.enable_keychain_backend()
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "app_config.json"
+                cfg_path.write_text(
+                    json.dumps({"network": {"offline_mode": False}}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                set_network_policy(offline_mode=False, ra_api_key="")
+                box = _boxed({})
+                sys.modules["Security"] = box
+                with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
+                    "library.secrets.keychain_available", return_value=True
+                ):
+                    l_cfg.save_network_policy(
+                        {"offline_mode": False, "ra_api_key": "first-secret"},
+                        config_path=cfg_path,
+                    )
+                    self.assertEqual(box.items, {"ra_api_key": b"first-secret"})
+                    deleted.clear()
+                    l_cfg.save_network_policy(
+                        {"offline_mode": False, "clear_ra_api_key": True},
+                        config_path=cfg_path,
+                    )
+                    self.assertEqual(deleted, ["ra_api_key"])
+                    self.assertEqual(box.items, {})
+                    self.assertEqual(get_ra_api_key(), "")
+                    on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertEqual(on_disk["network"]["ra_api_key"], "")
+
+                    l_cfg.save_network_policy(
+                        {"offline_mode": False, "ra_api_key": "second-secret"},
+                        config_path=cfg_path,
+                    )
+                    self.assertEqual(box.items, {"ra_api_key": b"second-secret"})
+                    deleted.clear()
+                    l_cfg.save_network_policy(
+                        {"offline_mode": False, "ra_api_key": "third-secret"},
+                        config_path=cfg_path,
+                    )
+                    held = cfg_path.read_text(encoding="utf-8")
+                    written = json.loads(held)
+                    stored_ref = written["network"]["ra_api_key"]
+                    rotated = stored_ref.split(":", 1)[1]
+                    self.assertNotEqual(rotated, "ra_api_key")
+                    self.assertEqual(deleted, ["ra_api_key"])
+                    self.assertEqual(box.items, {rotated: b"third-secret"})
+
+                    deleted.clear()
+                    with mock.patch("launcher.config.write_config_atomic", side_effect=_boom):
+                        with self.assertRaises(OSError):
+                            l_cfg.save_network_policy(
+                                {"offline_mode": False, "clear_ra_api_key": True},
+                                config_path=cfg_path,
+                            )
+                    self.assertEqual(deleted, [])
+                    self.assertEqual(box.items, {rotated: b"third-secret"})
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), held)
+                    self.assertEqual(get_ra_api_key(), "third-secret")
+
+                    deleted.clear()
+                    l_cfg.save_network_policy(
+                        {"offline_mode": False, "clear_ra_api_key": True},
+                        config_path=cfg_path,
+                    )
+                    self.assertEqual(deleted, [rotated])
+                    self.assertEqual(box.items, {})
+                    cleared = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertEqual(cleared["network"]["ra_api_key"], "")
+                    self.assertEqual(get_ra_api_key(), "")
+        finally:
+            if previous_security is None:
+                sys.modules.pop("Security", None)
+            else:
+                sys.modules["Security"] = previous_security
+            sec.disable_keychain_backend()
+            sec.reset_secret_backend()
+            set_network_policy(
+                offline_mode=previous_policy.get("offline_mode"),
+                enabled_sources=previous_policy.get("enabled_sources"),
+                ra_api_key=previous_policy.get("ra_api_key", ""),
+            )
+            l_cfg._set_secret_status(protected=False, unreadable=False)
+            import library.keychain_store as keychain_store
+
+            keychain_store._SECURITY_OK = None
+            INTEGRATION_HEALTH.clear()
+
 
 class BundleOpenTests(unittest.TestCase):
     def test_app_bundle_is_revealed_in_finder_not_launched(self) -> None:
