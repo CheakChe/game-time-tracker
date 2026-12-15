@@ -235,7 +235,10 @@ class SystemApiMixin:
             except Exception as e:
                 return api_err(f"Ошибка восстановления: {e}")
         res = normalize_api_result(res)
-        if not res.get("ok"):
+        # Обычная ошибка не меняет диск. restore_rollback_incomplete — нет:
+        # games/ уже заменён архивом, откат не записался, карточки и трекинг
+        # нельзя оставлять на прежнем списке и прежних суммах.
+        if not res.get("ok") and res.get("code") != "restore_rollback_incomplete":
             return res
 
         self._games_dirty = True
@@ -245,6 +248,9 @@ class SystemApiMixin:
             load_network_policy(config_path=self._config_path)
         except Exception as e:
             boot_log(f"[RESTORE] Failed to reload network policy: {e}")
+
+        if not res.get("ok"):
+            return res
 
         if res.get("mode") == "replace":
             msg = f"Библиотека полностью восстановлена (игр: {res.get('games_replaced', 0)})."

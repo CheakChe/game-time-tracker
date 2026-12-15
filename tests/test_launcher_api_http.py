@@ -3212,6 +3212,185 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             self.assertIsNone(fake_tr._last_debug_trace_sig)
             self.assertLess(fake_tr._last_debug_trace_ts, 0.0)
 
+    def test_restore_rollback_incomplete_refreshes_launcher_caches(self):
+        """Незавершённый откат replace уже подменил games/: кэши лаунчера сбрасываются до ошибки.
+
+        Успешный откат каталога диск не меняет, и прежние суммы часов остаются.
+        """
+        from launcher.api import LauncherApi
+        from launcher.config import load_network_policy
+        from launcher.process_match import _RESOLVE_CACHE, clear_resolve_cache
+        from library import backup as backup_mod
+        from library.backup import export_backup_zip
+        from library.network import get_network_policy, set_network_policy
+
+        def _seed_stale(api: LauncherApi) -> None:
+            api._games_dirty = False
+            api._history_totals = {
+                "new_game": {"launched_sec": 7.0, "real_play_sec": 7.0, "deaths": 9},
+                "existing_game": {"launched_sec": 3.0, "real_play_sec": 3.0, "deaths": 1},
+            }
+            api._live_games_cache = [("stale",)]
+            api._live_games_cache_ts = 50.0
+            api._annotations_cache.set("new_game", (1, 1), [{"id": "stale"}])
+            api._analytics_cache.set(("new_game", "day"), (1, 1), {"hours": 1})
+            api._active_ann_base_cache.set("new_game:ann", (1, 1), 12.0)
+            _RESOLVE_CACHE.set(("stale-resolve",), (0, 0), (0.0, None), copy_result=False)
+
+        prev_pol = get_network_policy()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src_root = root / "src"
+                dst_root = root / "dst"
+                src_mgr = glib.GameLibraryManager(src_root)
+                _meta, prof = src_mgr.add_game("New Game", "new.exe")
+                Path(prof.jsonl_log_file).write_text(
+                    json.dumps({
+                        "type": "interval",
+                        "interval_id": "i1",
+                        "session_id": "s1",
+                        "process": "new.exe",
+                        "state": "GAMEPLAY",
+                        "start": "2026-04-02T12:00:00",
+                        "end": "2026-04-02T12:10:00",
+                        "duration_sec": 600.0,
+                    })
+                    + "\n"
+                    + json.dumps({
+                        "type": "event",
+                        "event_id": "ev1",
+                        "session_id": "s1",
+                        "process": "new.exe",
+                        "event": "death",
+                        "at": "2026-04-02T12:05:00",
+                        "matched": "YOU DIED",
+                    })
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (src_root / "app_config.json").write_text(
+                    json.dumps({"network": {"offline_mode": False, "ra_api_key": "from_archive"}}),
+                    encoding="utf-8",
+                )
+                archive = root / "incoming.zip"
+                exp = export_backup_zip(src_mgr.games_dir, src_root / "app_config.json", archive)
+                self.assertTrue(exp["ok"], exp)
+
+                api = LauncherApi(dst_root, asset_port=0)
+                try:
+                    api._lib.add_game("Existing Game", "existing.exe")
+                    config_path = api._config_path
+                    config_path.write_text(
+                        json.dumps({"network": {"offline_mode": True}}),
+                        encoding="utf-8",
+                    )
+                    _seed_stale(api)
+                    real_write = backup_mod.atomic_write_bytes
+
+                    def _fail_config(path, data):
+                        if Path(path).resolve() == config_path.resolve():
+                            raise OSError("нет места")
+                        real_write(path, data)
+
+                    def _fail_restore(*_args, **_kwargs):
+                        raise OSError("откат не записался")
+
+                    with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config), mock.patch.object(
+                        backup_mod, "_restore_previous_games_dir", side_effect=_fail_restore
+                    ), mock.patch(
+                        "launcher.api_system.load_network_policy", wraps=load_network_policy
+                    ) as reload_policy:
+                        stuck = api.restore_backup_zip(str(archive), "replace")
+
+                    self.assertFalse(stuck["ok"])
+                    self.assertEqual(stuck.get("code"), "restore_rollback_incomplete")
+                    self.assertIn("Каталог игр уже заменён архивом", stuck["message"])
+                    self.assertNotIn("Восстановление завершено", stuck["message"])
+                    self.assertNotIn("полностью восстановлена", stuck["message"])
+                    reload_policy.assert_called_once_with(config_path=config_path)
+                    self.assertTrue(api._games_dirty)
+                    self.assertIsNone(api._live_games_cache)
+                    self.assertEqual(api._live_games_cache_ts, 0.0)
+                    self.assertNotIn("new_game", api._annotations_cache)
+                    self.assertNotIn(("new_game", "day"), api._analytics_cache)
+                    self.assertNotIn("new_game:ann", api._active_ann_base_cache)
+                    resolve_hit, _ = _RESOLVE_CACHE.get(("stale-resolve",), (0, 0), copy_result=False)
+                    self.assertFalse(resolve_hit)
+                    self.assertIsNotNone(api._lib.get_game("new_game"))
+                    self.assertIsNone(api._lib.get_game("existing_game"))
+                    totals = api._combined_totals("new_game")
+                    self.assertEqual(totals["real_play_sec"], 600.0)
+                    self.assertEqual(totals["deaths"], 1)
+                    self.assertNotIn("existing_game", api._history_totals)
+                    boot = api.get_bootstrap()
+                    self.assertTrue(boot["ok"])
+                    card = next(g for g in boot["games"] if g["meta"]["slug"] == "new_game")
+                    self.assertEqual(card["totals"]["real_play_sec"], 600.0)
+                    self.assertEqual(card["totals"]["deaths"], 1)
+                    self.assertFalse(any(g["meta"]["slug"] == "existing_game" for g in boot["games"]))
+                finally:
+                    api._shutdown()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src_root = root / "src"
+                dst_root = root / "dst"
+                src_mgr = glib.GameLibraryManager(src_root)
+                src_mgr.add_game("New Game", "new.exe")
+                (src_root / "app_config.json").write_text(
+                    json.dumps({"network": {"offline_mode": False}}),
+                    encoding="utf-8",
+                )
+                archive = root / "incoming.zip"
+                exp = export_backup_zip(src_mgr.games_dir, src_root / "app_config.json", archive)
+                self.assertTrue(exp["ok"], exp)
+
+                api = LauncherApi(dst_root, asset_port=0)
+                try:
+                    api._lib.add_game("Existing Game", "existing.exe")
+                    config_path = api._config_path
+                    config_path.write_text(
+                        json.dumps({"network": {"offline_mode": True}}),
+                        encoding="utf-8",
+                    )
+                    config_before = config_path.read_bytes()
+                    _seed_stale(api)
+                    real_write = backup_mod.atomic_write_bytes
+
+                    def _fail_config(path, data):
+                        if Path(path).resolve() == config_path.resolve():
+                            raise OSError("нет места")
+                        real_write(path, data)
+
+                    with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config), mock.patch(
+                        "launcher.api_system.load_network_policy", wraps=load_network_policy
+                    ) as reload_policy:
+                        kept = api.restore_backup_zip(str(archive), "replace")
+
+                    self.assertFalse(kept["ok"])
+                    self.assertNotEqual(kept.get("code"), "restore_rollback_incomplete")
+                    self.assertIn("Текущие данные сохранены", kept["message"])
+                    reload_policy.assert_not_called()
+                    self.assertFalse(api._games_dirty)
+                    self.assertEqual(api._live_games_cache, [("stale",)])
+                    self.assertEqual(api._history_totals["new_game"]["deaths"], 9)
+                    self.assertIn("new_game", api._annotations_cache)
+                    resolve_hit, _ = _RESOLVE_CACHE.get(("stale-resolve",), (0, 0), copy_result=False)
+                    self.assertTrue(resolve_hit)
+                    self.assertEqual(config_path.read_bytes(), config_before)
+                    self.assertIsNotNone(api._lib.get_game("existing_game"))
+                    self.assertIsNone(api._lib.get_game("new_game"))
+                finally:
+                    api._shutdown()
+        finally:
+            clear_resolve_cache()
+            set_network_policy(
+                offline_mode=prev_pol.get("offline_mode"),
+                enabled_sources=prev_pol.get("enabled_sources"),
+                ra_api_key=prev_pol.get("ra_api_key") if isinstance(prev_pol.get("ra_api_key"), str) else "",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
