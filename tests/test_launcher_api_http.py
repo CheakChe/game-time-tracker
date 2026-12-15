@@ -3031,6 +3031,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
     def test_tray_show_preserves_maximized_window_and_focus_avoids_sw_restore(self):
         """Открытие из трея не вызывает window.restore() и не сбрасывает развёрнутое окно в маленькое; focus_existing_launcher_window использует SW_SHOW вместо SW_RESTORE для скрытого окна."""
         import importlib
+        import sys
         from unittest import mock
 
         main_mod = importlib.import_module("launcher.main")
@@ -3068,7 +3069,10 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         )
         with mock.patch.object(main_mod, "focus_existing_launcher_window", return_value=True) as focus_mock:
             tray._on_show()
-        self.assertEqual(calls, ["show", "maximize"])
+        if sys.platform == "win32":
+            self.assertEqual(calls, ["show", "maximize"])
+        else:
+            self.assertEqual(calls, ["show"])
         self.assertNotIn("restore", calls)
         focus_mock.assert_called_once_with("Game Time Tracker", via_tray=False)
 

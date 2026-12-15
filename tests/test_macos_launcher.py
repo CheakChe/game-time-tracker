@@ -246,6 +246,88 @@ class MacosLockTests(unittest.TestCase):
         self.assertEqual(shown, ["show"])
         focus.assert_called_once_with("Game Time Tracker", via_tray=False)
 
+    def test_macos_show_does_not_maximize_or_clear_saved_zoom(self) -> None:
+        """Показ на macOS — только show(). restored от deminiaturize_ не сбрасывает maximized."""
+        from launcher.main import _attach_window_events, _status_callbacks
+
+        calls: list[str] = []
+
+        class _Win:
+            def show(self) -> None:
+                calls.append("show")
+
+            def restore(self) -> None:
+                calls.append("restore")
+
+            def maximize(self) -> None:
+                calls.append("maximize")
+
+        state = {"maximized": True, "fullscreen": False, "width": 1440, "height": 900}
+        on_show, _toggle, _quit, _running = _status_callbacks(
+            win_title="Game Time Tracker",
+            api=mock.Mock(_tracking_running=False),
+            get_window=lambda: _Win(),
+            force_quit_event=threading.Event(),
+            cleanup_once=lambda: None,
+            win_state=state,
+        )
+        with (
+            mock.patch("launcher.main.IS_WINDOWS", False),
+            mock.patch("launcher.main.IS_MACOS", True),
+            mock.patch("launcher.main.focus_existing_launcher_window", return_value=True),
+        ):
+            on_show()
+        self.assertEqual(calls, ["show"])
+        self.assertTrue(state["maximized"])
+
+        class _Handlers:
+            def __init__(self) -> None:
+                self._fns: list = []
+
+            def __iadd__(self, fn):
+                self._fns.append(fn)
+                return self
+
+            def fire(self, *args) -> None:
+                for fn in list(self._fns):
+                    fn(*args)
+
+        class _Events:
+            def __init__(self) -> None:
+                self.shown = _Handlers()
+                self.resized = _Handlers()
+                self.moved = _Handlers()
+                self.maximized = _Handlers()
+                self.restored = _Handlers()
+                self.closing = _Handlers()
+
+        class _Geometry:
+            def __init__(self) -> None:
+                self.events = _Events()
+                self.fullscreen = False
+                self.width = 1440
+                self.height = 900
+
+        geometry = _Geometry()
+        saved = {"maximized": True, "fullscreen": False, "width": 1440, "height": 900, "x": 10, "y": 20}
+        with mock.patch("launcher.main.IS_MACOS", True), mock.patch("launcher.main.save_window_state") as save_state:
+            _attach_window_events(
+                window=geometry,
+                win_title="Game Time Tracker",
+                win_state=saved,
+                tray=None,
+                force_quit_event=threading.Event(),
+                cleanup_once=lambda: None,
+                need_manual_hide=False,
+                need_manual_maximize=False,
+            )
+            geometry.events.restored.fire()
+            self.assertTrue(saved["maximized"])
+            geometry.events.maximized.fire()
+            geometry.events.restored.fire()
+            self.assertFalse(saved["maximized"])
+            save_state.assert_not_called()
+
 
 class MacosLoginAndMenuTests(unittest.TestCase):
     def test_capabilities_keep_windows_flags(self) -> None:

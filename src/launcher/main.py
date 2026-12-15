@@ -172,16 +172,20 @@ def _status_callbacks(
                 win.show()
             except Exception as exc:
                 boot_log(f"[TRAY] window.show() failed: {exc}")
-            want_max = bool(
-                win_state
-                and win_state.get("maximized")
-                and not win_state.get("fullscreen")
-            )
-            if want_max and hasattr(win, "maximize"):
-                try:
-                    win.maximize()
-                except Exception as exc:
-                    boot_log(f"[TRAY] window.maximize() failed: {exc}")
+            # На macOS show() уже делает makeKeyAndOrderFront_ и activateIgnoringOtherApps_.
+            # Свёрнутое окно поднимает deminiaturize_ ниже. Cocoa maximize() — это setFrame
+            # на весь экран с (0, 0): повторный вызов сдвигает окно и потом пишется в конфиг.
+            if IS_WINDOWS:
+                want_max = bool(
+                    win_state
+                    and win_state.get("maximized")
+                    and not win_state.get("fullscreen")
+                )
+                if want_max and hasattr(win, "maximize"):
+                    try:
+                        win.maximize()
+                    except Exception as exc:
+                        boot_log(f"[TRAY] window.maximize() failed: {exc}")
         focus_existing_launcher_window(win_title, via_tray=False)
 
     def _toggle_tracking() -> None:
@@ -322,10 +326,22 @@ def _attach_window_events(
                 win_state["x"] = x
                 win_state["y"] = y
 
+    # Cocoa шлёт restored и на deminiaturize_, и на выход из полноэкранного режима.
+    # Разворот из Dock не должен сбрасывать maximized: это состояние потом пишет close.
+    left_fullscreen = False
+
     def _on_maximized() -> None:
+        nonlocal left_fullscreen
         win_state["maximized"] = True
+        if IS_MACOS:
+            left_fullscreen = True
 
     def _on_restored() -> None:
+        nonlocal left_fullscreen
+        if IS_MACOS:
+            if not left_fullscreen:
+                return
+            left_fullscreen = False
         win_state["maximized"] = False
 
     def _on_closing() -> bool:
