@@ -311,6 +311,7 @@ const blocked = trackingToggleState({ os: "linux", live_tracking: false, launche
 assert.equal(blocked.canTrack, false);
 assert.equal(blocked.label, "Запустить трекинг");
 assert.equal(trackingToggleState(null, false, false).label, "Запустить трекинг");
+assert.equal(STATE.platform.launched_tracking, true);
 assert.equal(STATE.platform.menu_bar, false);
 assert.equal(STATE.platform.login_item, false);
 assert.equal(STATE.platform.keychain, false);
