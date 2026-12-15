@@ -45,7 +45,7 @@ from launcher.runtime import (
 from launcher.status_controller import StatusController
 from launcher.tray import TrayController
 from library.secrets import enable_keychain_backend
-from tracker.platform_gate import IS_MACOS, SUPPORTS_SYSTEM_TRAY, platform_capabilities
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS, SUPPORTS_SYSTEM_TRAY, platform_capabilities
 
 __all__ = ["main", "run_self_check", "should_minimize_to_tray"]
 
@@ -84,7 +84,7 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
         errors.append(f"Отсутствует UI entrypoint: {UI_DIR / 'js' / 'app.js'}")
 
     should_check_deps = (
-        (IS_FROZEN and sys.platform == "win32")
+        (IS_FROZEN and IS_WINDOWS)
         if check_runtime_deps is None
         else bool(check_runtime_deps)
     )
@@ -555,7 +555,7 @@ def main() -> None:
         storage_dir = get_webview_storage_dir()
         if storage_dir is not None:
             start_kwargs["storage_path"] = str(storage_dir)
-        elif sys.platform != "win32" and APP_ICON_PNG_PATH.exists():
+        elif not IS_WINDOWS and APP_ICON_PNG_PATH.exists():
             start_kwargs["icon"] = str(APP_ICON_PNG_PATH)
         try:
             webview.start(**start_kwargs)

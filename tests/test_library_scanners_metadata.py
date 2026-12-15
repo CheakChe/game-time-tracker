@@ -910,6 +910,7 @@ class TestScannersAndMetadata(unittest.TestCase):
             )
             with (
                 mock.patch("library.manager.IS_MACOS", True),
+                mock.patch("library.manager.IS_WINDOWS", False),
                 mock.patch("library.models.IS_WINDOWS", False),
                 mock.patch("library.manager.has_symlink_in_path", return_value=False),
                 mock.patch("library.manager.subprocess.Popen") as popen,
@@ -961,7 +962,7 @@ class TestScannersAndMetadata(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as td,
-            mock.patch("library.scanners.minecraft.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
             mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
             mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
         ):
@@ -1045,7 +1046,7 @@ class TestScannersAndMetadata(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as td,
-            mock.patch("library.scanners.minecraft.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
             mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
             mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
         ):

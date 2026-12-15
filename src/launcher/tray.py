@@ -12,13 +12,12 @@
 from __future__ import annotations
 
 import ctypes
-import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from launcher.runtime import APP_ICON_ICO_PATH, APP_ICON_PNG_PATH, SHOW_WINDOW_SIGNAL, boot_log, ensure_ico_from_png
-from tracker.capture import IS_WINDOWS
+from tracker.platform_gate import IS_WINDOWS
 
 __all__ = [
     "CMD_OPEN",
@@ -78,7 +77,7 @@ def build_tray_menu_items(tracking_running: bool) -> List[Tuple[int, str]]:
 
 def _build_win32_bindings() -> Dict[str, Any]:
     """Инициализирует 64-bit Win32 структуры и argtypes/restype для трея."""
-    if not IS_WINDOWS or sys.platform != "win32":
+    if not IS_WINDOWS:
         raise OSError("Системный трей Win32 доступен только в Windows.")
     from ctypes import wintypes
 
@@ -261,7 +260,7 @@ class TrayController:
 
     def start(self) -> bool:
         """Запускает фоновый поток системного трея на Windows. Вне Windows возвращает False."""
-        if not IS_WINDOWS or sys.platform != "win32":
+        if not IS_WINDOWS:
             return False
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
@@ -278,7 +277,7 @@ class TrayController:
             hwnd = self._hwnd
             thread = self._thread
             user32 = self._user32
-        if hwnd and IS_WINDOWS and sys.platform == "win32":
+        if hwnd and IS_WINDOWS:
             try:
                 if user32 is not None:
                     user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)

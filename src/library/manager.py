@@ -26,7 +26,7 @@ from tracker.io_utils import (
     read_json_file_bounded,
 )
 from tracker.models import GameProfile
-from tracker.platform_gate import IS_MACOS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from .achievements import (
     add_custom_achievement_in_doc,
@@ -62,7 +62,6 @@ from .backup import (
 )
 from .backup_merge import META_JSON_MAX_BYTES, META_JSON_MAX_DEPTH
 from .models import (
-    IS_WINDOWS,
     VALID_ACH_CONFIDENCES,
     VALID_ACH_TYPES,
     GameMeta,

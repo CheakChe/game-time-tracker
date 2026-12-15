@@ -74,7 +74,7 @@ class MacosPresenceTests(unittest.TestCase):
                 idle = presence._session_idle_seconds(1000, 30)
                 self.assertEqual(presence.describe_presence(["hades"], {"hades"}, 30, "hades", idle), "front")
 
-            with mock.patch.object(presence.sys, "platform", "darwin"), mock.patch.object(
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.object(
                 presence, "_frontmost_application", return_value=("hades", 7)
             ), mock.patch.object(presence, "_frontmost_runtime_markers", return_value=set()), mock.patch.object(
                 presence, "_session_idle_seconds", return_value=1.0
@@ -142,7 +142,7 @@ class MacosPresenceTests(unittest.TestCase):
         copy_iokit = mock.Mock()
         copy_iokit.IOHIDManagerCopyDevices.side_effect = lambda _manager: copy_order.append("copy")
         api = (copy_iokit, mock.Mock(), 1, object())
-        with mock.patch.object(presence.sys, "platform", "darwin"), mock.patch.object(
+        with mock.patch.object(presence, "IS_MACOS", True), mock.patch.object(
             presence, "_hid_api_or_none", return_value=api
         ), mock.patch.object(
             presence, "_pump_hid_run_loop", side_effect=lambda *_args, **_kwargs: copy_order.append("pump")
@@ -188,7 +188,7 @@ class MacosPresenceTests(unittest.TestCase):
             new_cf.CFRunLoopRunInMode.return_value = 3
             new_iokit.IOHIDManagerCopyDevices.return_value = None
             new_api = (new_iokit, new_cf, 2, object())
-            with mock.patch.object(presence.sys, "platform", "darwin"), mock.patch.object(
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.object(
                 presence, "_load_hid_api", return_value=new_api
             ) as load:
                 self.assertEqual(presence._connected_gamepad_samples(), [])
@@ -480,7 +480,7 @@ class MacosLockTests(unittest.TestCase):
             lock = Path(tmp) / ".launcher.lock"
             lock.write_text("424242", encoding="utf-8")
             with (
-                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(rt, "IS_MACOS", True),
                 mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
             ):
                 rt._activate_locked_macos_instance(lock)
@@ -527,7 +527,7 @@ class MacosLockTests(unittest.TestCase):
             lock = Path(tmp) / ".launcher.lock"
             lock.write_text("7", encoding="utf-8")
             with (
-                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(rt, "IS_MACOS", True),
                 mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
             ):
                 rt._activate_locked_macos_instance(lock)
@@ -577,7 +577,7 @@ class MacosLockTests(unittest.TestCase):
         foundation.NSThread = _Thread
         with (
             mock.patch.object(rt, "IS_WINDOWS", False),
-            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(rt, "IS_MACOS", True),
             mock.patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}),
         ):
             self.assertTrue(rt.focus_existing_launcher_window("Game Time Tracker", via_tray=False))
@@ -711,6 +711,24 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             disabled = set_autostart_enabled(False, agents_dir=agents, frozen=True, executable=exe, app_dir=root)
             self.assertTrue(disabled["ok"], disabled)
             self.assertFalse(plist.exists())
+
+    def test_autostart_support_includes_macos_login_item(self) -> None:
+        """is_autostart_supported совпадает с реестром Windows или агентом входа macOS."""
+        from launcher import autostart as mod
+
+        self.assertEqual(mod.is_autostart_supported(), mod.SUPPORTS_AUTOSTART or mod.SUPPORTS_LOGIN_ITEM)
+        self.assertTrue(mod.is_autostart_supported(winreg_mod=object()))
+        with (
+            mock.patch.object(mod, "SUPPORTS_AUTOSTART", False),
+            mock.patch.object(mod, "SUPPORTS_LOGIN_ITEM", False),
+        ):
+            self.assertFalse(mod.is_autostart_supported())
+
+        with mock.patch.object(mod, "IS_MACOS", False), mock.patch.object(mod, "IS_WINDOWS", False):
+            denied = mod.set_autostart_enabled(True)
+        self.assertFalse(denied["ok"])
+        self.assertFalse(denied["supported"])
+        self.assertIn("Windows и macOS", denied["error"])
 
     def test_login_agent_errors_do_not_mention_windows_registry(self) -> None:
         """Сбой записи и удаления LaunchAgent не ссылается на реестр Windows."""
@@ -853,7 +871,7 @@ class MacStatusControllerTests(unittest.TestCase):
         try:
             with (
                 mock.patch.dict(sys.modules, modules),
-                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(status, "IS_MACOS", True),
             ):
                 menu = status.MacStatusController(on_show=lambda: seen.append("open"))
                 self.assertTrue(menu.start())
@@ -899,7 +917,7 @@ class MacStatusControllerTests(unittest.TestCase):
         try:
             with (
                 mock.patch.dict(sys.modules, modules),
-                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(status, "IS_MACOS", True),
                 mock.patch("launcher.macos_status.boot_log") as boot,
             ):
                 first = status.MacStatusController()
@@ -928,7 +946,7 @@ class MacStatusControllerTests(unittest.TestCase):
         ctrl._item = item
         ctrl._delegate = object()
         ctrl._active = True
-        with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "platform", "darwin"):
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(status, "IS_MACOS", True):
             ctrl.stop()
         self.assertEqual(removed, [item])
         self.assertEqual(scheduled, [])
@@ -945,7 +963,7 @@ class MacStatusControllerTests(unittest.TestCase):
         ctrl = status.MacStatusController()
         ctrl._item = item
         ctrl._active = True
-        with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "platform", "darwin"):
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(status, "IS_MACOS", True):
             ctrl.stop()
             self.assertEqual(removed, [])
             self.assertEqual(len(scheduled), 1)
@@ -970,7 +988,7 @@ class MacStatusControllerTests(unittest.TestCase):
         ctrl._active = True
         with (
             mock.patch.dict(sys.modules, modules),
-            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(status, "IS_MACOS", True),
             mock.patch("launcher.macos_status.boot_log") as boot,
         ):
             ctrl.stop()
@@ -992,7 +1010,7 @@ class MacStatusControllerTests(unittest.TestCase):
         ctrl._active = True
         with (
             mock.patch.dict(sys.modules, modules),
-            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(status, "IS_MACOS", True),
             mock.patch("launcher.macos_status.boot_log") as boot,
         ):
             ctrl.stop()
@@ -1007,7 +1025,7 @@ class MacStatusControllerTests(unittest.TestCase):
         ctrl._active = True
         with (
             mock.patch.object(status, "_remove_status_item") as remove,
-            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(status, "IS_MACOS", False),
         ):
             ctrl.stop()
         remove.assert_not_called()
@@ -1751,7 +1769,7 @@ class BundleOpenTests(unittest.TestCase):
             self.assertEqual(open_argv_for_path(plain, "linux"), ["xdg-open", str(plain)])
 
             with mock.patch("launcher.runtime.IS_WINDOWS", False), mock.patch(
-                "launcher.runtime.sys.platform", "darwin"
+                "launcher.runtime.IS_MACOS", True
             ), mock.patch("launcher.runtime.subprocess.Popen") as popen:
                 open_path_in_os(bundle)
             popen.assert_called_once_with(["open", "-R", str(bundle)])
@@ -2438,6 +2456,140 @@ class LaunchedAutoStopTests(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "start_tracking"
         ]
         self.assertEqual(calls, [])
+
+
+class ClipboardCopyTests(unittest.TestCase):
+    """Копирование мастер-промпта на macOS идёт в системный буфер, не только в WKWebView."""
+
+    def test_darwin_writes_general_pasteboard(self) -> None:
+        import types
+
+        from launcher import api_helpers
+
+        recorded: dict = {}
+
+        class _Pasteboard:
+            @staticmethod
+            def generalPasteboard():
+                return _Pasteboard()
+
+            def clearContents(self) -> None:
+                recorded["cleared"] = True
+
+            def writeObjects_(self, objects) -> bool:
+                recorded["objects"] = list(objects)
+                return True
+
+        class _NSString:
+            @staticmethod
+            def stringWithString_(text: str) -> str:
+                return text
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSPasteboard = _Pasteboard
+        foundation = types.ModuleType("Foundation")
+        foundation.NSString = _NSString
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": appkit, "Foundation": foundation}
+        ):
+            self.assertTrue(api_helpers.copy_text_to_clipboard("привет"))
+        self.assertTrue(recorded["cleared"])
+        self.assertEqual(recorded["objects"], ["привет"])
+
+    def test_darwin_pbcopy_when_appkit_missing(self) -> None:
+        import subprocess
+
+        from launcher import api_helpers
+
+        calls: dict = {}
+
+        def _run(cmd, input=None, **kwargs):
+            calls["cmd"] = list(cmd)
+            calls["input"] = input
+            calls["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": None}
+        ), mock.patch("launcher.api_helpers.boot_log"), mock.patch("subprocess.run", _run):
+            self.assertTrue(api_helpers.copy_text_to_clipboard("ёжик"))
+        self.assertEqual(calls["cmd"], ["/usr/bin/pbcopy"])
+        self.assertEqual(calls["input"], "ёжик".encode("utf-8"))
+        self.assertNotIn("shell", calls["kwargs"])
+
+    def test_darwin_pbcopy_after_pasteboard_error(self) -> None:
+        import subprocess
+        import types
+
+        from launcher import api_helpers
+
+        calls: dict = {}
+
+        class _Pasteboard:
+            @staticmethod
+            def generalPasteboard():
+                raise RuntimeError("pasteboard")
+
+        class _NSString:
+            @staticmethod
+            def stringWithString_(text: str) -> str:
+                return text
+
+        def _run(cmd, input=None, **_kwargs):
+            calls["input"] = input
+            return subprocess.CompletedProcess(cmd, 0)
+
+        appkit = types.ModuleType("AppKit")
+        appkit.NSPasteboard = _Pasteboard
+        foundation = types.ModuleType("Foundation")
+        foundation.NSString = _NSString
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": appkit, "Foundation": foundation}
+        ), mock.patch("launcher.api_helpers.boot_log"), mock.patch("subprocess.run", _run):
+            self.assertTrue(api_helpers.copy_text_to_clipboard("промпт"))
+        self.assertEqual(calls["input"], "промпт".encode("utf-8"))
+
+    def test_pbcopy_nonzero_returns_false(self) -> None:
+        import subprocess
+
+        from launcher import api_helpers
+
+        def _run(cmd, input=None, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 1)
+
+        with mock.patch.object(api_helpers, "IS_MACOS", True), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch.dict(
+            sys.modules, {"AppKit": None}
+        ), mock.patch("launcher.api_helpers.boot_log"), mock.patch("subprocess.run", _run):
+            self.assertFalse(api_helpers.copy_text_to_clipboard("x"))
+
+    def test_other_platform_leaves_clipboard_alone(self) -> None:
+        from launcher import api_helpers
+
+        with mock.patch.object(api_helpers, "IS_MACOS", False), mock.patch.object(
+            api_helpers, "IS_WINDOWS", False
+        ), mock.patch("subprocess.run") as run:
+            self.assertFalse(api_helpers.copy_text_to_clipboard("x"))
+        run.assert_not_called()
+
+    def test_windows_keeps_unicode_clipboard_path(self) -> None:
+        from launcher import api_helpers
+
+        with mock.patch.object(api_helpers, "IS_WINDOWS", True), mock.patch.object(
+            api_helpers, "IS_MACOS", False
+        ), mock.patch.object(
+            api_helpers, "_copy_text_to_windows_clipboard", return_value=True
+        ) as win, mock.patch("subprocess.run") as run:
+            self.assertTrue(api_helpers.copy_text_to_clipboard(None))
+        win.assert_called_once_with("")
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

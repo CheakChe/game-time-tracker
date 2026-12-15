@@ -6,7 +6,8 @@ import asyncio
 from pathlib import Path
 from typing import Dict, Optional
 
-from .capture import IS_WINDOWS, ScreenAnalyzer, WindowsSystemProbe, cv2
+from .capture import ScreenAnalyzer, WindowsSystemProbe, cv2
+from .platform_gate import IS_WINDOWS
 from .classifier import TextStateClassifier
 from .io_utils import has_symlink_in_path, read_bytes_bounded
 from .models import GameProfile, _is_safe_template_path

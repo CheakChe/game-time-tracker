@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 from library.manager import GameLibraryManager
 from library.metadata import fetch_and_cache_metadata
 from launcher.process_match import matching_game_processes, runtime_match_profile
-from launcher.runtime import send_win32_wm_close
+from launcher.runtime import boot_log, send_win32_wm_close
 from library.models import (
     GameMeta,
     ScannedGame,
@@ -33,7 +33,7 @@ from library.models import (
     validate_slug,
 )
 from library.scanners import _pick_newer_version, resolve_game_install_dir
-from tracker.capture import IS_WINDOWS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 from tracker.engine import GameTimeTracker
 from tracker.io_utils import read_text_bounded, has_symlink_in_path, is_unc_or_control_path
 from tracker.models import PROFILE_JSON_MAX_BYTES, GameProfile
@@ -41,7 +41,7 @@ from tracker.state import GameState, state_str
 from tracker.system_probe import process_names_match
 
 __all__ = [
-    "copy_text_to_windows_clipboard",
+    "copy_text_to_clipboard",
     "build_llm_profile_prompt",
     "PROFILE_JSON_MAX_BYTES",
     "annotate_scanned_games",
@@ -713,10 +713,64 @@ def build_llm_profile_prompt(meta: GameMeta, prof: GameProfile) -> str:
     return prompt
 
 
-def copy_text_to_windows_clipboard(text: str) -> bool:
-    """Копирует Unicode-текст напрямую в системный буфер обмена Windows (CF_UNICODETEXT)."""
-    if sys.platform != "win32":
+def copy_text_to_clipboard(text: str) -> bool:
+    """Кладёт Unicode-текст в системный буфер обмена.
+
+    Windows — CF_UNICODETEXT. macOS — NSPasteboard; если AppKit недоступен
+    или запись не удалась, текст уходит в /usr/bin/pbcopy. На остальных ОС
+    возвращает False: фронтенд тогда пробует navigator.clipboard.
+    """
+    payload = str(text or "")
+    if IS_WINDOWS:
+        return _copy_text_to_windows_clipboard(payload)
+    if IS_MACOS:
+        if _copy_text_to_macos_pasteboard(payload):
+            return True
+        return _copy_text_via_pbcopy(payload)
+    return False
+
+
+def _copy_text_to_macos_pasteboard(text: str) -> bool:
+    """Пишет текст в общий NSPasteboard. False — повод вызвать pbcopy."""
+    try:
+        from AppKit import NSPasteboard
+        from Foundation import NSString
+    except ImportError as exc:
+        boot_log(f"[CLIP] AppKit недоступен, буфер через pbcopy: {exc.__class__.__name__}")
         return False
+    try:
+        pasteboard = NSPasteboard.generalPasteboard()
+        pasteboard.clearContents()
+        wrote = pasteboard.writeObjects_([NSString.stringWithString_(text)])
+        return bool(wrote)
+    except Exception as exc:
+        boot_log(f"[CLIP] NSPasteboard не записал текст: {exc.__class__.__name__}")
+        return False
+
+
+def _copy_text_via_pbcopy(text: str) -> bool:
+    """Кладёт UTF-8 в буфер через /usr/bin/pbcopy, без shell."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pbcopy"],
+            input=text.encode("utf-8"),
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        boot_log(f"[CLIP] pbcopy не выполнен: {exc.__class__.__name__}")
+        return False
+    if proc.returncode != 0:
+        boot_log(f"[CLIP] pbcopy завершился с кодом {proc.returncode}")
+        return False
+    return True
+
+
+def _copy_text_to_windows_clipboard(text: str) -> bool:
+    """Копирует Unicode-текст напрямую в системный буфер обмена Windows (CF_UNICODETEXT)."""
     import ctypes
 
     cf_unicodetext = 13

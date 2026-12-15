@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from tracker.capture import IS_WINDOWS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, read_text_bounded, rotate_log_file
 
 __all__ = [
@@ -102,7 +102,7 @@ def _is_macos_app_bundle(exe_path: Path) -> bool:
 
 def _frozen_user_data_dir(exe_path: Path) -> Path:
     """Папка данных frozen-сборки. Внутри `.app` это Application Support, чтобы не писать в бандл."""
-    if sys.platform == "darwin" and _is_macos_app_bundle(exe_path):
+    if IS_MACOS and _is_macos_app_bundle(exe_path):
         override = os.environ.get("GTT_APP_DIR", "").strip()
         if override:
             return Path(override).expanduser()
@@ -183,7 +183,7 @@ def get_webview_storage_dir() -> Optional[Path]:
     Поскольку UI не использует localStorage/cookies, вынос EBWebView в LOCALAPPDATA
     не засоряет портативную папку с .exe и не раздувает бэкапы.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return None
     local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
     if not local_app_data:
@@ -324,7 +324,7 @@ def init_boot_logging() -> None:
 
 def _load_win32_user32() -> Any:
     """Загружает `user32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         raise OSError("user32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
@@ -380,7 +380,7 @@ def _load_win32_user32() -> Any:
 
 def _load_win32_kernel32() -> Any:
     """Загружает `kernel32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         raise OSError("kernel32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
@@ -395,7 +395,7 @@ def _load_win32_kernel32() -> Any:
 
 def _load_win32_shell32() -> Any:
     """Загружает `shell32` через `WinDLL(..., use_last_error=True)` с явной сигнатурой AppUserModelID."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         raise OSError("shell32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
@@ -409,7 +409,7 @@ def _load_win32_shell32() -> Any:
 def show_fatal_box(title: str, message: str) -> None:
     """Логирует критическую ошибку и на Windows показывает диалог MessageBoxW."""
     boot_log(f"FATAL {title}:\n{message}")
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         try:
             user32 = _load_win32_user32()
             user32.MessageBoxW(0, message[:1800], title, 0x10)
@@ -434,7 +434,15 @@ def open_argv_for_path(target: Path, platform_name: str | None = None) -> list[s
 
     На Windows список пустой: там используется `os.startfile`.
     """
-    name = sys.platform if platform_name is None else platform_name
+    if platform_name is None:
+        if IS_MACOS:
+            name = "darwin"
+        elif IS_WINDOWS:
+            name = "win32"
+        else:
+            name = "linux"
+    else:
+        name = platform_name
     text = str(target)
     if name == "darwin":
         if _is_launchable_bundle_dir(target):
@@ -450,15 +458,15 @@ def open_path_in_os(target: Path) -> None:
 
     Каталог `.app` на macOS показывается в Finder и не запускается.
     """
-    if IS_WINDOWS or sys.platform == "win32":
+    if IS_WINDOWS:
         os.startfile(str(target))  # type: ignore[attr-defined]
         return
-    subprocess.Popen(open_argv_for_path(target, sys.platform))
+    subprocess.Popen(open_argv_for_path(target))
 
 
 def set_win32_app_id(app_id: str = "GameTimeTracker.Launcher.1") -> None:
     """Задаёт AppUserModelID для корректной группировки и иконки на панели задач Windows."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return
     try:
         shell32 = _load_win32_shell32()
@@ -515,7 +523,7 @@ def ensure_ico_from_png(
 
 def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> bool:
     """Устанавливает .ico-иконку окна через Win32 WM_SETICON."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return False
     if not ico_path.exists():
         ensure_ico_from_png(APP_ICON_PNG_PATH, ico_path)
@@ -548,7 +556,7 @@ def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> b
 
 def is_win32_window_maximized(title: str) -> Optional[bool]:
     """Проверяет, развёрнуто ли окно лаунчера на весь экран через Win32 IsZoomed."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return None
     try:
         user32 = _load_win32_user32()
@@ -599,7 +607,7 @@ def _raise_own_macos_windows_now() -> bool:
 
 def _raise_own_macos_windows() -> bool:
     """Аналог ShowWindow(SW_RESTORE) для своих окон. Чужой процесс этим вызовом не поднимается."""
-    if sys.platform != "darwin":
+    if not IS_MACOS:
         return False
     if _on_appkit_main_thread():
         return _raise_own_macos_windows_now()
@@ -616,7 +624,7 @@ def _raise_own_macos_windows() -> bool:
 def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray: bool = True) -> bool:
     """Показывает уже запущенное окно: на Windows через трей или ShowWindow, на macOS разворачивает свои окна из Dock."""
     if not IS_WINDOWS:
-        if sys.platform == "darwin":
+        if IS_MACOS:
             return _raise_own_macos_windows()
         return False
     try:
@@ -694,7 +702,7 @@ def _activate_macos_application(pid: int) -> None:
 
 def _activate_locked_macos_instance(lock_path: Path) -> None:
     """Просит уже запущенную копию показать окно, если второй экземпляр не получил flock."""
-    if sys.platform != "darwin":
+    if not IS_MACOS:
         return
     pid = _read_lock_pid(lock_path)
     if pid == os.getpid():

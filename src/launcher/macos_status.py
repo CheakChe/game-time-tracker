@@ -6,12 +6,12 @@ Win32-трей остаётся в tray.py и на macOS не запускает
 
 from __future__ import annotations
 
-import sys
 import threading
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from launcher.runtime import SHOW_WINDOW_SIGNAL, boot_log
+from tracker.platform_gate import IS_MACOS
 
 __all__ = ["MacStatusController", "build_status_menu_labels"]
 
@@ -146,7 +146,7 @@ class MacStatusController:
 
     def start(self) -> bool:
         """Ставит иконку в строку меню. Вне macOS и без AppKit возвращает False."""
-        if sys.platform != "darwin":
+        if not IS_MACOS:
             return False
         if self._active and self._item is not None:
             return True
@@ -191,7 +191,7 @@ class MacStatusController:
         self._watching_show = False
         if watching and delegate is not None:
             _unbind_show_observer(delegate)
-        if item is None or sys.platform != "darwin":
+        if item is None or not IS_MACOS:
             return
         _remove_status_item(item)
 

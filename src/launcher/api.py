@@ -55,8 +55,7 @@ from library.network import (
 from library.scanners import is_game_installed
 from tracker.analytics import load_annotation_detail
 from tracker.timeline_cache import load_timeline_totals_cached
-from tracker.capture import IS_WINDOWS
-from tracker.platform_gate import platform_capabilities
+from tracker.platform_gate import IS_WINDOWS, platform_capabilities
 from tracker.engine import GameTimeTracker
 from tracker.io_utils import BoundedStatCache, file_stat_sig, has_symlink_in_path, is_unc_or_control_path
 from tracker.models import GameProfile

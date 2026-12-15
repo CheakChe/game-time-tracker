@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from tracker.io_utils import has_symlink_in_path, loads_json_bounded, read_bytes_bounded, read_text_bounded
-from tracker.platform_gate import IS_MACOS
-from ..models import IS_WINDOWS, ScannedGame, slugify
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .fs_probe import (
     _compute_dir_size_bytes,

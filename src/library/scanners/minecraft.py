@@ -1,6 +1,6 @@
 """Локальный сканер Minecraft Launcher (слой library).
 
-Проверки пути `_safe_dir` и `_safe_file` общие со сканером Horizon.
+Проверки пути общие для сканеров и живут в base.py.
 """
 
 from __future__ import annotations
@@ -9,39 +9,17 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
-from tracker.io_utils import has_symlink_in_path
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from ..models import ScannedGame
 from ..network import INTEGRATION_HEALTH
-from .fs_probe import macos_launch_process_names
-from .macos_bundle import macos_bundle_executable
+from .base import _first_existing_file, _safe_dir, _safe_file
+from .fs_probe import macos_bundle_executable, macos_launch_process_names
 
 __all__ = [
     "MinecraftStoreScanner",
     "scan_minecraft_games",
 ]
-
-
-def _safe_dir(path: Path) -> bool:
-    try:
-        return path.is_dir() and not path.is_symlink() and not has_symlink_in_path(path)
-    except OSError:
-        return False
-
-
-def _safe_file(path: Path) -> bool:
-    try:
-        return path.is_file() and not path.is_symlink() and not has_symlink_in_path(path)
-    except OSError:
-        return False
-
-
-def _first_existing_file(candidates: List[Path]) -> str:
-    for path in candidates:
-        if _safe_file(path):
-            return str(path)
-    return ""
 
 
 def _minecraft_data_dirs() -> List[Path]:

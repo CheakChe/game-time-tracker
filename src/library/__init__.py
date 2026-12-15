@@ -153,9 +153,9 @@ from .metadata import (
     search_hltb_candidates,
     search_metadata_candidates,
 )
+from tracker.platform_gate import IS_WINDOWS
 from .models import (
     ALLOWED_LAUNCH_URI_SCHEMES,
-    IS_WINDOWS,
     MAX_GAME_TAG_LEN,
     MAX_GAME_TAGS,
     VALID_ACH_CONFIDENCES,

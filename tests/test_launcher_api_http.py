@@ -2989,7 +2989,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         self.assertIn(expected, js_src)
 
     def test_json_file_import_handles_utf8_bom_and_autostart_platform_guard(self):
-        """read_json_file_dialog и import_app_settings_json корректно читают UTF-8 BOM, а autostart проверяет IS_WINDOWS через or."""
+        """read_json_file_dialog и import_app_settings_json корректно читают UTF-8 BOM, а autostart без Windows не открывает реестр."""
         from launcher import LauncherApi, api_library, api_system, autostart
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -3023,8 +3023,8 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 api._shutdown()
 
-        # 3) autostart._resolve_winreg возвращает None при IS_WINDOWS=False даже на win32
-        with mock.patch.object(autostart, "IS_WINDOWS", False), mock.patch.object(autostart.sys, "platform", "win32"):
+        # 3) autostart._resolve_winreg возвращает None при IS_WINDOWS=False
+        with mock.patch.object(autostart, "IS_WINDOWS", False):
             self.assertIsNone(autostart._resolve_winreg())
 
     def test_tray_show_preserves_maximized_window_and_focus_avoids_sw_restore(self):

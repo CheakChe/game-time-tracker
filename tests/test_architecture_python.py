@@ -642,6 +642,54 @@ class TestPythonArchitectureInvariants(unittest.TestCase):
         self.assertEqual(raw_urlopen_violations, [], f"Сырой _monitored_urlopen в провайдерах: {raw_urlopen_violations}")
         self.assertEqual(raw_sqlite_violations, [], f"Сырой sqlite3.connect (используйте open_sqlite_readonly): {raw_sqlite_violations}")
 
+    def test_store_scanners_import_only_shared_modules(self):
+        """Сканеры магазинов не импортируют соседние сканеры и берут общий код из base.py / fs_probe.py."""
+        shared = {"base", "fs_probe"}
+        scanner_files = (
+            "ea.py",
+            "emulators.py",
+            "epic.py",
+            "gog.py",
+            "horizon.py",
+            "itch.py",
+            "minecraft.py",
+            "steam.py",
+            "ubisoft.py",
+            "xbox.py",
+        )
+        path_helpers = {"_safe_dir", "_safe_file", "_first_existing_file"}
+        root = SRC_DIR / "library" / "scanners"
+        violations: List[str] = []
+        for name in scanner_files:
+            tree = ast.parse((root / name).read_text(encoding="utf-8"), filename=name)
+            defined = {
+                node.name
+                for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            owned = sorted(path_helpers & defined)
+            if owned:
+                violations.append(f"{name}: проверки пути должны жить в base.py ({', '.join(owned)})")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    target = node.module or ""
+                    if target not in shared:
+                        violations.append(f"{name}:{node.lineno}: from .{target}")
+        base_tree = ast.parse((root / "base.py").read_text(encoding="utf-8"), filename="base.py")
+        base_defined = {
+            node.name
+            for node in base_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        missing = sorted(path_helpers - base_defined)
+        if missing:
+            violations.append(f"base.py: нет {', '.join(missing)}")
+        self.assertEqual(
+            violations,
+            [],
+            "Горизонтальные импорты сканеров:\n" + "\n".join(violations),
+        )
+
 
 
     def test_all_integration_health_keys_registered_in_specs(self):
@@ -932,6 +980,31 @@ class PlatformGateTests(unittest.TestCase):
         else:
             self.assertFalse(IS_MACOS)
             self.assertFalse(SUPPORTS_NATIVE_WINDOW)
+
+    def test_os_checks_come_from_platform_gate(self) -> None:
+        """src/ не сравнивает sys.platform и не импортирует IS_WINDOWS через capture или models."""
+        issues: List[str] = []
+        transitive = {"tracker.capture", ".capture", "library.models", ".models", "..models"}
+        for py_file in sorted(SRC_DIR.rglob("*.py")):
+            rel = py_file.relative_to(SRC_DIR).as_posix()
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if rel != "tracker/platform_gate.py" and isinstance(node, ast.Attribute) and node.attr == "platform":
+                    value = node.value
+                    if isinstance(value, ast.Name) and value.id == "sys":
+                        issues.append(f"{rel}:{node.lineno}: sys.platform")
+                if isinstance(node, ast.ImportFrom) and node.module in transitive:
+                    for alias in node.names:
+                        if alias.name == "IS_WINDOWS":
+                            issues.append(f"{rel}:{node.lineno}: IS_WINDOWS из {node.module}")
+        api_system = (SRC_DIR / "launcher" / "api_system.py").read_text(encoding="utf-8")
+        if "SUPPORTS_SYSTEM_TRAY or IS_MACOS" in api_system:
+            issues.append("launcher/api_system.py: tray_supported должен использовать SUPPORTS_MENU_BAR")
+        self.assertEqual(
+            issues,
+            [],
+            "Проверки ОС должны идти через tracker.platform_gate:\n" + "\n".join(issues),
+        )
 
 
 if __name__ == "__main__":

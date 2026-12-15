@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
-import sys
 import threading
 from typing import Optional
+
+from tracker.platform_gate import IS_MACOS
 
 __all__ = [
     "KEYCHAIN_PREFIX",
@@ -37,7 +38,7 @@ _REJECTED_UPDATE = frozenset({_ERR_USER_CANCELED, _ERR_AUTH_FAILED, _ERR_INTERAC
 
 def keychain_available() -> bool:
     """True, если на macOS импортируется модуль Security. Записи связки не читает."""
-    if sys.platform != "darwin":
+    if not IS_MACOS:
         return False
     global _SECURITY_OK
     with _SECURITY_LOCK:

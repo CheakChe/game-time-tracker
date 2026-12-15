@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from tracker.io_utils import loads_json_bounded, open_sqlite_readonly
+from tracker.platform_gate import IS_WINDOWS
 
-from ..models import IS_WINDOWS, ScannedGame, slugify
+from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .base import find_gog_galaxy_db
 from .fs_probe import guess_game_executable

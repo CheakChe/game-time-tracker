@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional
 
 from launcher.api_helpers import (
     build_llm_profile_prompt,
-    copy_text_to_windows_clipboard,
+    copy_text_to_clipboard,
     PROFILE_JSON_MAX_BYTES,
     api_err,
     api_from_result,
@@ -328,7 +328,7 @@ class LibraryApiMixin:
             prompt = build_llm_profile_prompt(meta, prof)
         except OSError as e:
             return api_err(f"Не удалось подготовить промпт: {e}")
-        copied = copy_text_to_windows_clipboard(prompt)
+        copied = copy_text_to_clipboard(prompt)
         return api_ok(prompt=prompt, title=meta.title, copied=copied)
 
     @require_valid_slug()

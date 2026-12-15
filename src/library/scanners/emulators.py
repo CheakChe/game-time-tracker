@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from tracker.io_utils import has_symlink_in_path, is_unc_or_control_path, loads_json_bounded
+from tracker.platform_gate import IS_WINDOWS
 import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from ..models import IS_WINDOWS, ScannedGame, slugify
+from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .base import _read_text_bounded
 

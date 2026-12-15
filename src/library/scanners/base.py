@@ -8,14 +8,17 @@ from pathlib import Path
 from typing import List, Optional, Protocol, runtime_checkable
 
 from tracker.io_utils import has_symlink_in_path, is_unc_or_control_path, read_text_bounded
-from tracker.platform_gate import IS_MACOS
-from ..models import IS_WINDOWS, ScannedGame
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+from ..models import ScannedGame
 
 __all__ = [
     "StoreScannerProtocol",
     "IGNORED_EXE_TOKENS",
     "IGNORED_DIRS",
     "_clean_fs_path",
+    "_safe_dir",
+    "_safe_file",
+    "_first_existing_file",
     "_read_text_bounded",
     "_read_reg_str",
     "find_steam_roots",
@@ -42,6 +45,30 @@ def _read_text_bounded(path: Path, max_bytes: int = 65536, encoding: str = "utf-
     if has_symlink_in_path(path):
         raise OSError(f"Символическая ссылка запрещена: {path}")
     return read_text_bounded(path, max_bytes=max_bytes, encodings=(encoding,), errors="ignore")
+
+
+def _safe_dir(path: Path) -> bool:
+    """Каталог существует, не является симлинком и не лежит за симлинком."""
+    try:
+        return path.is_dir() and not path.is_symlink() and not has_symlink_in_path(path)
+    except OSError:
+        return False
+
+
+def _safe_file(path: Path) -> bool:
+    """Файл существует, не является симлинком и не лежит за симлинком."""
+    try:
+        return path.is_file() and not path.is_symlink() and not has_symlink_in_path(path)
+    except OSError:
+        return False
+
+
+def _first_existing_file(candidates: List[Path]) -> str:
+    """Первый безопасный файл из списка кандидатов, иначе пустая строка."""
+    for path in candidates:
+        if _safe_file(path):
+            return str(path)
+    return ""
 
 
 def _clean_fs_path(p_str: str) -> str:

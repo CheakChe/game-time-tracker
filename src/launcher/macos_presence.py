@@ -18,12 +18,12 @@
 
 from __future__ import annotations
 
-import sys
 import threading
 import time
 from typing import Any, Iterable, List, Optional, Set, Tuple
 
 from launcher.runtime import boot_log
+from tracker.platform_gate import IS_MACOS
 from tracker.system_probe import (
     is_gamepad_active_sample,
     process_names_match,
@@ -118,7 +118,7 @@ def describe_presence(
 
 def _frontmost_application() -> Tuple[str, int]:
     """Имя исполняемого файла и pid переднего приложения. Вне macOS — пустое имя и 0."""
-    if sys.platform != "darwin":
+    if not IS_MACOS:
         return "", 0
     try:
         from AppKit import NSWorkspace
@@ -430,7 +430,7 @@ def _device_controls(api: Tuple[object, object, int, object], device: int) -> Li
 def _connected_gamepad_samples() -> List[Tuple[int, int, int, int, int, int, int]]:
     """Текущие сэмплы геймпадов в шкале XInput. Нет устройств или IOHID — пустой список."""
     global _gamepad_error_logged
-    if sys.platform != "darwin":
+    if not IS_MACOS:
         return []
     api = _hid_api_or_none()
     if api is None:
@@ -494,7 +494,7 @@ def _session_idle_seconds(stick_deadzone: int, trigger_deadzone: int) -> float:
 
 def idle_seconds() -> float:
     """Секунды с последнего события клавиатуры или мыши. Вне macOS и при ошибке Quartz — 0."""
-    if sys.platform != "darwin":
+    if not IS_MACOS:
         return 0.0
     try:
         import Quartz
@@ -523,7 +523,7 @@ def current_presence(
     stick_deadzone и trigger_deadzone — пороги профиля, те же числа, что у XInput.
     """
     global _presence_error_logged
-    if sys.platform != "darwin":
+    if not IS_MACOS:
         return ""
     try:
         front_name, front_pid = _frontmost_application()

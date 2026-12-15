@@ -12,13 +12,8 @@ from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from ..models import ScannedGame
 from ..network import INTEGRATION_HEALTH
-from .fs_probe import macos_launch_process_names
-from .macos_bundle import macos_bundle_executable
-from .minecraft import (
-    _first_existing_file,
-    _safe_dir,
-    _safe_file,
-)
+from .base import _first_existing_file, _safe_dir, _safe_file
+from .fs_probe import macos_bundle_executable, macos_launch_process_names
 
 __all__ = [
     "HorizonStoreScanner",

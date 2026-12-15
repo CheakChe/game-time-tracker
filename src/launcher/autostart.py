@@ -1,20 +1,19 @@
 r"""
-Управление автозапуском Game Time Tracker при входе в Windows через реестр HKCU.
+Автозапуск Game Time Tracker при входе в систему.
 
-Использует только стандартную библиотеку `winreg` (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
-значение `GameTimeTracker`), не требует прав администратора и корректно работает как в frozen-режиме
-(`PyInstaller --onedir`), так и при запуске из исходников (`pythonw.exe` + `launcher.pyw`).
+На Windows — реестр HKCU (`Software\Microsoft\Windows\CurrentVersion\Run`, значение
+`GameTimeTracker`) через `winreg`, без прав администратора. На macOS — пользовательский
+LaunchAgent. Команда одна и та же в frozen-режиме (`PyInstaller --onedir`) и из исходников.
 """
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from launcher.launch_argv import AUTOSTART_CLI_FLAG, build_autostart_argv
 from launcher.runtime import boot_log
-from tracker.capture import IS_WINDOWS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS, SUPPORTS_AUTOSTART, SUPPORTS_LOGIN_ITEM
 
 __all__ = [
     "AUTOSTART_CLI_FLAG",
@@ -34,7 +33,7 @@ def _resolve_winreg(winreg_mod: Any = None) -> Any:
     """Возвращает модуль `winreg` (или переданный мок), либо `None` вне Windows."""
     if winreg_mod is not None:
         return winreg_mod
-    if not IS_WINDOWS or sys.platform != "win32":
+    if not IS_WINDOWS:
         return None
     try:
         import winreg
@@ -44,8 +43,14 @@ def _resolve_winreg(winreg_mod: Any = None) -> Any:
 
 
 def is_autostart_supported(winreg_mod: Any = None) -> bool:
-    """Проверяет доступность реестра Windows для управления автозапуском."""
-    return _resolve_winreg(winreg_mod) is not None
+    """Автозапуск доступен через реестр Windows или агент входа macOS.
+
+    Переданный модуль `winreg` проверяется как раньше. Без него ответ совпадает
+    с `SUPPORTS_AUTOSTART or SUPPORTS_LOGIN_ITEM`.
+    """
+    if winreg_mod is not None:
+        return _resolve_winreg(winreg_mod) is not None
+    return SUPPORTS_AUTOSTART or SUPPORTS_LOGIN_ITEM
 
 
 def build_autostart_command(
@@ -76,7 +81,7 @@ def get_autostart_status(
     agents_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Читает автозапуск: LaunchAgent на macOS, реестр HKCU Run на Windows."""
-    if winreg_mod is None and sys.platform == "darwin":
+    if winreg_mod is None and IS_MACOS:
         from launcher.macos_login import get_macos_login_status
 
         return get_macos_login_status(
@@ -137,7 +142,7 @@ def set_autostart_enabled(
     agents_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Включает автозапуск: LaunchAgent на macOS, HKCU Run на Windows."""
-    if winreg_mod is None and sys.platform == "darwin":
+    if winreg_mod is None and IS_MACOS:
         from launcher.macos_login import set_macos_login_enabled
 
         return set_macos_login_enabled(
@@ -155,7 +160,7 @@ def set_autostart_enabled(
             "supported": False,
             "enabled": False,
             "command": "",
-            "error": "Автозапуск при старте системы поддерживается только в Windows.",
+            "error": "Автозапуск при старте системы поддерживается только в Windows и macOS.",
         }
 
     if want:
