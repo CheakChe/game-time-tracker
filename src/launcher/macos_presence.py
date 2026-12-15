@@ -12,6 +12,7 @@
 и в минимум попадает только Quartz.
 Имя java, javaw и dotnet само по себе игру не включает: передним считается
 только процесс, в чьей командной строке есть jar или dll этой игры.
+Общий basename не подходит: `1.20.1/client.jar` и `1.21.1/client.jar` — разные игры.
 Если AppKit или Quartz недоступны, учёт остаётся «запущена, не в фокусе».
 """
 
@@ -61,12 +62,32 @@ _HID_RUN_LOOP_HANDLED_SOURCE = 4
 _HID_RUN_LOOP_PUMP_ROUNDS = 8
 
 
+def _path_runtime_marker(name: str) -> bool:
+    """Хвост пути jar/dll (`1.20.1/client.jar`), а не голое имя файла."""
+    low = str(name or "").strip().lower()
+    return "/" in low and low.endswith((".jar", ".dll"))
+
+
+def _bare_runtime_name(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    return low.endswith((".jar", ".dll")) and "/" not in low
+
+
 def _front_is_this_game(front: str, names: Set[str], markers: Set[str]) -> bool:
-    """java/javaw/dotnet совпадают только по jar/dll cmdline, не по имени хоста."""
+    """java/javaw/dotnet совпадают по jar/dll этого процесса, не по имени хоста.
+
+    Если у игры есть путь от папки установки, общий `client.jar` её не включает.
+    """
     if not front:
         return False
     if front in _HOST_PROCESS_NAMES:
-        return not markers.isdisjoint(names)
+        path_names = {name for name in names if _path_runtime_marker(name)}
+        path_markers = {name for name in markers if _path_runtime_marker(name)}
+        if path_names and path_markers:
+            return not path_names.isdisjoint(path_markers)
+        bare_names = {name for name in names if _bare_runtime_name(name)}
+        bare_markers = {name for name in markers if _bare_runtime_name(name)}
+        return not bare_names.isdisjoint(bare_markers)
     return front in names or not markers.isdisjoint(names)
 
 
@@ -81,6 +102,7 @@ def describe_presence(
     """front — игра на переднем плане, idle — на переднем плане и без ввода, иначе пусто.
 
     front_markers — jar/dll переднего java/dotnet, не маркеры всех процессов в системе.
+    Путь от папки установки важнее общего basename: чужой `client.jar` передний план не даёт.
     Имя java, javaw или dotnet в списке профиля само по себе передний план не даёт.
     """
     names = {str(name).strip().lower() for name in process_names if str(name).strip()}

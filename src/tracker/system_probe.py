@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import os
-import re
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -639,13 +638,49 @@ def runtime_markers_for_name(process_name: str, cmdline: object) -> set[str]:
     return _runtime_markers_in_cmdline(cmdline, suffix)
 
 
+def _classpath_pieces(token: str) -> list[str]:
+    """Куски classpath: разделитель `:` или `;`, двоеточие диска Windows не режет путь."""
+    text = str(token or "").strip().strip('"').strip("'")
+    if "=" in text:
+        text = text.rsplit("=", 1)[-1]
+    parts: list[str] = []
+    start = 0
+    for index, ch in enumerate(text):
+        drive = ch == ":" and index == start + 1 and text[start:start + 1].isalpha()
+        if ch == ";" or (ch == ":" and not drive):
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return [part for part in parts if part]
+
+
+def _path_markers(path: str, suffix: str) -> set[str]:
+    """Basename и хвосты пути. `versions/1.20.1/client.jar` даёт и `client.jar`, и `1.20.1/client.jar`."""
+    parts = [part for part in path.replace("\\", "/").split("/") if part not in {"", ".", ".."}]
+    if not parts or not parts[-1].lower().endswith(suffix):
+        return set()
+    found: set[str] = set()
+    acc = ""
+    for part in reversed(parts):
+        low = part.lower()
+        acc = low if not acc else f"{low}/{acc}"
+        found.add(acc)
+    return found
+
+
 def _runtime_markers_in_cmdline(cmdline: object, suffix: str) -> set[str]:
-    """Имена jar/dll из командной строки. В журнал и на диск не пишутся."""
+    """Имена jar/dll из командной строки и каталог, в котором они лежат.
+
+    Голый basename общий у двух версий (`client.jar`). Хвост пути их различает.
+    В журнал и на диск не пишутся.
+    """
     if not isinstance(cmdline, (list, tuple)) or suffix not in {".jar", ".dll"}:
         return set()
-    blob = " ".join(str(part) for part in cmdline)
-    pattern = r"([^\\/:\s\"']+\%s)" % suffix
-    return {match.group(1).lower() for match in re.finditer(pattern, blob, flags=re.IGNORECASE)}
+    found: set[str] = set()
+    for part in cmdline:
+        for piece in _classpath_pieces(str(part)):
+            found.update(_path_markers(piece, suffix))
+    return found
 
 
 class PosixProcessProbe:

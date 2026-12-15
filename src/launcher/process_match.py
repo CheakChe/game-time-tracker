@@ -4,6 +4,7 @@
 с .exe, именем .app или лаунчером сопоставляется реальному процессу через
 process_names. Канонический process_name не меняется — его пишет timeline.jsonl.
 Список процессов на macOS и Linux включает .jar и .dll из командной строки.
+Общий basename (`client.jar`) дополняется путём от папки установки, только в копии для матчинга.
 """
 
 from __future__ import annotations
@@ -11,10 +12,12 @@ from __future__ import annotations
 import copy
 import threading
 import time
+from pathlib import Path
 
 import tracker.system_probe as system_probe
 from library.scanners.fs_probe import macos_launch_process_names
 from library.scanners.macos_bundle import stored_name_needs_macos_resolve
+from tracker.io_utils import has_symlink_in_path
 from tracker.models import GameProfile
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
@@ -81,6 +84,99 @@ def _apply_comm_aliases(prof: GameProfile) -> GameProfile:
     return updated
 
 
+def _is_real_file(path: Path) -> bool:
+    try:
+        return path.is_file() and not path.is_symlink()
+    except OSError:
+        return False
+
+
+def _locate_runtime_file(root: Path, base: str) -> Path | None:
+    """Файл jar/dll с этим именем в папке игры. Два кандидата — ни одного: путь был бы чужим."""
+    direct = root / base
+    if _is_real_file(direct):
+        return direct
+    found: list[Path] = []
+    visits = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack and len(found) < 2 and visits < 96:
+        cur, depth = stack.pop()
+        if depth >= 3:
+            continue
+        try:
+            children = list(cur.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            visits += 1
+            if visits > 96:
+                break
+            try:
+                if child.is_symlink():
+                    continue
+                if child.is_file() and child.name.lower() == base.lower():
+                    found.append(child)
+                    if len(found) > 1:
+                        return None
+                elif child.is_dir() and depth + 1 < 3:
+                    stack.append((child, depth + 1))
+            except OSError:
+                continue
+    if len(found) == 1:
+        return found[0]
+    return None
+
+
+def _runtime_dir_markers(install_dir: str, names: list[str]) -> list[str]:
+    """Путь jar/dll от имени папки установки: `1.20.1/client.jar`. В profile.json не пишется."""
+    text = str(install_dir or "").strip()
+    if not text:
+        return []
+    root = Path(text)
+    try:
+        if not root.is_dir() or root.is_symlink() or root.name in {".", ".."} or has_symlink_in_path(root):
+            return []
+    except OSError:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        base = Path(str(name)).name
+        low = base.lower()
+        if "/" in str(name) or not low.endswith((".jar", ".dll")) or low in seen:
+            continue
+        seen.add(low)
+        located = _locate_runtime_file(root, base)
+        if located is None:
+            continue
+        try:
+            rel = located.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        marker = f"{root.name}/{rel}".lower()
+        if marker in seen or "/" not in marker:
+            continue
+        seen.add(marker)
+        found.append(marker)
+    return found
+
+
+def _with_runtime_dir_markers(meta: object, prof: GameProfile) -> GameProfile:
+    """Дописывает путь jar/dll в копию для матчинга. Канонический process_name не меняется."""
+    markers = _runtime_dir_markers(str(getattr(meta, "install_dir", "") or ""), prof.all_process_names())
+    if not markers:
+        return prof
+    known = set(prof.all_process_names())
+    extra = [item for item in markers if item not in known]
+    if not extra:
+        return prof
+    updated = copy.copy(prof)
+    updated.process_names = [*list(prof.process_names or []), *extra]
+    if getattr(prof, "_omit_primary_from_match", False):
+        updated._omit_primary_from_match = True
+    return updated
+
+
 def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
     """Дописывает имена процесса macOS в process_names. Канонический process_name не меняется.
 
@@ -96,7 +192,7 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
         prof.process_name,
     )
     if not names:
-        return _apply_comm_aliases(prof)
+        return _with_runtime_dir_markers(meta, _apply_comm_aliases(prof))
     primary = str(prof.process_name or "").strip()
     omit_primary = bool(primary) and stored_name_needs_macos_resolve(primary)
     extras = list(prof.process_names or [])
@@ -110,12 +206,12 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
         extras.append(name)
         known.add(low)
     if not omit_primary and extras == list(prof.process_names or []):
-        return _apply_comm_aliases(prof)
+        return _with_runtime_dir_markers(meta, _apply_comm_aliases(prof))
     updated = copy.copy(prof)
     updated.process_names = extras
     if omit_primary:
         updated._omit_primary_from_match = True
-    return _apply_comm_aliases(updated)
+    return _with_runtime_dir_markers(meta, _apply_comm_aliases(updated))
 
 
 def _resolve_key(meta: object, prof: GameProfile) -> _ResolveKey:

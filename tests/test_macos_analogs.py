@@ -228,6 +228,17 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(describe_presence(["dotnet", "game.dll"], running, 30, "dotnet", 1, ["other.dll"]), "")
         self.assertEqual(describe_presence(["dotnet", "game.dll"], running, 30, "dotnet", 1, ["game.dll"]), "front")
         self.assertEqual(describe_presence(["1.20.4.jar"], running, 30, "java", 1, ["1.20.4.jar"]), "front")
+        shared = {"java", "client.jar", "1.20.1/client.jar", "1.21.1/client.jar", "gson.jar"}
+        front_markers = ["client.jar", "1.20.1/client.jar", "gson.jar", "libs/gson.jar"]
+        self.assertEqual(
+            describe_presence(["client.jar", "1.20.1/client.jar"], shared, 30, "java", 1, front_markers),
+            "front",
+        )
+        self.assertEqual(
+            describe_presence(["client.jar", "1.21.1/client.jar"], shared, 30, "java", 1, front_markers),
+            "",
+        )
+        self.assertEqual(describe_presence(["client.jar"], shared, 30, "java", 1, ["client.jar"]), "front")
 
         proc = mock.Mock()
         proc.cmdline.return_value = ["/usr/bin/java", "/Games/1.20.4/1.20.4.jar", "/libs/gson.jar"]
@@ -238,7 +249,16 @@ class MacosPresenceTests(unittest.TestCase):
             markers = _frontmost_runtime_markers("java", 42)
             ignored = _frontmost_runtime_markers("Finder", 42)
         fake.Process.assert_called_once_with(42)
-        self.assertEqual(markers, {"1.20.4.jar", "gson.jar"})
+        self.assertEqual(
+            markers,
+            {
+                "1.20.4.jar",
+                "1.20.4/1.20.4.jar",
+                "games/1.20.4/1.20.4.jar",
+                "gson.jar",
+                "libs/gson.jar",
+            },
+        )
         self.assertEqual(ignored, set())
         self.assertFalse(_is_real_state("AFK", "horizon-launcher", {}, {}, {}))
 
@@ -1470,8 +1490,70 @@ class ProcessResolveTests(unittest.TestCase):
             self.assertEqual(resolved.process_name, "Minecraft.app")
             self.assertIn("client.jar", resolved.all_process_names())
             self.assertNotIn("minecraft.app", resolved.all_process_names())
+        self.assertIn("1.20.4/client.jar", enabled["mc_1204"].all_process_names())
+        self.assertIn("1.21.4/client.jar", enabled["mc_1214"].all_process_names())
         self.assertEqual(rows[0][1].process_name, "Minecraft.app")
         self.assertEqual(rows[0][1].process_names, [])
+
+    def test_shared_jar_and_dll_front_follow_install_dir(self) -> None:
+        """Две игры с одним client.jar или Game.dll: передний план только у той, чей файл в cmdline."""
+        from launcher.macos_presence import describe_presence
+        from tracker.system_probe import runtime_markers_for_name
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jars = {}
+            dlls = {}
+            for version in ("1.20.1", "1.21.1"):
+                ver = root / version
+                ver.mkdir()
+                (ver / "client.jar").write_bytes(b"PK")
+                meta = GameMeta(
+                    slug=version.replace(".", ""),
+                    title=version,
+                    process_name="Minecraft.app",
+                    install_dir=str(ver),
+                )
+                prof = GameProfile(process_name="Minecraft.app")
+                with mock.patch("launcher.process_match.IS_MACOS", True), mock.patch(
+                    "library.scanners.macos_bundle.has_symlink_in_path", return_value=False
+                ), mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False):
+                    jars[version] = runtime_match_profile(meta, prof, fresh=True)
+            for slug in ("alpha", "beta"):
+                game = root / slug
+                (game / "bin").mkdir(parents=True)
+                (game / "bin" / "Game.dll").write_bytes(b"MZ")
+                meta = GameMeta(slug=slug, title=slug, process_name="Game.dll", install_dir=str(game))
+                prof = GameProfile(process_name="Game.dll")
+                with mock.patch("launcher.process_match.IS_MACOS", True):
+                    dlls[slug] = runtime_match_profile(meta, prof, fresh=True)
+
+            jar_cmd = ["/usr/bin/java", str(root / "1.20.1" / "client.jar")]
+            jar_markers = runtime_markers_for_name("java", jar_cmd)
+            jar_running = {"java", *jar_markers}
+            self.assertEqual(
+                describe_presence(jars["1.20.1"].all_process_names(), jar_running, 30, "java", 1, jar_markers),
+                "front",
+            )
+            self.assertEqual(
+                describe_presence(jars["1.21.1"].all_process_names(), jar_running, 30, "java", 1, jar_markers),
+                "",
+            )
+
+            dll_cmd = ["/Game/dotnet", str(root / "alpha" / "bin" / "Game.dll")]
+            dll_markers = runtime_markers_for_name("dotnet", dll_cmd)
+            dll_running = {"dotnet", *dll_markers}
+            self.assertIn("alpha/bin/game.dll", dlls["alpha"].all_process_names())
+            self.assertEqual(
+                describe_presence(dlls["alpha"].all_process_names(), dll_running, 30, "dotnet", 1, dll_markers),
+                "front",
+            )
+            self.assertEqual(
+                describe_presence(dlls["beta"].all_process_names(), dll_running, 30, "dotnet", 1, dll_markers),
+                "",
+            )
+            self.assertEqual(jars["1.20.1"].process_name, "Minecraft.app")
+            self.assertEqual(dlls["alpha"].process_name, "Game.dll")
 
     def test_live_state_and_close_see_minecraft_jar_while_tracking_off(self) -> None:
         """Выключенный трекинг и «Закрыть игру» видят Minecraft по jar внутри java."""

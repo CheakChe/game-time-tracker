@@ -1901,33 +1901,74 @@ class TestBackupConfigParseRefusal(unittest.TestCase):
                 export_backup_zip(root / "games", cfg_path, dest)
             self.assertFalse(dest.exists())
 
-    def test_config_larger_than_two_megabytes_still_drops_secret(self) -> None:
-        from library.backup_merge import sanitize_app_config_bytes_for_backup
+    def test_config_larger_than_launcher_read_limit_is_not_written(self) -> None:
+        """Документ больше лимита чтения лаунчера не записывается: иначе следующий save затирает keychain."""
+        from launcher.config import _read_config_dict_unlocked, save_window_state
+        from library.backup import export_backup_zip
+        from library.backup_merge import APP_CONFIG_JSON_MAX_BYTES, sanitize_app_config_bytes_for_backup
 
         raw = json.dumps({
             "network": {"offline_mode": False, "ra_api_key": "plain-from-archive"},
+            "ui": {"lib_sort": "playtime"},
             "pad": "a" * (2 * 1024 * 1024),
         }).encode("utf-8")
-        self.assertGreater(len(raw), 2 * 1024 * 1024)
-        sanitized = sanitize_app_config_bytes_for_backup(raw)
-        self.assertNotIn(b"plain-from-archive", sanitized)
-        self.assertIn(b'"ra_api_key": ""', sanitized)
+        self.assertGreater(len(raw), APP_CONFIG_JSON_MAX_BYTES)
+        with self.assertRaises(ValueError) as raised:
+            sanitize_app_config_bytes_for_backup(raw)
+        self.assertIn("не записывается", str(raised.exception))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mgr = glib.GameLibraryManager(root)
+            marker = root / "games" / "keep-game" / "meta.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text('{"title":"Keep"}', encoding="utf-8")
             cfg_path = root / "app_config.json"
+            cfg_path.write_text(
+                json.dumps({"network": {"ra_api_key": "keychain:ra_api_key"}, "window": {"width": 1400, "height": 900}}),
+                encoding="utf-8",
+            )
+            before = cfg_path.read_bytes()
+            zpath = root / "wide.zip"
+            self._write_zip(zpath, raw)
+            restored = mgr.import_backup_zip(zpath, mode="replace")
+            self.assertFalse(restored["ok"], restored)
+            self.assertIn("не записывается", restored["message"])
+            self.assertEqual(cfg_path.read_bytes(), before)
+            self.assertTrue(marker.is_file())
+            read_back = _read_config_dict_unlocked(cfg_path)
+            self.assertEqual(read_back["network"]["ra_api_key"], "keychain:ra_api_key")
+            self.assertEqual(read_back["window"]["width"], 1400)
+
+            cfg_path.write_bytes(raw)
+            dest = root / "out.zip"
+            with self.assertRaises(ValueError):
+                export_backup_zip(root / "games", cfg_path, dest)
+            self.assertFalse(dest.exists())
+
+            readable = json.dumps({
+                "network": {"offline_mode": True, "ra_api_key": "plain-from-archive"},
+                "ui": {"lib_sort": "playtime"},
+                "pad": "b" * (64 * 1024),
+            }).encode("utf-8")
+            self.assertLess(len(readable), APP_CONFIG_JSON_MAX_BYTES)
             cfg_path.write_text(
                 json.dumps({"network": {"ra_api_key": "keychain:ra_api_key"}}),
                 encoding="utf-8",
             )
-            zpath = root / "wide.zip"
-            self._write_zip(zpath, raw)
-            restored = mgr.import_backup_zip(zpath, mode="replace")
-            self.assertTrue(restored["ok"], restored)
-            text = cfg_path.read_text(encoding="utf-8")
-            self.assertIn("keychain:ra_api_key", text)
-            self.assertNotIn("plain-from-archive", text)
+            ok_zip = root / "ok.zip"
+            self._write_zip(ok_zip, readable)
+            accepted = mgr.import_backup_zip(ok_zip, mode="replace")
+            self.assertTrue(accepted["ok"], accepted)
+            loaded = _read_config_dict_unlocked(cfg_path)
+            self.assertEqual(loaded["network"]["ra_api_key"], "keychain:ra_api_key")
+            self.assertEqual(loaded["ui"]["lib_sort"], "playtime")
+            self.assertNotIn("plain-from-archive", cfg_path.read_text(encoding="utf-8"))
+            save_window_state({"width": 1500, "height": 900, "x": 10, "y": 20}, config_path=cfg_path)
+            after_save = _read_config_dict_unlocked(cfg_path)
+            self.assertEqual(after_save["network"]["ra_api_key"], "keychain:ra_api_key")
+            self.assertEqual(after_save["window"]["width"], 1500)
+            self.assertEqual(after_save["ui"]["lib_sort"], "playtime")
 
 
 if __name__ == "__main__":

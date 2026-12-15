@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Tuple
 from launcher.runtime import APP_CONFIG_PATH, boot_log
 from library.auto_backup import normalize_auto_backup_config
 from library.backup_merge import (
+    APP_CONFIG_JSON_MAX_BYTES,
     APP_SETTINGS_DEFAULTS,
     extract_portable_app_config_updates,
     normalize_app_settings,
@@ -73,7 +74,7 @@ __all__ = [
 
 APP_SETTINGS_FORMAT: str = "gtt-app-settings"
 APP_SETTINGS_VERSION: int = 1
-CONFIG_MAX_BYTES: int = 2 * 1024 * 1024  # 2 МиБ
+CONFIG_MAX_BYTES: int = APP_CONFIG_JSON_MAX_BYTES  # 2 МиБ, тот же потолок, что у разбора бэкапа
 
 _CONFIG_LOCK = threading.Lock()
 _SECRET_STATUS_LOCK = threading.Lock()

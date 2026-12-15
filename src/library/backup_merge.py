@@ -32,6 +32,7 @@ __all__ = [
     "normalize_app_settings",
     "extract_portable_app_config_updates",
     "sanitize_ui_pref",
+    "APP_CONFIG_JSON_MAX_BYTES",
     "sanitize_app_config_bytes_for_backup",
     "merge_preserved_secrets_into_config_bytes",
     "merge_portable_app_config_bytes",
@@ -45,8 +46,9 @@ __all__ = [
 ]
 
 BACKUP_MAX_ENTRY_BYTES = 64 * 1024 * 1024  # 64 МиБ на один файл
-# Член архива доходит до 64 МиБ; pretty-print после очистки может быть длиннее исходника.
-_APP_CONFIG_JSON_MAX_BYTES = BACKUP_MAX_ENTRY_BYTES * 2
+# Тот же потолок, что у чтения лаунчера (launcher.config.CONFIG_MAX_BYTES).
+# Документ больше этого размера лаунчер видит как пустой и следующей записью затирает ключ.
+APP_CONFIG_JSON_MAX_BYTES = 2 * 1024 * 1024
 _APP_CONFIG_JSON_MAX_DEPTH = 16
 _CONFIG_PARSE_REFUSAL = (
     "app_config.json не разобран: секреты не очищаются и файл не записывается"
@@ -175,15 +177,26 @@ def sanitize_ui_pref(key: str, value: Any) -> Tuple[bool, Any]:
 
 
 def _load_app_config_bytes(raw: bytes) -> Any:
-    """Разбирает app_config.json до лимита члена архива. Ошибка не подменяется исходными байтами."""
+    """Разбирает app_config.json до лимита чтения лаунчера. Ошибка не подменяется исходными байтами."""
     try:
         return loads_json_bounded(
             raw.decode("utf-8"),
-            max_bytes=_APP_CONFIG_JSON_MAX_BYTES,
+            max_bytes=APP_CONFIG_JSON_MAX_BYTES,
             max_depth=_APP_CONFIG_JSON_MAX_DEPTH,
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise ValueError(_CONFIG_PARSE_REFUSAL) from exc
+
+
+def _dump_app_config(doc: Dict[str, Any]) -> bytes:
+    """Сериализует конфиг так, чтобы лаунчер смог прочитать его тем же лимитом."""
+    pretty = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(pretty) <= APP_CONFIG_JSON_MAX_BYTES:
+        return pretty
+    compact = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(compact) <= APP_CONFIG_JSON_MAX_BYTES:
+        return compact
+    raise ValueError(_CONFIG_PARSE_REFUSAL)
 
 
 def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
@@ -225,7 +238,7 @@ def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
         changed = True
     if not changed:
         return raw
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+    return _dump_app_config(out)
 
 
 def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
@@ -240,7 +253,7 @@ def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incomi
             raise ValueError(_CONFIG_PARSE_REFUSAL)
         return incoming_bytes
     try:
-        ex_raw = read_bytes_bounded(existing_config_path, _APP_CONFIG_JSON_MAX_BYTES).decode("utf-8")
+        ex_raw = read_bytes_bounded(existing_config_path, APP_CONFIG_JSON_MAX_BYTES).decode("utf-8")
         existing = _load_app_config_bytes(ex_raw.encode("utf-8"))
         incoming = _load_app_config_bytes(incoming_bytes)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
@@ -280,7 +293,7 @@ def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incomi
             changed = True
     if not changed:
         return incoming_bytes
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+    return _dump_app_config(out)
 
 
 def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
@@ -297,7 +310,7 @@ def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: 
     existing: Dict[str, Any] = {}
     if existing_config_path.is_file():
         try:
-            ex_raw = read_bytes_bounded(existing_config_path, _APP_CONFIG_JSON_MAX_BYTES)
+            ex_raw = read_bytes_bounded(existing_config_path, APP_CONFIG_JSON_MAX_BYTES)
             parsed_ex = _load_app_config_bytes(ex_raw)
             if isinstance(parsed_ex, dict):
                 existing = parsed_ex
@@ -327,7 +340,7 @@ def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: 
         merged_ab.update(updates["auto_backup"])
         out["auto_backup"] = normalize_auto_backup_config(merged_ab)
 
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+    return _dump_app_config(out)
 
 
 def merge_timeline_bytes(local_path: Path, incoming_bytes: bytes) -> int:
