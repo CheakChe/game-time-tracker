@@ -2046,7 +2046,8 @@ class ProcessResolveTests(unittest.TestCase):
             sym_bundle = mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False)
             sym_store = mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False)
             sym_match = mock.patch("launcher.process_match.has_symlink_in_path", return_value=False)
-            with mac, sym_bundle, sym_store, sym_match, mock.patch("tracker.system_probe.psutil", fake):
+            win = mock.patch("launcher.api_helpers.IS_WINDOWS", False)
+            with mac, sym_bundle, sym_store, sym_match, win, mock.patch("tracker.system_probe.psutil", fake):
                 resolved = {
                     version: runtime_match_profile(meta, prof, fresh=True) for version, (meta, prof) in games.items()
                 }
@@ -2146,7 +2147,8 @@ class ProcessResolveTests(unittest.TestCase):
             fake = self._psutil([beta])
             mac = mock.patch("launcher.process_match.IS_MACOS", True)
             sym = mock.patch("launcher.process_match.has_symlink_in_path", return_value=False)
-            with mac, sym, mock.patch("tracker.system_probe.psutil", fake):
+            win = mock.patch("launcher.api_helpers.IS_WINDOWS", False)
+            with mac, sym, win, mock.patch("tracker.system_probe.psutil", fake):
                 resolved = {
                     slug: runtime_match_profile(meta, prof, fresh=True) for slug, (meta, prof) in games.items()
                 }
