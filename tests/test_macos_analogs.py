@@ -151,6 +151,25 @@ class MacosPresenceTests(unittest.TestCase):
             self.assertEqual(presence._connected_gamepad_samples(), [])
         self.assertEqual(copy_order, ["pump", "copy"])
 
+    def test_hid_manager_open_failure_releases_scheduled_manager(self) -> None:
+        """Ошибка IOHIDManagerOpen после Schedule снимает менеджер и не пишет глобальное состояние."""
+        import launcher.macos_presence as presence
+
+        saved = (presence._hid_owner_ident, presence._hid_run_loop)
+        iokit = mock.Mock()
+        cf = mock.Mock()
+        cf.CFRunLoopGetCurrent.return_value = 42
+        iokit.IOHIDManagerOpen.return_value = -1
+        try:
+            with self.assertRaises(OSError):
+                presence._schedule_and_open_hid_manager(iokit, cf, 99, 7)
+            iokit.IOHIDManagerUnscheduleFromRunLoop.assert_called_once_with(99, 42, 7)
+            cf.CFRelease.assert_called_once_with(99)
+            iokit.IOHIDManagerClose.assert_not_called()
+            self.assertEqual((presence._hid_owner_ident, presence._hid_run_loop), saved)
+        finally:
+            presence._hid_owner_ident, presence._hid_run_loop = saved
+
     def test_hid_manager_follows_the_tracking_thread(self) -> None:
         """Второй запуск трекинга — новый поток. Менеджер мёртвого run loop не опрашивается."""
         import inspect

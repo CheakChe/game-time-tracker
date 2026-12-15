@@ -248,14 +248,34 @@ def _pump_hid_run_loop(cf: Any, mode: Optional[int] = None) -> None:
             return
 
 
+def _release_unopened_hid_manager(iokit: Any, cf: Any, manager: int, run_loop: int, mode: int) -> None:
+    """Снимает менеджер, который уже на run loop, но IOHIDManagerOpen не удался.
+
+    Close не вызывается: сессия не открыта. Сбой снятия не мешает CFRelease.
+    """
+    try:
+        iokit.IOHIDManagerUnscheduleFromRunLoop(manager, run_loop, mode)
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass
+    try:
+        cf.CFRelease(manager)
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass
+
+
 def _schedule_and_open_hid_manager(iokit: Any, cf: Any, manager: int, mode: int) -> None:
-    """Schedule, затем Open. Без расписания IOHIDManagerCopyDevices остаётся пустым."""
+    """Schedule, затем Open. Без расписания IOHIDManagerCopyDevices остаётся пустым.
+
+    Ошибка Open снимает менеджер с run loop и освобождает его. Глобальное состояние
+    при этом не записывается: следующий тик создаст менеджер заново.
+    """
     global _hid_owner_ident, _hid_run_loop
     run_loop = cf.CFRunLoopGetCurrent()
     if not run_loop:
         raise OSError("CFRunLoopGetCurrent")
     iokit.IOHIDManagerScheduleWithRunLoop(manager, run_loop, mode)
     if int(iokit.IOHIDManagerOpen(manager, 0)) != 0:
+        _release_unopened_hid_manager(iokit, cf, manager, int(run_loop), mode)
         raise OSError("IOHIDManagerOpen")
     _hid_run_loop = int(run_loop)
     _hid_owner_ident = threading.get_ident()

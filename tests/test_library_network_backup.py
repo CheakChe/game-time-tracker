@@ -774,7 +774,29 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 ok, msg = mgr.launch_game("hades_app")
             self.assertTrue(ok, msg)
             popen.assert_called_once()
-            self.assertEqual(popen.call_args.args[0], ["open", str(app), "--args", "--windowed"])
+            self.assertEqual(popen.call_args.args[0], ["open", str(app.resolve()), "--args", "--windowed"])
+
+            trick = root / "-Trick.app"
+            (trick / "Contents").mkdir(parents=True)
+            (trick / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            mgr.save_game(
+                GameMeta(
+                    slug="trick_app",
+                    title="Trick",
+                    process_name="Trick",
+                    executable_path=str(trick),
+                ),
+                GameProfile(process_name="Trick"),
+            )
+            with mock.patch("library.manager.has_symlink_in_path", return_value=False), mock.patch(
+                "library.manager.subprocess.Popen"
+            ) as popen:
+                ok, msg = mgr.launch_game("trick_app")
+            self.assertTrue(ok, msg)
+            opened = popen.call_args.args[0]
+            self.assertEqual(opened[0], "open")
+            self.assertTrue(opened[1].startswith("/"))
+            self.assertEqual(opened[1], str(trick.resolve()))
 
     def test_storage_maintenance_corrupt_json_backup_autobackup_and_cover_security(self):
         """v4.3: битый meta/achievements.json не удаляет обложки/иконки; backup санитизирует auto_backup; set_custom_cover блокирует UNC/симлинки."""
