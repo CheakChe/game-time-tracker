@@ -31,6 +31,7 @@ __all__ = [
     "reset_secret_backend",
     "enable_keychain_backend",
     "disable_keychain_backend",
+    "SecretProtectError",
     "protect_secret",
     "unprotect_secret",
     "protect_config_secrets",
@@ -143,6 +144,14 @@ def _win32_dpapi_unprotect(raw: bytes) -> bytes:
     finally:
         if out_blob.pbData:
             kernel32.LocalFree(out_blob.pbData)
+
+
+class SecretProtectError(OSError):
+    """Бэкенд доступен, но секрет записать не удалось.
+
+    Открытый текст при этом на диск не кладётся: вызывающий сохраняет прежний
+    блоб DPAPI или ссылку ``keychain:``.
+    """
 
 
 class SecretBackend(Protocol):
@@ -303,6 +312,10 @@ def protect_secret(plaintext: str, *, account: str = "") -> Tuple[str, bool]:
     """
     Защищает непустой секрет. Тестовый блоб и Windows дают `dpapi:<base64>`.
     Включённая связка ключей macOS даёт `keychain:<имя>`, само значение в файл не пишется.
+
+    ``(plaintext, False)`` — только когда бэкенда нет. Если бэкенд есть, но запись
+    не удалась (отмена связки, отказ, сбой CryptProtectData), бросает
+    `SecretProtectError` и открытый текст не возвращает.
     """
     clean = str(plaintext or "").strip()
     if not clean:
@@ -320,7 +333,11 @@ def protect_secret(plaintext: str, *, account: str = "") -> Tuple[str, bool]:
         else:
             detail = f"Не удалось зашифровать секрет через DPAPI: {type(exc).__name__}"
         INTEGRATION_HEALTH.record_error("secrets_dpapi", "protect", detail)
-        return clean, False
+        raise SecretProtectError(detail) from exc
+    if not isinstance(stored, str) or not is_protected_secret(stored):
+        detail = "Бэкенд вернул незащищённое значение"
+        INTEGRATION_HEALTH.record_error("secrets_dpapi", "protect", detail)
+        raise SecretProtectError(detail)
     INTEGRATION_HEALTH.record_ok("secrets_dpapi", "protect")
     return stored, True
 

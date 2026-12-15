@@ -732,16 +732,153 @@ class KeychainSecretTests(unittest.TestCase):
             store_secret("ra_api_key", "new-secret")
             self.assertEqual(calls, ["update", "add"])
 
-            calls.clear()
-            sys.modules["Security"] = _install(-25293)
-            with self.assertRaises(OSError):
-                store_secret("ra_api_key", "new-secret")
-            self.assertEqual(calls, ["update"])
+            for status in (-128, -25293, -25308):
+                calls.clear()
+                sys.modules["Security"] = _install(status)
+                with self.assertRaises(OSError):
+                    store_secret("ra_api_key", "new-secret")
+                self.assertEqual(calls, ["update"], status)
         finally:
             if previous is None:
                 sys.modules.pop("Security", None)
             else:
                 sys.modules["Security"] = previous
+
+    def test_rejected_keychain_write_does_not_store_plaintext(self) -> None:
+        """Отмена, отказ и запрет UI не затирают keychain: и не отвечают успехом."""
+        import json
+        import types
+
+        import launcher.config as l_cfg
+        import library.secrets as sec
+        from launcher.api_system import SystemApiMixin
+        from library.network import INTEGRATION_HEALTH, get_network_policy, get_ra_api_key, set_network_policy
+
+        calls: list[str] = []
+
+        def _security(status: int) -> types.ModuleType:
+            security = types.ModuleType("Security")
+            security.kSecClass = "class"
+            security.kSecClassGenericPassword = "generic"
+            security.kSecAttrService = "service"
+            security.kSecAttrAccount = "account"
+            security.kSecValueData = "value"
+
+            def _update(_query, _attrs):
+                calls.append("update")
+                return status
+
+            def _add(_attrs, _result):
+                calls.append("add")
+                return 0
+
+            def _delete(_query):
+                calls.append("delete")
+                return 0
+
+            security.SecItemUpdate = _update
+            security.SecItemAdd = _add
+            security.SecItemDelete = _delete
+            return security
+
+        class _Host:
+            def __init__(self, path: Path) -> None:
+                self._path = path
+
+            def _reject_if_maintenance(self):
+                return None
+
+            @property
+            def _config_path(self) -> Path:
+                return self._path
+
+        previous_security = sys.modules.get("Security")
+        previous_policy = get_network_policy()
+        sec.reset_secret_backend()
+        sec.disable_keychain_backend()
+        try:
+            with mock.patch("library.secrets.SUPPORTS_DPAPI", False):
+                stored, encrypted = sec.protect_secret("plain-without-backend", account="ra_api_key")
+                self.assertEqual((stored, encrypted), ("plain-without-backend", False))
+
+            sec.enable_keychain_backend()
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "app_config.json"
+                original = json.dumps(
+                    {"network": {"offline_mode": False, "ra_api_key": "keychain:ra_api_key"}},
+                    ensure_ascii=False,
+                )
+                cfg_path.write_text(original, encoding="utf-8")
+                set_network_policy(offline_mode=False, ra_api_key="old-secret")
+                l_cfg._set_secret_status(protected=True, unreadable=False)
+
+                for status in (-128, -25293, -25308):
+                    calls.clear()
+                    sys.modules["Security"] = _security(status)
+                    with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
+                        "library.secrets.keychain_available", return_value=True
+                    ):
+                        with self.assertRaises(sec.SecretProtectError):
+                            sec.protect_secret("new-secret", account="ra_api_key")
+                        self.assertEqual(calls, ["update"])
+
+                        calls.clear()
+                        with self.assertRaises(sec.SecretProtectError):
+                            l_cfg.save_network_policy(
+                                {"offline_mode": True, "ra_api_key": "new-secret"},
+                                config_path=cfg_path,
+                            )
+                        self.assertEqual(cfg_path.read_text(encoding="utf-8"), original)
+                        self.assertEqual(get_ra_api_key(), "old-secret")
+                        self.assertFalse(get_network_policy()["offline_mode"])
+                        self.assertNotIn("delete", calls)
+                        self.assertNotIn("add", calls)
+                        pub = l_cfg.get_public_network_policy()
+                        self.assertTrue(pub["ra_api_key_protected"])
+
+                        calls.clear()
+                        res = SystemApiMixin.set_network_policy(
+                            _Host(cfg_path),
+                            {"offline_mode": True, "ra_api_key": "new-secret"},
+                        )
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res.get("code"), "secret_protect_failed")
+                    self.assertNotIn("new-secret", res.get("message") or "")
+                    self.assertEqual(cfg_path.read_text(encoding="utf-8"), original)
+                    self.assertEqual(get_ra_api_key(), "old-secret")
+                    self.assertNotIn("delete", calls)
+
+                plain_original = json.dumps(
+                    {"network": {"offline_mode": False, "ra_api_key": "PLAIN_KEY"}},
+                    ensure_ascii=False,
+                )
+                cfg_path.write_text(plain_original, encoding="utf-8")
+                calls.clear()
+                sys.modules["Security"] = _security(-128)
+                with mock.patch("library.secrets.SUPPORTS_DPAPI", False), mock.patch(
+                    "library.secrets.keychain_available", return_value=True
+                ):
+                    loaded = l_cfg.load_network_policy(config_path=cfg_path)
+                self.assertEqual(loaded["ra_api_key"], "PLAIN_KEY")
+                self.assertEqual(cfg_path.read_text(encoding="utf-8"), plain_original)
+                self.assertEqual(calls, ["update"])
+        finally:
+            if previous_security is None:
+                sys.modules.pop("Security", None)
+            else:
+                sys.modules["Security"] = previous_security
+            sec.disable_keychain_backend()
+            sec.reset_secret_backend()
+            set_network_policy(
+                offline_mode=previous_policy.get("offline_mode"),
+                enabled_sources=previous_policy.get("enabled_sources"),
+                ra_api_key=previous_policy.get("ra_api_key", ""),
+            )
+            l_cfg._set_secret_status(protected=False, unreadable=False)
+            import library.keychain_store as keychain_store
+
+            keychain_store._SECURITY_OK = None
+            INTEGRATION_HEALTH.clear()
 
 
 class ProcessResolveTests(unittest.TestCase):

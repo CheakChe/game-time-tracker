@@ -362,13 +362,20 @@ async function saveNetPolicyModal() {
   } else if (_netRaKeyClearPending) {
     payload.clear_ra_api_key = true;
   }
-  _netRaKeyClearPending = false;
-  if (raInp) raInp.value = "";
-  closeModal("netPolicyModal");
   const res = await callApi("set_network_policy", [payload], {
     onError: showToast,
   });
   if (!res.ok) return;
+  const keyLeftOpen = !!raVal && res.policy && res.policy.dpapi_available && !res.policy.ra_api_key_protected;
+  if (keyLeftOpen) {
+    STATE.networkPolicy = res.policy;
+    updateNetPolicyButton();
+    showToast("Не удалось защитить ключ. Файл настроек не изменён.");
+    return;
+  }
+  _netRaKeyClearPending = false;
+  if (raInp) raInp.value = "";
+  closeModal("netPolicyModal");
   if (res.policy) {
     STATE.networkPolicy = res.policy;
     updateNetPolicyButton();

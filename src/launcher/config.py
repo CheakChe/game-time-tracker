@@ -27,6 +27,7 @@ from library.backup_merge import (
 from library.network import ALL_ONLINE_SOURCES, get_network_policy, set_network_policy
 from library.secrets import (
     CONFIG_SECRET_KEYS,
+    SecretProtectError,
     is_dpapi_available,
     is_protected_secret,
     forget_config_secret,
@@ -117,6 +118,8 @@ def _update_config_section(
             data = _read_config_dict_unlocked(config_path)
             data[section] = updater(data.get(section))
             write_config_atomic(config_path, data)
+        except SecretProtectError:
+            raise
         except (OSError, TypeError, ValueError) as e:
             boot_log(f"[CONFIG] Failed to save {err_label}: {e}")
 
@@ -234,7 +237,14 @@ def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
                 f"исходный файл {config_path.name} оставлен без изменений."
             )
         elif needs_migration:
-            migrated_net, any_enc = protect_config_secrets(raw)
+            try:
+                migrated_net, any_enc = protect_config_secrets(raw)
+            except SecretProtectError as e:
+                any_enc = False
+                boot_log(
+                    f"[CONFIG] Не удалось защитить секреты при чтении {config_path.name}: {e}. "
+                    "Файл оставлен без изменений."
+                )
             if any_enc:
                 try:
                     data["network"] = migrated_net
@@ -261,6 +271,9 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
     - `clear_ra_api_key=True` явно очищает ключ;
     - отсутствие `ra_api_key` сохраняет текущий ключ (в памяти и на диске);
     - передача `ra_api_key` обновляет ключ (включая `""` для совместимости с Python-вызовами).
+
+    Если активный бэкенд не смог защитить новый ключ, файл не переписывается,
+    память откатывается и бросается `SecretProtectError`.
     """
     clear_ra = bool(policy.get("clear_ra_api_key", False))
     has_ra_param = "ra_api_key" in policy
@@ -270,6 +283,7 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
     elif has_ra_param:
         ra_arg = policy.get("ra_api_key")
 
+    previous = get_network_policy()
     updated = set_network_policy(
         offline_mode=policy.get("offline_mode") if "offline_mode" in policy else None,
         enabled_sources=policy.get("enabled_sources") if isinstance(policy.get("enabled_sources"), dict) else None,
@@ -291,7 +305,15 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
         disk_protected = is_protected_secret(protected_net.get("ra_api_key"))
         return protected_net
 
-    _update_config_section(config_path, "network", _build_disk_network, "network policy")
+    try:
+        _update_config_section(config_path, "network", _build_disk_network, "network policy")
+    except SecretProtectError:
+        set_network_policy(
+            offline_mode=previous.get("offline_mode"),
+            enabled_sources=previous.get("enabled_sources") if isinstance(previous.get("enabled_sources"), dict) else None,
+            ra_api_key=previous.get("ra_api_key") if isinstance(previous.get("ra_api_key"), str) else "",
+        )
+        raise
     if clear_ra or (has_ra_param and not str(ra_arg or "").strip()):
         forget_config_secret("ra_api_key")
 

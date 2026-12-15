@@ -26,7 +26,13 @@ KEYCHAIN_SERVICE: str = "GameTimeTracker"
 _SECURITY_LOCK = threading.Lock()
 _SECURITY_OK: Optional[bool] = None
 
+# errSecUserCanceled, errSecAuthFailed, errSecItemNotFound, errSecInteractionNotAllowed.
+# Кроме «записи нет» любой статус — отказ: запись не стираем и открытый текст наружу не отдаём.
+_ERR_USER_CANCELED = -128
+_ERR_AUTH_FAILED = -25293
 _ERR_NOT_FOUND = -25300
+_ERR_INTERACTION_NOT_ALLOWED = -25308
+_REJECTED_UPDATE = frozenset({_ERR_USER_CANCELED, _ERR_AUTH_FAILED, _ERR_INTERACTION_NOT_ALLOWED})
 
 
 def keychain_available() -> bool:
@@ -80,6 +86,8 @@ def store_secret(account: str, plaintext: str) -> None:
 
     Сначала обновляет существующую запись. Удаление до успешной записи не делается:
     иначе сбой SecItemAdd стирает прежний ключ, а в конфиг попадает открытый текст.
+    Отмена (-128), отказ (-25293) и запрет UI (-25308) — это не «записи нет»:
+    SecItemAdd не вызывается, прежняя запись остаётся.
     Вызывать только из включённого бэкенда `secrets.py`.
     """
     name = _account(account)
@@ -91,6 +99,8 @@ def store_secret(account: str, plaintext: str) -> None:
     if update_status == 0:
         return
     if update_status != _ERR_NOT_FOUND:
+        if update_status in _REJECTED_UPDATE:
+            raise OSError(f"SecItemUpdate rejected status {update_status}")
         raise OSError(f"SecItemUpdate status {update_status}")
     attrs = dict(query)
     attrs[Security.kSecValueData] = payload

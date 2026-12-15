@@ -41,6 +41,7 @@ from library.network import (
     INTEGRATION_HEALTH,
     NET_MONITOR,
 )
+from library.secrets import SecretProtectError
 from tracker.io_utils import (
     atomic_write_json,
     atomic_write_text,
@@ -137,7 +138,13 @@ class SystemApiMixin:
             return maint_err
         if not isinstance(policy, dict):
             return api_err("Некорректные настройки сети.")
-        save_network_policy(policy, config_path=self._config_path)
+        try:
+            save_network_policy(policy, config_path=self._config_path)
+        except SecretProtectError:
+            return api_err(
+                "Не удалось защитить ключ. Файл настроек не изменён.",
+                code="secret_protect_failed",
+            )
         public_pol = get_public_network_policy()
         if public_pol.get("offline_mode"):
             msg = "Включён офлайн-режим: внешние запросы отключены."
