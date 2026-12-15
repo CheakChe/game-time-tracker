@@ -277,8 +277,7 @@ function _renderNetRaKeyStatus(pol) {
   const unreadable = !!pol.ra_api_key_unreadable;
   const protectedKey = !!pol.ra_api_key_protected;
   const dpapiAvail = !!pol.dpapi_available;
-  const mac = !!(STATE.platform && STATE.platform.os === "macos");
-  const secretStore = mac ? "Связку ключей macOS" : "Windows DPAPI";
+  const secretStore = "Windows DPAPI";
 
   if (hasKey) {
     if (raInp) raInp.placeholder = "Ключ сохранён — оставьте пустым, чтобы не менять";
@@ -291,9 +290,7 @@ function _renderNetRaKeyStatus(pol) {
   } else if (unreadable) {
     if (raInp) raInp.placeholder = "Введите новый ключ с retroachievements.org/settings";
     if (stEl) {
-      stEl.textContent = mac
-        ? "⚠ Сохранённый ключ не удалось прочитать (возможно, профиль перенесён с другого компьютера). Введите ключ заново или очистите его."
-        : "⚠ Сохранённый DPAPI-ключ не удалось расшифровать (возможно, профиль перенесён с другого ПК). Введите ключ заново или очистите его.";
+      stEl.textContent = "⚠ Сохранённый DPAPI-ключ не удалось расшифровать (возможно, профиль перенесён с другого ПК). Введите ключ заново или очистите его.";
     }
     setHidden(clrBtn, false);
   } else {

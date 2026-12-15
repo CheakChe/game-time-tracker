@@ -1,8 +1,8 @@
 """Состояние «процесс запущен» без захвата экрана.
 
-Windows по-прежнему считает чистую игру через DXGI и OCR.
-На macOS цикл учёта запуска только помечает, на переднем плане окно или нет.
-FOCUSED и AFK увеличивают «в фокусе», но не «чистую игру».
+Windows по-прежнему различает меню и геймплей через DXGI и OCR.
+Без захвата передний план пишется как GAMEPLAY — то же состояние, что чистая игра в Windows.
+AFK и отсутствие фокуса чистую игру не увеличивают.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ def presence_state(is_running: bool, presence: str) -> GameState:
     if presence == "idle":
         return GameState.AFK
     if presence == "front":
-        return GameState.FOCUSED
+        return GameState.GAMEPLAY
     return GameState.UNFOCUSED
 
 

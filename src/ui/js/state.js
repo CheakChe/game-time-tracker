@@ -265,7 +265,7 @@ function getStateColor(stateName, customStatesList) {
 }
 
 function getStateLabel(stateName, customStatesList) {
-  if (stateName === "FOCUSED") return "В фокусе";
+  if (stateName === "FOCUSED") return "GAMEPLAY";
   const cs = getCustomStateMeta(stateName, customStatesList);
   return (cs && cs.label) ? cs.label : String(stateName || "");
 }

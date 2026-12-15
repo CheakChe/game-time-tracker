@@ -1,6 +1,6 @@
 """Иконка в строке меню macOS — аналог системного трея Windows.
 
-Создаётся в главном потоке до webview.start(). Пункты те же: открыть, учёт запуска, выход.
+Создаётся в главном потоке до webview.start(). Пункты те же, что у трея Windows: открыть, трекинг, выход.
 Win32-трей остаётся в tray.py и на macOS не запускается.
 """
 
@@ -23,8 +23,8 @@ _DELEGATE_LOCK = threading.Lock()
 
 
 def build_status_menu_labels(tracking_running: bool) -> List[Tuple[str, str]]:
-    """Подписи меню строки меню. Учёт запуска, не живой трекинг Windows."""
-    track = "Остановить учёт запуска" if tracking_running else "Считать время запуска"
+    """Подписи меню. Те же слова, что у трея Windows в tray.build_tray_menu_items."""
+    track = "Остановить трекинг" if tracking_running else "Запустить трекинг"
     return [
         ("open", "Открыть Game Time Tracker"),
         ("toggle", track),

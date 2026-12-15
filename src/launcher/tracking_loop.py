@@ -29,7 +29,7 @@ from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
 from tracker.input_patterns import sleep_with_toggle_poll
 from tracker.engine import GameTimeTracker
 from tracker.models import GameProfile
-from tracker.state import GameState, state_str
+from tracker.state import GameState, as_play_state, state_str
 
 __all__ = [
     "TrackingController",
@@ -66,6 +66,7 @@ def build_live_session_payload(
     now_mono: float,
 ) -> Dict[str, Any]:
     """Формирует JSON-словарь живой сессии для раздела «Текущая сессия»."""
+    st_str = as_play_state(st_str)
     acc = tr.accumulator if tr is not None else None
     snap = acc.snapshot() if (acc is not None and hasattr(acc, "snapshot")) else None
     if snap is not None:
@@ -96,7 +97,7 @@ def build_live_session_payload(
         and tr._interval_start_mono is not None
     ):
         open_dt = max(0.0, now_mono - tr._interval_start_mono)
-        open_state = state_str(tr._interval_state)
+        open_state = as_play_state(state_str(tr._interval_state))
         open_start_iso = str(getattr(tr, "_interval_start_iso", "") or "")
         # acc.seconds уже обновляется на каждом тике через tr.accumulator.add(st, dt);
         # не прибавляем open_dt повторно, чтобы не удваивать длительность открытого интервала.
@@ -111,7 +112,7 @@ def build_live_session_payload(
         for cs in (prof.custom_states or [])
         if cs.get("count_as_play") and str(cs.get("name") or "").strip()
     }
-    real_s = sec_map.get(GameState.GAMEPLAY.value, 0.0)
+    real_s = sec_map.get(GameState.GAMEPLAY.value, 0.0) + sec_map.get(GameState.FOCUSED.value, 0.0)
     if prof.count_inventory_as_play:
         real_s += sec_map.get(GameState.INVENTORY.value, 0.0)
     if prof.count_cutscenes_as_play:
@@ -131,7 +132,7 @@ def build_live_session_payload(
     )
     last_idx = len(timeline_list) - 1
     for idx_iv, iv in enumerate(timeline_list):
-        st_iv = str(iv.get("state") or "")
+        st_iv = as_play_state(str(iv.get("state") or ""))
         d_iv = float(iv.get("duration_sec") or 0.0)
         if last_iv_is_open and idx_iv == last_idx:
             d_iv = max(d_iv, open_dt)
@@ -158,8 +159,11 @@ def build_live_session_payload(
             pct_acc += pv
         live_segs.append({"state": s["state"], "duration_sec": round(s["duration_sec"], 1), "pct": pv})
 
-    recent_ivs = list(timeline_list[-12:])
-    recent_ivs.reverse()
+    recent_ivs = []
+    for iv in reversed(timeline_list[-12:]):
+        row = dict(iv)
+        row["state"] = as_play_state(str(row.get("state") or ""))
+        recent_ivs.append(row)
     return {
         "slug": meta.slug,
         "title": meta.title,

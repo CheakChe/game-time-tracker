@@ -28,7 +28,7 @@ from tracker.system_probe import PosixProcessProbe
 
 
 class MacosPresenceTests(unittest.TestCase):
-    def test_front_and_idle_do_not_count_as_real_play(self) -> None:
+    def test_front_counts_as_gameplay_idle_does_not(self) -> None:
         from launcher.macos_presence import describe_presence
 
         names = ["horizon-launcher"]
@@ -37,7 +37,8 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(describe_presence(names, running, 30, "Horizon-Launcher", 40), "idle")
         self.assertEqual(describe_presence(names, running, 30, "Finder", 0), "")
         self.assertEqual(describe_presence(names, set(), 30, "horizon-launcher", 0), "")
-        self.assertFalse(_is_real_state("FOCUSED", "horizon-launcher", {}, {}, {}))
+        self.assertTrue(_is_real_state("FOCUSED", "horizon-launcher", {}, {}, {}))
+        self.assertTrue(_is_real_state("GAMEPLAY", "horizon-launcher", {}, {}, {}))
 
     def test_java_front_uses_only_that_process_jar(self) -> None:
         """Minecraft в фокусе, если jar есть в cmdline передней java, а не любой java в системе."""
@@ -80,7 +81,7 @@ class MacosPresenceTests(unittest.TestCase):
                         presence="front",
                     )
                 )
-                self.assertEqual(front, GameState.FOCUSED)
+                self.assertEqual(front, GameState.GAMEPLAY)
                 self.assertEqual(tracker.last_decision_reason, "tier0_front")
 
                 idle = asyncio.run(
@@ -105,6 +106,24 @@ class MacosPresenceTests(unittest.TestCase):
                 self.assertEqual(tracker.last_decision_reason, "tier0_unfocused")
             finally:
                 tracker.finalize()
+
+    def test_old_focused_interval_counts_as_gameplay(self) -> None:
+        """Уже записанный FOCUSED в хронологии читается как GAMEPLAY и входит в чистую игру."""
+        from tracker.analytics import load_session_detail
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "timeline.jsonl"
+            logger = JsonlSessionLogger(path, "horizon-launcher")
+            logger.log_interval(
+                GameState.FOCUSED, "2026-01-01T00:00:00", "2026-01-01T00:00:10", 10.0
+            )
+            detail = load_session_detail([path], logger.session_id)
+        self.assertIsNotNone(detail)
+        assert detail is not None
+        states = [row["state"] for row in detail["intervals"] if row.get("type") == "interval"]
+        self.assertEqual(states, ["GAMEPLAY"])
+        self.assertGreater(detail["real_play_sec"], 0.0)
+        self.assertNotIn("FOCUSED", detail["breakdown_sec"])
 
     def test_window_title_filter_ignores_presence_until_first_match(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -322,8 +341,8 @@ class MacosLoginAndMenuTests(unittest.TestCase):
     def test_status_menu_labels_and_dispatch(self) -> None:
         from launcher.macos_status import MacStatusController, build_status_menu_labels
 
-        self.assertEqual(dict(build_status_menu_labels(False))["toggle"], "Считать время запуска")
-        self.assertEqual(dict(build_status_menu_labels(True))["toggle"], "Остановить учёт запуска")
+        self.assertEqual(dict(build_status_menu_labels(False))["toggle"], "Запустить трекинг")
+        self.assertEqual(dict(build_status_menu_labels(True))["toggle"], "Остановить трекинг")
         seen: list[str] = []
         menu = MacStatusController(on_show=lambda: seen.append("open"), on_quit=lambda: seen.append("quit"))
         self.assertTrue(menu.dispatch("open"))

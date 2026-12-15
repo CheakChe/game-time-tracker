@@ -263,6 +263,7 @@ class TimeAccumulator:
 
     def _real_play_time_unlocked(self) -> float:
         total = self.seconds.get(GameState.GAMEPLAY.value, 0.0)
+        total += self.seconds.get(GameState.FOCUSED.value, 0.0)
         if self.profile.count_inventory_as_play:
             total += self.seconds.get(GameState.INVENTORY.value, 0.0)
         if self.profile.count_cutscenes_as_play:
