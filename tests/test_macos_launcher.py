@@ -1144,34 +1144,29 @@ class BundleOpenTests(unittest.TestCase):
             dashed_dir = root / "-Notes"
             dashed_dir.mkdir()
 
-            self.assertEqual(open_argv_for_path(bundle, "darwin"), ["open", "-R", str(bundle)])
-            self.assertEqual(open_argv_for_path(bare, "darwin"), ["open", "-R", str(bare)])
-            self.assertEqual(open_argv_for_path(dashed, "darwin"), ["open", "-R", str(dashed)])
+            def argv(target: Path, *, macos: bool = False, windows: bool = False) -> list[str]:
+                with mock.patch("launcher.runtime.IS_MACOS", macos), mock.patch(
+                    "launcher.runtime.IS_WINDOWS", windows
+                ):
+                    return open_argv_for_path(target)
+
+            self.assertEqual(argv(bundle, macos=True), ["open", "-R", str(bundle)])
+            self.assertEqual(argv(bare, macos=True), ["open", "-R", str(bare)])
+            self.assertEqual(argv(dashed, macos=True), ["open", "-R", str(dashed)])
             # На Windows временный каталог — `D:\...`, на POSIX — `/...`.
             # В обоих случаях путь абсолютный и не выглядит флагом `open`.
             self.assertTrue(dashed.is_absolute())
             self.assertFalse(str(dashed).startswith("-"))
-            self.assertEqual(open_argv_for_path(plain, "darwin"), ["open", str(plain)])
-            self.assertEqual(open_argv_for_path(log_file, "darwin"), ["open", str(log_file)])
-            self.assertEqual(open_argv_for_path(plain, "linux"), ["xdg-open", str(plain)])
-            with mock.patch("launcher.runtime.IS_MACOS", True), mock.patch(
-                "launcher.runtime.IS_WINDOWS", False
-            ):
-                self.assertEqual(open_argv_for_path(bundle), ["open", "-R", str(bundle)])
-            with mock.patch("launcher.runtime.IS_MACOS", False), mock.patch(
-                "launcher.runtime.IS_WINDOWS", True
-            ):
-                self.assertEqual(open_argv_for_path(plain), [])
-            with mock.patch("launcher.runtime.IS_MACOS", False), mock.patch(
-                "launcher.runtime.IS_WINDOWS", False
-            ):
-                self.assertEqual(open_argv_for_path(plain), ["xdg-open", str(plain)])
+            self.assertEqual(argv(plain, macos=True), ["open", str(plain)])
+            self.assertEqual(argv(log_file, macos=True), ["open", str(log_file)])
+            self.assertEqual(argv(plain), ["xdg-open", str(plain)])
+            self.assertEqual(argv(plain, windows=True), [])
 
             previous = os.getcwd()
             try:
                 os.chdir(root)
-                revealed = open_argv_for_path(Path("-Game.app"), "darwin")
-                opened = open_argv_for_path(Path("-Notes"), "darwin")
+                revealed = argv(Path("-Game.app"), macos=True)
+                opened = argv(Path("-Notes"), macos=True)
             finally:
                 os.chdir(previous)
             self.assertEqual(revealed[:2], ["open", "-R"])
@@ -1530,23 +1525,24 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
             self.assertEqual(module.main([]), 2)
 
     def test_pyproject_declares_security_and_quartz_for_darwin(self) -> None:
-        """Связка ключей и простой клавиатуры не должны зависеть от транзитивных зависимостей pywebview."""
+        """Окно, связка ключей и простой не должны зависеть от транзитивных зависимостей pywebview."""
         text = (BASE_DIR / "pyproject.toml").read_text(encoding="utf-8")
         for name in (
             "pyobjc-core",
             "pyobjc-framework-Cocoa",
+            "pyobjc-framework-WebKit",
             "pyobjc-framework-Security",
             "pyobjc-framework-Quartz",
         ):
             matched = [line.strip() for line in text.splitlines() if line.strip().startswith(f'"{name}')]
             self.assertEqual(matched, [f'"{name}>=9.0,<14; sys_platform == \'darwin\'",'])
         spec = (BASE_DIR / "packaging" / "game_time_tracker_macos.spec").read_text(encoding="utf-8")
-        self.assertIn(
-            '_REQUIRED_COLLECT = frozenset({"objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz"})',
-            spec,
-        )
+        self.assertIn("from launcher.main import macos_runtime_module_names", spec)
+        self.assertIn("_REQUIRED_COLLECT = frozenset(macos_runtime_module_names())", spec)
+        self.assertIn("*macos_runtime_module_names()", spec)
         self.assertIn("if pkg_name in _REQUIRED_COLLECT:", spec)
-        self.assertIn('"PyObjCTools",', spec)
+        self.assertNotIn('"WebKit"', spec)
+        self.assertNotIn('"Quartz"', spec)
 
     def test_opencv_is_windows_only_and_excluded_from_dmg(self) -> None:
         """На macOS нет захвата кадра: OpenCV не ставится и не пакуется в .app."""
@@ -1573,7 +1569,7 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
             required = main_mod._self_check_runtime_modules()
         self.assertEqual(
             required,
-            ("objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz"),
+            ("objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "WebKit", "Security", "Quartz"),
         )
 
         def _import(name: str, *args, **kwargs):
@@ -1616,7 +1612,7 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
             modules = main_mod._self_check_runtime_modules()
         self.assertIn("dxcam", modules)
         self.assertIn("winrt.windows.media.ocr", modules)
-        for name in ("Security", "Quartz", "objc", "Cocoa", "AppKit", "Foundation", "PyObjCTools"):
+        for name in ("Security", "Quartz", "WebKit", "objc", "Cocoa", "AppKit", "Foundation", "PyObjCTools"):
             self.assertNotIn(name, modules)
 
     def test_abort_when_pyobjc_missing_shows_dialog_and_exits(self) -> None:
@@ -1640,6 +1636,7 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         text = fatal.call_args.args[1]
         self.assertIn("pyobjc-core", text)
         self.assertIn("objc", text)
+        self.assertIn("WebKit", text)
         self.assertIn("AFK", text)
 
     def test_abort_skips_dialog_when_pyobjc_imports(self) -> None:

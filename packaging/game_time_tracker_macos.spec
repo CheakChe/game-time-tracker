@@ -18,6 +18,8 @@ ROOT = Path(SPECPATH).resolve().parent  # noqa: F821
 SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+from launcher.main import macos_runtime_module_names  # noqa: E402
+
 UI_DIR = SRC_DIR / "ui"
 ENTRY_SCRIPT = ROOT / "packaging" / "pyinstaller_entry.py"
 
@@ -29,8 +31,9 @@ def _find_icon(filename: str) -> Path | None:
     return None
 
 
-# Без этих модулей .app собирается, но связка ключей, простой, строка меню и геймпад молча не работают.
-_REQUIRED_COLLECT = frozenset({"objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz"})
+# Тот же набор, что `--self-check`. Без них .app собирается, но окно, связка ключей,
+# простой, строка меню и геймпад молча не работают. Сбой collect_all здесь не глотается.
+_REQUIRED_COLLECT = frozenset(macos_runtime_module_names())
 
 
 def _safe_collect_all(pkg_name: str):
@@ -67,14 +70,7 @@ for pkg in (
     "numpy",
     "PIL",
     "psutil",
-    "objc",
-    "PyObjCTools",
-    "AppKit",
-    "Foundation",
-    "WebKit",
-    "Quartz",
-    "Cocoa",
-    "Security",
+    *macos_runtime_module_names(),
 ):
     p_datas, p_bins, p_hidden = _safe_collect_all(pkg)
     datas.extend(p_datas)

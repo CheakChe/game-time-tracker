@@ -942,6 +942,30 @@ class TestPythonArchitectureInvariants(unittest.TestCase):
         self.assertEqual(issues, [], "Нарушения гигиены импортов в tests/ (ruff F401/F811/F841):\n" + "\n".join(issues))
 
 
+_PLATFORM_NAMES = frozenset({"darwin", "win32"})
+
+
+def _assigns_platform_name(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value in _PLATFORM_NAMES
+    )
+
+
+def _compares_platform_name(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Compare):
+        return False
+    constants: List[ast.AST] = []
+    if isinstance(node.left, ast.Constant):
+        constants.append(node.left)
+    constants.extend(item for item in node.comparators if isinstance(item, ast.Constant))
+    for item in node.comparators:
+        if isinstance(item, (ast.Tuple, ast.List, ast.Set)):
+            constants.extend(elt for elt in item.elts if isinstance(elt, ast.Constant))
+    return any(isinstance(item, ast.Constant) and item.value in _PLATFORM_NAMES for item in constants)
+
+
 class PlatformGateTests(unittest.TestCase):
     def test_windows_only_modules_stay_unimported_off_windows(self) -> None:
         import sys
@@ -996,13 +1020,10 @@ class PlatformGateTests(unittest.TestCase):
                     value = node.value
                     if isinstance(value, ast.Name) and value.id == "sys":
                         issues.append(f"{rel}:{node.lineno}: sys.platform")
-                if (
-                    rel != gate_rel
-                    and isinstance(node, ast.Assign)
-                    and isinstance(node.value, ast.Constant)
-                    and node.value.value in {"darwin", "win32"}
-                ):
+                if rel != gate_rel and _assigns_platform_name(node):
                     issues.append(f"{rel}:{node.lineno}: имя ОС записано строкой")
+                if rel != gate_rel and _compares_platform_name(node):
+                    issues.append(f"{rel}:{node.lineno}: имя ОС собрано сравнением")
                 if not in_src:
                     continue
                 if isinstance(node, ast.Compare) and isinstance(node.left, ast.Attribute):

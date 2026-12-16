@@ -64,13 +64,15 @@ def should_minimize_to_tray(
 
 
 def macos_runtime_module_names() -> Tuple[str, ...]:
-    """Модули PyObjC, без которых macOS молча теряет меню, подъём окна и геймпад.
+    """Модули PyObjC, без которых macOS молча теряет окно, меню, подъём окна и геймпад.
 
     `objc` и `PyObjCTools` — пакет pyobjc-core. `Cocoa`, `AppKit` и `Foundation` —
-    pyobjc-framework-Cocoa. Их же требуют Security, Quartz и pywebview на darwin,
-    но в сборке они должны быть прямыми: иначе `--self-check` их не видит.
+    pyobjc-framework-Cocoa. `WebKit` — pyobjc-framework-WebKit: pywebview импортирует
+    его при старте окна, и без него окно не поднимается. Security и Quartz — свои пакеты.
+    Список один и для `--self-check`, и для спецификации DMG: сбой `collect_all`
+    по любому имени прерывает сборку.
     """
-    return ("objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz")
+    return ("objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "WebKit", "Security", "Quartz")
 
 
 def _self_check_runtime_modules() -> Tuple[str, ...]:
@@ -102,7 +104,7 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
     Headless самопроверка собранного приложения (`--self-check`):
     проверяет пути APP_DIR/BUNDLE_DIR, наличие UI, локальный HTTP-сервер с CSP
     и, в frozen-сборке, импорт ключевых runtime-зависимостей без открытия окна.
-    На macOS это pyobjc-core, pyobjc-framework-Cocoa, Security и Quartz.
+    На macOS это pyobjc-core, pyobjc-framework-Cocoa, WebKit, Security и Quartz.
     """
     errors: List[str] = []
     report: Dict[str, Any] = {
@@ -500,8 +502,8 @@ def _abort_if_macos_runtime_missing() -> None:
     show_fatal_box(
         "Game Time Tracker — нет PyObjC",
         "Не импортируются модули macOS. Без pyobjc-core и pyobjc-framework-Cocoa "
-        "нет строки меню, повторный запуск не поднимает окно, а игра только с контроллера "
-        "пишется как AFK.\n\n"
+        "нет строки меню, повторный запуск не поднимает окно. Без WebKit окно не "
+        "поднимается. Игра только с контроллера пишется как AFK.\n\n"
         + "\n".join(errors)
         + f"\n\nЛог: {BOOT_LOG_PATH}",
         once_key="macos-runtime",
