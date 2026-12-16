@@ -501,7 +501,7 @@ def _abort_if_macos_runtime_missing() -> None:
         return
     show_fatal_box(
         "Game Time Tracker — нет PyObjC",
-        "Не импортируются модули macOS. Без pyobjc-core и pyobjc-framework-Cocoa "
+        "Не импортируются обязательные модули приложения. Без pyobjc-core и pyobjc-framework-Cocoa "
         "нет строки меню, повторный запуск не поднимает окно. Без WebKit окно не "
         "поднимается. Игра только с контроллера пишется как AFK.\n\n"
         + "\n".join(errors)

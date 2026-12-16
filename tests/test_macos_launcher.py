@@ -1723,6 +1723,8 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         self.assertIn("objc", text)
         self.assertIn("WebKit", text)
         self.assertIn("AFK", text)
+        self.assertNotIn("macOS", text)
+        self.assertNotIn("Windows", text)
 
     def test_abort_skips_dialog_when_pyobjc_imports(self) -> None:
         import importlib

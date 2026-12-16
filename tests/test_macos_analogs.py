@@ -783,6 +783,9 @@ class ProcessResolveTests(unittest.TestCase):
 
     def test_stored_macho_name_matches_truncated_comm(self) -> None:
         """Полное имя бинарника в профиле совпадает с comm, который psutil обрезал."""
+        import launcher.process_match as process_match
+        from library.scanners.macos_bundle import MAC_COMM_LIMITS
+
         full = "SuperLongProcessName"
         meta = GameMeta(slug="game", title="Game", process_name=full)
         prof = GameProfile(process_name=full)
@@ -792,9 +795,10 @@ class ProcessResolveTests(unittest.TestCase):
         self.assertFalse(getattr(resolved, "_omit_primary_from_match", False))
         self.assertEqual(prof.process_names, [])
         match_names = resolved.all_process_names()
+        self.assertIs(process_match.MAC_COMM_LIMITS, MAC_COMM_LIMITS)
         self.assertIn(full.lower(), match_names)
-        self.assertIn(full[:15].lower(), match_names)
-        self.assertIn(full[:16].lower(), match_names)
+        for limit in MAC_COMM_LIMITS:
+            self.assertIn(full[:limit].lower(), match_names)
         self.assertNotIn("_omit_primary_from_match", resolved.to_dict())
 
     def test_jar_name_is_not_cut_to_comm(self) -> None:

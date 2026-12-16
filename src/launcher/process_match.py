@@ -17,7 +17,7 @@ from pathlib import Path
 
 import tracker.system_probe as system_probe
 from library.scanners.fs_probe import macos_launch_process_names
-from library.scanners.macos_bundle import stored_name_needs_macos_resolve
+from library.scanners.macos_bundle import MAC_COMM_LIMITS, stored_name_needs_macos_resolve
 from tracker.io_utils import BoundedStatCache, has_symlink_in_path
 from tracker.models import GameProfile
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
@@ -33,8 +33,6 @@ _RESOLVE_TTL_SEC = 10.0
 _RESOLVE_CACHE_MAX = 256
 # Сигнатура постоянная: ключ уже содержит пути и имена, свежесть — по TTL в значении.
 _RESOLVE_SIG = None
-# psutil на macOS отдаёт comm не длиннее 15–16 символов. Jar/dll из cmdline не режутся.
-_COMM_LIMITS = (15, 16)
 _ResolveKey = tuple[str, str, str, tuple[str, ...]]
 # process_names копии и флаг «не матчить канонический process_name».
 _ResolveExtra = tuple[tuple[str, ...], bool]
@@ -55,7 +53,7 @@ def _append_comm_aliases(extras: list[str], known: set[str], raw: str) -> None:
     text = str(raw or "").strip()
     if not _comm_alias_source(text):
         return
-    for limit in _COMM_LIMITS:
+    for limit in MAC_COMM_LIMITS:
         if len(text) <= limit:
             continue
         short = text[:limit]

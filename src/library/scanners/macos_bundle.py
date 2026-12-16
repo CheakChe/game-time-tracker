@@ -22,6 +22,7 @@ __all__ = [
     "_dir_has_macos_app",
     "_guess_macos_app",
     "is_macos_app_bundle",
+    "MAC_COMM_LIMITS",
     "macos_bundle_executable",
     "macos_launch_process_names",
     "stored_name_needs_macos_resolve",
@@ -44,7 +45,8 @@ _MAC_HELPER_TOKENS = (
     "overlay", "webhelper", "dedicated", "server", "-ctl", "ffmpeg",
 )
 _MAC_RUNTIME_NAMES = {"createdump", "dotnet", "apphost"}
-_MAC_PROC_NAME_LIMITS = (15, 16)
+# psutil на macOS отдаёт comm не длиннее одного из этих пределов. Jar и dll из cmdline не режутся.
+MAC_COMM_LIMITS = (15, 16)
 
 
 def _is_macos_bundle(path: Path) -> bool:
@@ -245,7 +247,7 @@ def _macos_bundle_process_names(bundle: Path, title_tokens: Optional[Set[str]] =
 
 
 def _append_proc_alias(names: List[str], seen: Set[str], raw_name: str) -> None:
-    """Добавляет имя процесса и усечённые варианты: psutil на macOS режет comm до 15–16 символов."""
+    """Добавляет имя процесса и усечённые варианты comm из MAC_COMM_LIMITS."""
     text = str(raw_name or "").strip()
     if not text:
         return
@@ -255,7 +257,7 @@ def _append_proc_alias(names: List[str], seen: Set[str], raw_name: str) -> None:
     if low not in seen:
         seen.add(low)
         names.append(text)
-    for limit in _MAC_PROC_NAME_LIMITS:
+    for limit in MAC_COMM_LIMITS:
         if len(text) <= limit:
             continue
         short = text[:limit]
