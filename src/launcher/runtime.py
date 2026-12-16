@@ -559,10 +559,111 @@ def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> b
         return False
 
 
-def is_macos_window_maximized() -> Optional[bool]:
-    """True, если окно этого процесса в полноэкранном режиме Cocoa или zoom.
+# pywebview 6.2.1 maximize() ставит setFrame с (0, 0); AppKit иногда сдвигает кадр на 1 пункт.
+_MACOS_FRAME_SLACK = 2.0
 
-    None — AppKit не ответил. Вызывающий тогда не сбрасывает сохранённый maximized:
+
+def _cocoa_rect_parts(rect: Any) -> Optional[tuple[float, float, float, float]]:
+    """(x, y, width, height) кадра Cocoa. None, если прямоугольник не прочитан."""
+    try:
+        return (
+            float(rect.origin.x),
+            float(rect.origin.y),
+            float(rect.size.width),
+            float(rect.size.height),
+        )
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _cocoa_parts_close(
+    left: tuple[float, float, float, float],
+    right: tuple[float, float, float, float],
+    slack: float = _MACOS_FRAME_SLACK,
+) -> bool:
+    """Оба кадра почти совпадают и не вырождены."""
+    if left[2] <= 1 or left[3] <= 1:
+        return False
+    return all(abs(a - b) <= slack for a, b in zip(left, right))
+
+
+def _cocoa_covers(
+    outer: tuple[float, float, float, float],
+    inner: tuple[float, float, float, float],
+    slack: float = _MACOS_FRAME_SLACK,
+) -> bool:
+    """outer накрывает inner с допуском slack."""
+    ox, oy, ow, oh = outer
+    ix, iy, iw, ih = inner
+    return (
+        ox <= ix + slack
+        and oy <= iy + slack
+        and ox + ow >= ix + iw - slack
+        and oy + oh >= iy + ih - slack
+    )
+
+
+def _cocoa_inside(
+    inner: tuple[float, float, float, float],
+    outer: tuple[float, float, float, float],
+    slack: float = _MACOS_FRAME_SLACK,
+) -> bool:
+    """inner лежит внутри outer с допуском slack."""
+    ix, iy, iw, ih = inner
+    ox, oy, ow, oh = outer
+    return (
+        ix >= ox - slack
+        and iy >= oy - slack
+        and ix + iw <= ox + ow + slack
+        and iy + ih <= oy + oh + slack
+    )
+
+
+def _macos_frame_is_launcher_maximized(window: Any) -> Optional[bool]:
+    """True, если кадр — тот, что включает pywebview 6.2.1 `maximize()`.
+
+    Это `setFrame` на весь экран с `(0, 0)`, не zoom и не fullscreen.
+    AppKit часто ужимает такой кадр до `visibleFrame`: оба варианта развёрнуты.
+    None — кадр или экран прочитать не удалось, False — окно меньше экрана.
+    """
+    try:
+        frame = _cocoa_rect_parts(window.frame())
+        screen = window.screen()
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+    if screen is None or frame is None:
+        return None
+    try:
+        screen_frame = _cocoa_rect_parts(screen.frame())
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+    if screen_frame is None:
+        return None
+    visible: Optional[tuple[float, float, float, float]] = None
+    try:
+        visible = _cocoa_rect_parts(screen.visibleFrame())
+    except (OSError, AttributeError, TypeError, ValueError):
+        visible = None
+    if _cocoa_parts_close(frame, screen_frame):
+        return True
+    if visible is not None and _cocoa_parts_close(frame, visible):
+        return True
+    # До ужатия AppKit maximize() передаёт именно (0, 0) и размер экрана.
+    if _cocoa_parts_close(frame, (0.0, 0.0, screen_frame[2], screen_frame[3])):
+        return True
+    if visible is not None and _cocoa_covers(frame, visible) and _cocoa_inside(frame, screen_frame):
+        return True
+    return False
+
+
+def is_macos_window_maximized() -> Optional[bool]:
+    """True, если окно этого процесса развёрнуто так же, как его включает лаунчер.
+
+    Канон — zoom (`isZoomed`) или маска полноэкранного режима, плюс кадр
+    `maximize()` pywebview 6.2.1: `setFrame` на весь экран с `(0, 0)`.
+    Событие при этом `resized`, не `maximized`.
+
+    None — AppKit не ответил. Вызывающий тогда не затирает сохранённый maximized:
     `restored` от `deminiaturize_` приходит и когда окно всё ещё развёрнуто.
     """
     if not IS_MACOS:
@@ -593,10 +694,16 @@ def is_macos_window_maximized() -> Optional[bool]:
         try:
             mask = int(window.styleMask())
         except (OSError, AttributeError, TypeError, ValueError):
-            continue
-        saw_window = True
-        if mask & fullscreen_mask:
+            mask = None
+        if mask is not None:
+            saw_window = True
+            if mask & fullscreen_mask:
+                return True
+        frame_max = _macos_frame_is_launcher_maximized(window)
+        if frame_max is True:
             return True
+        if frame_max is False:
+            saw_window = True
     return False if saw_window else None
 
 

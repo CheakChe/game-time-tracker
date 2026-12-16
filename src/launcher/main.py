@@ -307,8 +307,18 @@ def _attach_window_events(
             except Exception as exc:
                 boot_log(f"window.maximize() failed: {exc}")
 
+    def _observed_maximized() -> Optional[bool]:
+        """IsZoomed на Windows. На macOS — zoom, fullscreen или кадр setFrame с (0, 0).
+
+        None не затирает сохранённый флаг: так стартовый setFrame не стирает maximized.
+        """
+        observed = is_win32_window_maximized(win_title)
+        if observed is None and IS_MACOS:
+            return is_macos_window_maximized()
+        return observed
+
     def _on_resized(w: int, h: int) -> None:
-        is_max = is_win32_window_maximized(win_title)
+        is_max = _observed_maximized()
         if is_max is not None:
             win_state["maximized"] = is_max
         win_state["fullscreen"] = bool(getattr(window, "fullscreen", False))
@@ -319,7 +329,7 @@ def _attach_window_events(
                 win_state["height"] = int(h)
 
     def _on_moved(x: int, y: int) -> None:
-        is_max = is_win32_window_maximized(win_title)
+        is_max = _observed_maximized()
         if is_max is not None:
             win_state["maximized"] = is_max
         if not win_state["maximized"] and not bool(getattr(window, "fullscreen", False)):
@@ -329,7 +339,8 @@ def _attach_window_events(
 
     # Cocoa шлёт restored и на deminiaturize_, и на выход из полноэкранного режима.
     # Сброс maximized — только когда окно уже вышло из полноэкранного режима или zoom.
-    # Пока оно развёрнуто, deminiaturize_ это состояние не меняет, и close не пишет ложь на диск.
+    # Пока оно развёрнуто, deminiaturize_ это состояние не меняет.
+    # Уменьшение мышью приходит как resized: там же читается кадр setFrame.
     left_fullscreen = False
 
     def _on_maximized() -> None:
@@ -351,7 +362,7 @@ def _attach_window_events(
 
     def _on_closing() -> bool:
         boot_log("Window closing event fired")
-        is_max = is_win32_window_maximized(win_title)
+        is_max = _observed_maximized()
         if is_max is not None:
             win_state["maximized"] = is_max
         win_state["fullscreen"] = bool(getattr(window, "fullscreen", False))

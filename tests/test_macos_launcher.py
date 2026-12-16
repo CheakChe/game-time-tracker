@@ -400,6 +400,188 @@ class MacosLockTests(unittest.TestCase):
         with mock.patch.object(rt, "IS_MACOS", True), mock.patch.dict(sys.modules, {"AppKit": None}):
             self.assertIsNone(rt.is_macos_window_maximized())
 
+    def test_macos_window_maximized_probe_sees_pywebview_set_frame(self) -> None:
+        """maximize() pywebview — кадр на весь экран с (0, 0), не isZoomed. Ужатый visibleFrame тоже развёрнут."""
+        import types
+
+        from launcher import runtime as rt
+
+        class _Point:
+            def __init__(self, x: float, y: float) -> None:
+                self.x = x
+                self.y = y
+
+        class _Size:
+            def __init__(self, width: float, height: float) -> None:
+                self.width = width
+                self.height = height
+
+        class _Rect:
+            def __init__(self, x: float, y: float, width: float, height: float) -> None:
+                self.origin = _Point(x, y)
+                self.size = _Size(width, height)
+
+        class _Screen:
+            def __init__(self, frame: _Rect, visible: _Rect | None, *, visible_error: bool = False) -> None:
+                self._frame = frame
+                self._visible = visible
+                self._visible_error = visible_error
+
+            def frame(self) -> _Rect:
+                return self._frame
+
+            def visibleFrame(self) -> _Rect:
+                if self._visible_error:
+                    raise AttributeError("visibleFrame")
+                assert self._visible is not None
+                return self._visible
+
+        class _Win:
+            def __init__(self, frame: _Rect, screen: _Screen | None) -> None:
+                self._frame = frame
+                self._screen = screen
+
+            def isZoomed(self) -> bool:
+                return False
+
+            def styleMask(self) -> int:
+                return 0
+
+            def frame(self) -> _Rect:
+                return self._frame
+
+            def screen(self) -> _Screen | None:
+                return self._screen
+
+        screen_frame = _Rect(0, 0, 1728, 1117)
+        visible = _Rect(0, 80, 1728, 1000)
+        screen = _Screen(screen_frame, visible)
+        secondary = _Screen(_Rect(1920, 0, 1440, 900), _Rect(1920, 70, 1440, 800))
+
+        def _appkit(windows: list) -> types.ModuleType:
+            appkit = types.ModuleType("AppKit")
+            appkit.NSWindowStyleMaskFullScreen = 1 << 14
+            appkit.NSApp = lambda: types.SimpleNamespace(windows=lambda: windows)
+            return appkit
+
+        cases = (
+            (_appkit([_Win(_Rect(0, 0, 1728, 1117), screen)]), True),
+            (_appkit([_Win(_Rect(0, 80, 1728, 1000), screen)]), True),
+            (_appkit([_Win(_Rect(0, 81, 1728, 998), screen)]), True),
+            (_appkit([_Win(_Rect(0, 0, 1440, 900), secondary)]), True),
+            (_appkit([_Win(screen_frame, _Screen(screen_frame, None, visible_error=True))]), True),
+            (_appkit([_Win(_Rect(40, 80, 1280, 800), screen)]), False),
+            (_appkit([_Win(_Rect(0, 80, 1728, 700), screen)]), False),
+            (_appkit([_Win(_Rect(0, 0, 1728, 1117), None)]), False),
+        )
+        for appkit, expected in cases:
+            with (
+                mock.patch.object(rt, "IS_MACOS", True),
+                mock.patch.dict(sys.modules, {"AppKit": appkit}),
+            ):
+                self.assertIs(rt.is_macos_window_maximized(), expected)
+
+    def test_macos_resize_move_and_close_follow_set_frame(self) -> None:
+        """Пока кадр на весь экран, размер не затирается. Уменьшение мышью снимает флаг и пишет новый размер."""
+        from launcher.main import _attach_window_events
+
+        class _Handlers:
+            def __init__(self) -> None:
+                self._fns: list = []
+
+            def __iadd__(self, fn):
+                self._fns.append(fn)
+                return self
+
+            def fire(self, *args) -> None:
+                for fn in list(self._fns):
+                    fn(*args)
+
+        class _Events:
+            def __init__(self) -> None:
+                self.shown = _Handlers()
+                self.resized = _Handlers()
+                self.moved = _Handlers()
+                self.maximized = _Handlers()
+                self.restored = _Handlers()
+                self.closing = _Handlers()
+
+        class _Geometry:
+            def __init__(self) -> None:
+                self.events = _Events()
+                self.fullscreen = False
+                self.width = 1728
+                self.height = 1117
+
+        geometry = _Geometry()
+        saved = {"maximized": True, "fullscreen": False, "width": 1440, "height": 900, "x": 10, "y": 20}
+        probe = mock.Mock(return_value=True)
+        with (
+            mock.patch("launcher.main.IS_MACOS", True),
+            mock.patch("launcher.main.IS_WINDOWS", False),
+            mock.patch("launcher.main.save_window_state") as save_state,
+            mock.patch("launcher.main.load_app_settings", return_value={}),
+            mock.patch("launcher.main.is_win32_window_maximized", return_value=None),
+            mock.patch("launcher.main.is_macos_window_maximized", probe),
+        ):
+            _attach_window_events(
+                window=geometry,
+                win_title="Game Time Tracker",
+                win_state=saved,
+                tray=None,
+                force_quit_event=threading.Event(),
+                cleanup_once=lambda: None,
+                need_manual_hide=False,
+                need_manual_maximize=False,
+            )
+            geometry.events.resized.fire(1728, 1117)
+            geometry.events.moved.fire(0, 0)
+            self.assertTrue(saved["maximized"])
+            self.assertEqual(saved["width"], 1440)
+            self.assertEqual(saved["height"], 900)
+            self.assertEqual((saved["x"], saved["y"]), (10, 20))
+
+            probe.return_value = False
+            geometry.events.resized.fire(1280, 800)
+            geometry.events.moved.fire(40, 60)
+            self.assertFalse(saved["maximized"])
+            self.assertEqual(saved["width"], 1280)
+            self.assertEqual(saved["height"], 800)
+            self.assertEqual((saved["x"], saved["y"]), (40, 60))
+
+            probe.return_value = None
+            saved["maximized"] = True
+            geometry.events.resized.fire(1100, 720)
+            geometry.events.moved.fire(1, 2)
+            self.assertTrue(saved["maximized"])
+            self.assertEqual(saved["width"], 1280)
+            self.assertEqual((saved["x"], saved["y"]), (40, 60))
+
+            probe.return_value = False
+            saved["maximized"] = True
+            saved["width"] = 1440
+            saved["height"] = 900
+            geometry.width = 1280
+            geometry.height = 800
+            geometry.events.closing.fire()
+            written = save_state.call_args.args[0]
+            self.assertFalse(written["maximized"])
+            self.assertEqual(written["width"], 1280)
+            self.assertEqual(written["height"], 800)
+
+            save_state.reset_mock()
+            probe.return_value = True
+            saved["maximized"] = False
+            saved["width"] = 1440
+            saved["height"] = 900
+            geometry.width = 1728
+            geometry.height = 1117
+            geometry.events.closing.fire()
+            written = save_state.call_args.args[0]
+            self.assertTrue(written["maximized"])
+            self.assertEqual(written["width"], 1440)
+            self.assertEqual(written["height"], 900)
+
 
 class MacosLoginAndMenuTests(unittest.TestCase):
     def test_capabilities_keep_windows_flags(self) -> None:
