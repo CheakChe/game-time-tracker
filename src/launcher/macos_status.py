@@ -8,25 +8,20 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Optional
 
 from launcher.macos_window import on_appkit_main_thread
 from launcher.runtime import BOOT_LOG_PATH, SHOW_WINDOW_SIGNAL, boot_log, show_fatal_box
 from launcher.status_controller import status_menu_labels
 from tracker.platform_gate import IS_MACOS
 
-__all__ = ["MacStatusController", "build_status_menu_labels"]
+__all__ = ["MacStatusController"]
 
 # Имена классов Objective-C глобальны на процесс. Повторный `class StatusMenuDelegate`
 # (второй start() после stop() или второй экземпляр) бросает
 # objc.error: StatusMenuDelegate is overriding existing Objective-C class.
 _DELEGATE_CLS = None
 _DELEGATE_LOCK = threading.Lock()
-
-
-def build_status_menu_labels(tracking_running: bool) -> List[Tuple[str, str]]:
-    """Подписи меню. Тот же источник, что у трея Windows."""
-    return status_menu_labels(tracking_running)
 
 
 def _status_delegate_class():
@@ -135,7 +130,7 @@ class MacStatusController:
             menu.removeItemAtIndex_(0)
         running = bool(self._is_tracking_running and self._is_tracking_running())
         actions = {"open": "onOpen:", "toggle": "onToggle:", "quit": "onQuit:"}
-        for kind, title in build_status_menu_labels(running):
+        for kind, title in status_menu_labels(running):
             item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, actions[kind], "")
             item.setTarget_(self._delegate)
             item.setEnabled_(True)

@@ -18,7 +18,7 @@
 только процесс, в чьей командной строке есть jar или dll этой игры.
 Общий basename не подходит: `1.20.1/client.jar` и `1.21.1/client.jar` — разные игры.
 Если AppKit недоступен, учёт остаётся «запущена, не в фокусе».
-Нет модуля Quartz — простой клавиатуры и мыши равен нулю.
+Нет модуля Quartz — idle_seconds() возвращает 0.0 и сессию сам не пишет.
 Сбой вызова уже импортированного Quartz пишется в лог один раз и считается
 бесконечным простоем: передний план без живого геймпада — AFK, не GAMEPLAY.
 """
@@ -70,8 +70,11 @@ _gamepad_unavailable_hook: Callable[[BaseException], None] | None = None
 def set_gamepad_unavailable_hook(callback: Callable[[BaseException], None] | None) -> None:
     """Кого звать, когда ImportError отключил геймпад до конца процесса.
 
-    None снимает подписчика. OSError загрузки IOKit сюда не приходит: он только пишет лог.
-    Лаунчер показывает диалог: без сэмплов игра только с контроллера пишется как AFK.
+    None снимает подписчика. OSError загрузки IOKit или CoreFoundation сюда не
+    приходит и диалог не показывает: на обычном Mac эти библиотеки уже в системе,
+    сбой только пишется в лог, а опрос всё равно выключен до конца процесса.
+    Лаунчер на ImportError показывает диалог: без сэмплов игра только с контроллера
+    пишется как AFK.
     """
     global _gamepad_unavailable_hook
     _gamepad_unavailable_hook = callback
@@ -465,9 +468,10 @@ def _this_thread_owns_hid() -> bool:
 def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
     """Менеджер этого потока. Чужой run loop не опрашивается: сэмплы на нём не обновляются.
 
-    ImportError и OSError загрузки IOKit, CoreFoundation, objc или Foundation отключают
-    опрос до конца процесса. ImportError дополнительно зовёт set_gamepad_unavailable_hook:
-    сэмплов геймпада нет, и игра только с контроллера пишется как AFK по простою Quartz.
+    ImportError модулей objc или Foundation и OSError загрузки IOKit или CoreFoundation
+    отключают опрос до конца процесса. Диалог зовёт только ImportError
+    (set_gamepad_unavailable_hook): сэмплов нет, игра только с контроллера пишется
+    как AFK по простою Quartz. OSError этих системных библиотек диалог не показывает.
     Сбой IOHIDManagerOpen менеджер уже освободил: флаг недоступности не ставится,
     следующая попытка — после паузы.
     """
@@ -625,9 +629,9 @@ def _session_idle_seconds(stick_deadzone: int, trigger_deadzone: int) -> float:
 def idle_seconds() -> float:
     """Секунды с последнего события клавиатуры или мыши.
 
-    Вне macOS и без модуля Quartz — 0: передний план выглядит как активная игра.
+    Вне macOS и без модуля Quartz — 0.0. Этот ноль сессию не пишет.
     Сбой уже импортированного Quartz пишется в лог один раз и возвращает бесконечный
-    простой. Иначе сессия на переднем плане уходит в GAMEPLAY. Живой геймпад берёт
+    простой: передний план без живого геймпада пишется как AFK. Живой геймпад берёт
     минимум и по-прежнему держит игру.
     """
     global _quartz_idle_error_logged

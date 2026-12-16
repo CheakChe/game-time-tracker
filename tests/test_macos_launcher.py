@@ -804,15 +804,14 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertIn("автозапуск системы", result["error"])
 
     def test_status_menu_labels_and_dispatch(self) -> None:
-        from launcher.macos_status import MacStatusController, build_status_menu_labels
-
-        from launcher.status_controller import tracking_action_label
+        from launcher.macos_status import MacStatusController
+        from launcher.status_controller import status_menu_labels, tracking_action_label
 
         self.assertEqual(tracking_action_label(False), "Запустить трекинг")
         self.assertEqual(tracking_action_label(True), "Остановить трекинг")
         self.assertEqual(tracking_action_label(True, auto_started=True), "Остановить трекинг (авто)")
-        self.assertEqual(dict(build_status_menu_labels(False))["toggle"], tracking_action_label(False))
-        self.assertEqual(dict(build_status_menu_labels(True))["toggle"], tracking_action_label(True))
+        self.assertEqual(dict(status_menu_labels(False))["toggle"], tracking_action_label(False))
+        self.assertEqual(dict(status_menu_labels(True))["toggle"], tracking_action_label(True))
         seen: list[str] = []
         menu = MacStatusController(on_show=lambda: seen.append("open"), on_quit=lambda: seen.append("quit"))
         self.assertTrue(menu.dispatch("open"))
@@ -824,15 +823,18 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertFalse(menu.start())
 
     def test_status_and_tray_share_menu_labels(self) -> None:
-        """Трей Windows и строка меню macOS берут подписи из одной функции."""
-        from launcher.macos_status import build_status_menu_labels
+        """Трей Windows и строка меню macOS берут подписи из status_menu_labels."""
+        import inspect
+
+        import launcher.macos_status as menu
         from launcher.status_controller import status_menu_labels
         from launcher.tray import CMD_OPEN, CMD_QUIT, CMD_TOGGLE_TRACKING, build_tray_menu_items
 
+        self.assertFalse(hasattr(menu, "build_status_menu_labels"))
+        self.assertIn("status_menu_labels", inspect.getsource(menu.MacStatusController.fill_menu))
         commands = {"open": CMD_OPEN, "toggle": CMD_TOGGLE_TRACKING, "quit": CMD_QUIT}
         for running in (False, True):
             labels = status_menu_labels(running)
-            self.assertEqual(build_status_menu_labels(running), labels)
             self.assertEqual(
                 build_tray_menu_items(running),
                 [(commands[kind], text) for kind, text in labels],

@@ -2,6 +2,7 @@
 
 Сам опрос переднего плана, Quartz и IOHID живёт в `tracker.macos_probe`.
 Этот модуль подключает `boot_log` и диалог, если ImportError отключил геймпад.
+OSError загрузки IOKit диалог не вызывает: библиотека уже в системе, сбой только в логе.
 """
 
 from __future__ import annotations
