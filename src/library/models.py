@@ -218,6 +218,14 @@ def _is_unc_or_control_path(raw_path: str) -> bool:
     return is_unc_or_control_path(raw_path)
 
 
+def _strip_binary_suffix(name: str) -> Optional[str]:
+    """Снимает один бинарный суффикс. ``None``, если снимать нечего."""
+    for ext in _POSIX_BINARY_SUFFIXES:
+        if name.endswith(ext) and len(name) > len(ext):
+            return name[: -len(ext)]
+    return None
+
+
 def _posix_interpreter_basename(basename: str) -> str:
     """Имя без бинарных суффиксов: ``python3.exe`` и ``Python.app`` не обходят запрет ``python``.
 
@@ -227,36 +235,50 @@ def _posix_interpreter_basename(basename: str) -> str:
     """
     name = basename.lower()
     while True:
-        stripped = False
-        for ext in _POSIX_BINARY_SUFFIXES:
-            if name.endswith(ext) and len(name) > len(ext):
-                name = name[: -len(ext)]
-                stripped = True
-                break
-        if not stripped:
+        stripped = _strip_binary_suffix(name)
+        if stripped is None:
             return name
+        name = stripped
+
+
+def _forbidden_windows_executable_name(basename: str) -> bool:
+    """Имя из ``FORBIDDEN_WINDOWS_EXECUTABLES``, в том числе под лишним суффиксом.
+
+    ``cmd.exe`` сравнивается как есть. ``cmd.exe.exe`` снимает внешний ``.exe``
+    и снова попадает в список.
+    """
+    name = basename.lower()
+    while name:
+        if name in FORBIDDEN_WINDOWS_EXECUTABLES:
+            return True
+        stripped = _strip_binary_suffix(name)
+        if stripped is None:
+            return False
+        name = stripped
+    return False
 
 
 def is_safe_local_executable_path(exe_path: str) -> bool:
     """Проверяет, что путь к исполняемому файлу игры локальный, не LOLBin и не скрипт.
 
     На Windows разрешён только ``.exe``, кроме ``FORBIDDEN_WINDOWS_EXECUTABLES``.
+    Имя из этого списка запрещено и под лишним бинарным суффиксом (``cmd.exe.exe``).
     На POSIX/macOS дополнительно запрещены системные интерпретаторы
     (``sh``, ``python3``, ``osascript``, ``open`` и остальные из ``FORBIDDEN_POSIX_EXECUTABLES``,
     включая версии вроде ``python3.12``, ``python3.13t`` и ``pythonw3.11``) и расширения скриптов
     (``.command``, ``.scpt``, ``.sh``, ``.py`` и остальные из ``FORBIDDEN_POSIX_SCRIPT_EXTS``).
     Бандл ``.app`` игры и бинарник без расширения остаются допустимыми.
-    Суффиксы ``.exe`` и ``.app`` снимаются по кругу: ``Python.app`` и ``python.exe.app`` запрещены,
-    скрытое расширение скрипта (``exploit.py.exe``, ``run.sh.app``) тоже.
+    Суффиксы ``.exe``, ``.app``, ``.bin`` и ``.appimage`` снимаются по кругу до разрешения
+    ``.exe`` на Windows и до проверки интерпретатора на POSIX: ``Python.app`` и
+    ``python.exe.app`` запрещены, скрытое расширение скрипта (``exploit.py.exe``,
+    ``run.sh.app``, ``evil.bat.exe``) тоже.
     """
     s = str(exe_path or "").strip()
     if _is_unc_or_control_path(s):
         return False
     basename = re.split(r"[/\\]+", s)[-1].strip().lower()
-    if not basename or basename in FORBIDDEN_WINDOWS_EXECUTABLES:
+    if not basename or _forbidden_windows_executable_name(basename):
         return False
-    if IS_WINDOWS:
-        return basename.endswith(".exe")
     ext = Path(basename).suffix.lower()
     if ext in _WINDOWS_SCRIPT_EXTS or ext in FORBIDDEN_POSIX_SCRIPT_EXTS:
         return False
@@ -264,6 +286,8 @@ def is_safe_local_executable_path(exe_path: str) -> bool:
     hidden_ext = Path(interpreter).suffix.lower()
     if hidden_ext in _WINDOWS_SCRIPT_EXTS or hidden_ext in FORBIDDEN_POSIX_SCRIPT_EXTS:
         return False
+    if IS_WINDOWS:
+        return basename.endswith(".exe")
     if interpreter in FORBIDDEN_POSIX_EXECUTABLES or _POSIX_VERSIONED_INTERPRETER_RE.fullmatch(interpreter):
         return False
     return True

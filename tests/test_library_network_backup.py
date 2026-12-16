@@ -837,6 +837,37 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             self.assertTrue(ok, msg)
             self.assertEqual(popen.call_args.args[0], ["open", "steam://rungameid/1145360"])
 
+    def test_windows_rejects_script_hidden_under_exe_before_allow(self):
+        """На Windows .exe разрешается только после снятия суффикса: exploit.py.exe и cmd.exe.exe запрещены."""
+        from unittest import mock
+
+        from library.models import is_safe_local_executable_path
+
+        blocked = (
+            r"C:\Games\exploit.py.exe",
+            r"C:\Games\exploit.py.exe.exe",
+            r"C:\Games\exploit.py.EXE",
+            r"C:\Games\run.sh.exe",
+            r"C:\Games\evil.bat.exe",
+            r"C:\Games\run.command.exe",
+            r"C:\Games\run.sh.app",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\cmd.exe.exe",
+            r"C:\Windows\System32\powershell.exe.exe",
+            r"C:\Games\run.bat",
+            r"C:\Games\Python.app",
+        )
+        allowed = (
+            r"C:\Games\Hades\Hades.exe",
+            r"C:\Games\my.game.exe",
+            r"C:\Python\python.exe",
+        )
+        with mock.patch("library.models.IS_WINDOWS", True):
+            for path in blocked:
+                self.assertFalse(is_safe_local_executable_path(path), path)
+            for path in allowed:
+                self.assertTrue(is_safe_local_executable_path(path), path)
+
     def test_storage_maintenance_corrupt_json_backup_autobackup_and_cover_security(self):
         """v4.3: битый meta/achievements.json не удаляет обложки/иконки; backup санитизирует auto_backup; set_custom_cover блокирует UNC/симлинки."""
         from library.backup import merge_preserved_secrets_into_config_bytes, sanitize_app_config_bytes_for_backup
