@@ -150,6 +150,10 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             self.assertIs(boot.get("ok"), True)
             live = api.get_live_state()
             self.assertIs(live.get("ok"), True)
+            from launcher.status_controller import tracking_action_label
+
+            self.assertEqual(boot.get("tracking_toggle_label"), tracking_action_label(False))
+            self.assertEqual(live.get("tracking_toggle_label"), tracking_action_label(False))
             prog = api.get_scan_progress()
             self.assertIs(prog.get("ok"), True)
             net_log = api.get_net_log()

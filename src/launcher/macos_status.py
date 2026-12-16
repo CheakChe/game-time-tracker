@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from launcher.macos_window import on_appkit_main_thread
-from launcher.runtime import SHOW_WINDOW_SIGNAL, boot_log, show_fatal_box
+from launcher.runtime import BOOT_LOG_PATH, SHOW_WINDOW_SIGNAL, boot_log, show_fatal_box
 from launcher.status_controller import status_menu_labels
 from tracker.platform_gate import IS_MACOS
 
@@ -160,7 +160,7 @@ class MacStatusController:
                 "Game Time Tracker — строка меню",
                 "Строка меню не создана. "
                 "Повторный запуск не поднимет окно: слушать сигнал некому.\n\n"
-                f"{exc}",
+                f"Лог: {BOOT_LOG_PATH}",
                 once_key="menu-appkit",
             )
             return False
@@ -288,6 +288,6 @@ def _remove_status_item(item: object) -> None:
             show_fatal_box(
                 "Game Time Tracker — строка меню",
                 "Иконка строки меню не снята.\n\n"
-                f"{exc}",
+                f"Лог: {BOOT_LOG_PATH}",
                 once_key="menu-remove",
             )

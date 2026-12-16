@@ -34,6 +34,7 @@ from launcher.config import (
     save_ui_prefs,
 )
 from launcher.runtime import boot_log, open_path_in_os
+from launcher.status_controller import tracking_action_label
 from library.auto_backup import run_auto_backup, should_run_auto_backup
 from library.models import format_size_bytes
 from library.network import (
@@ -98,7 +99,10 @@ class SystemApiMixin:
             elif self._tracking_running:
                 self._push_log(f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) включён (трекинг активен, ожидание процесса игры).")
             else:
-                self._push_log(f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) включён (трекинг сейчас остановлен — запустите игру или нажмите «Запустить трекинг»).")
+                self._push_log(
+                    f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) включён "
+                    f"(трекинг сейчас остановлен — запустите игру или нажмите «{tracking_action_label(False)}»)."
+                )
         else:
             self._push_log(f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) выключен.")
         return api_ok()

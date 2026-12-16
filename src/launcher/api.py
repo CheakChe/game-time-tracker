@@ -47,6 +47,7 @@ from launcher.config import (
 )
 from launcher.process_match import clear_resolve_cache
 from launcher.runtime import boot_log
+from launcher.status_controller import tracking_action_label
 from launcher.tracking_loop import TrackingController, build_live_session_payload
 from library.manager import GameLibraryManager
 from library.models import GameMeta, format_size_bytes
@@ -473,6 +474,10 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
             games=games_payload,
             tracking_running=self._tracking_running,
             tracking_auto_started=self._tracking_auto_started,
+            tracking_toggle_label=tracking_action_label(
+                self._tracking_running,
+                auto_started=self._tracking_auto_started,
+            ),
             debug_enabled=self._debug_enabled,
             debug_lines=list(self._log_history),
             available_ocr=self._available_ocr,
@@ -564,6 +569,10 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
         return api_ok(
             tracking_running=self._tracking_running,
             tracking_auto_started=self._tracking_auto_started,
+            tracking_toggle_label=tracking_action_label(
+                self._tracking_running,
+                auto_started=self._tracking_auto_started,
+            ),
             active_labels=active_labels,
             live_sessions=live_sessions,
             states=states,

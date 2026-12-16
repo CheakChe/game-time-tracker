@@ -4,7 +4,19 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-__all__ = ["StatusController", "status_menu_labels"]
+__all__ = ["StatusController", "status_menu_labels", "tracking_action_label"]
+
+
+def tracking_action_label(tracking_running: bool, *, auto_started: bool = False) -> str:
+    """Подпись запуска и остановки трекинга. Один текст у меню и у кнопки в окне.
+
+    Суффикс «(авто)» только у кнопки: меню трея его не показывает.
+    """
+    if not tracking_running:
+        return "Запустить трекинг"
+    if auto_started:
+        return "Остановить трекинг (авто)"
+    return "Остановить трекинг"
 
 
 def status_menu_labels(tracking_running: bool) -> list[tuple[str, str]]:
@@ -12,10 +24,9 @@ def status_menu_labels(tracking_running: bool) -> list[tuple[str, str]]:
 
     Ключи open, toggle и quit. Команды Win32 и селекторы AppKit к ним подключаются снаружи.
     """
-    track = "Остановить трекинг" if tracking_running else "Запустить трекинг"
     return [
         ("open", "Открыть Game Time Tracker"),
-        ("toggle", track),
+        ("toggle", tracking_action_label(tracking_running)),
         ("quit", "Выход"),
     ]
 

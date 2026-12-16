@@ -202,26 +202,15 @@ function orderAnnotationsTree(list) {
   return out;
 }
 
-function trackingToggleState(platform, running, autoStarted) {
+function trackingToggleState(platform, label) {
   const fullTrack = !platform || platform.live_tracking !== false;
   const canTrack = fullTrack || !!(platform && platform.launched_tracking);
-  if (!canTrack) {
-    return {
-      fullTrack,
-      canTrack,
-      label: "Запустить трекинг",
-      title: "Захват экрана, OCR и опрос окна недоступны.",
-    };
-  }
-  if (running) {
-    return {
-      fullTrack,
-      canTrack,
-      label: autoStarted ? "Остановить трекинг (авто)" : "Остановить трекинг",
-      title: "",
-    };
-  }
-  return { fullTrack, canTrack, label: "Запустить трекинг", title: "" };
+  return {
+    fullTrack,
+    canTrack,
+    label: typeof label === "string" ? label : "",
+    title: canTrack ? "" : "Захват экрана, OCR и опрос окна недоступны.",
+  };
 }
 
 function debounce(fn, waitMs = 200) {

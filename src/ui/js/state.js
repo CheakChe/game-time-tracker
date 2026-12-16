@@ -38,7 +38,6 @@ const STATE_COLORS = {
   SETTINGS: "#e6a23c",
   LOADING: "#686b78",
   AFK: "#e07a5f",
-  FOCUSED: "#6ea8fe",
   UNFOCUSED: "#4c5060",
   DEATH: "#f25f5c",
 };
@@ -76,6 +75,7 @@ const STATE = {
   selectedSlug: null,
   trackingRunning: false,
   trackingAutoStarted: false,
+  trackingToggleLabel: "",
   platform: {
     os: "",
     live_tracking: true,
@@ -259,14 +259,20 @@ function getCustomStateMeta(stateName, customStatesList) {
   return null;
 }
 
+function timelineStateName(stateName) {
+  return stateName === "FOCUSED" ? "GAMEPLAY" : stateName;
+}
+
 function getStateColor(stateName, customStatesList) {
-  if (STATE_COLORS[stateName]) return STATE_COLORS[stateName];
+  const key = timelineStateName(stateName);
+  if (STATE_COLORS[key]) return STATE_COLORS[key];
   const cs = getCustomStateMeta(stateName, customStatesList);
   return (cs && cs.color) ? cs.color : "#a855f7";
 }
 
 function getStateLabel(stateName, customStatesList) {
-  if (stateName === "FOCUSED") return "GAMEPLAY";
+  const name = timelineStateName(stateName);
+  if (name !== stateName) return name;
   const cs = getCustomStateMeta(stateName, customStatesList);
   return (cs && cs.label) ? cs.label : String(stateName || "");
 }

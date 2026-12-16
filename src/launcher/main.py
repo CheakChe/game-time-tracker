@@ -456,7 +456,7 @@ def bind_mac_status_on_window_events(window: Any, tray: Any, *, start_hidden: bo
                 "Game Time Tracker — строка меню",
                 "Строка меню не создана. "
                 "Повторный запуск не поднимет окно.\n\n"
-                f"{exc}\n\nЛог: {BOOT_LOG_PATH}",
+                f"Лог: {BOOT_LOG_PATH}",
                 once_key="menu-apphelper",
             )
             _reveal_window_after_menu_failure(window, start_hidden=start_hidden)
@@ -475,7 +475,7 @@ def bind_mac_status_on_window_events(window: Any, tray: Any, *, start_hidden: bo
             show_fatal_box(
                 "Game Time Tracker — строка меню",
                 "Строка меню не создана: не удалось передать создание на главный поток.\n\n"
-                f"{type(exc).__name__}: {exc}\n\nЛог: {BOOT_LOG_PATH}",
+                f"Лог: {BOOT_LOG_PATH}",
                 once_key="menu-callafter",
             )
             _reveal_window_after_menu_failure(window, start_hidden=start_hidden)
@@ -499,13 +499,14 @@ def _abort_if_macos_runtime_missing() -> None:
             errors.append(f"{mod_name}: {type(exc).__name__}: {exc}")
     if not errors:
         return
+    for line in errors:
+        boot_log(f"Нет компонента запуска: {line}")
     show_fatal_box(
         "Game Time Tracker — не хватает компонентов",
-        "Не импортируются обязательные модули приложения. "
+        "Не хватает компонентов для запуска. "
         "Нет строки меню, повторный запуск не поднимает окно, само окно не "
         "поднимается. Игра только с контроллера пишется как AFK.\n\n"
-        + "\n".join(errors)
-        + f"\n\nЛог: {BOOT_LOG_PATH}",
+        f"Лог: {BOOT_LOG_PATH}",
         once_key="macos-runtime",
     )
     sys.exit(1)

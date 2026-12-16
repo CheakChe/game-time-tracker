@@ -272,6 +272,15 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
         ):
             self.assertNotIn(marker, js)
             self.assertNotIn(marker, html)
+        from launcher.status_controller import tracking_action_label
+
+        start_label = tracking_action_label(False)
+        stop_label = tracking_action_label(True)
+        self.assertIn(f">{start_label}</button>", html)
+        self.assertNotIn(stop_label, html)
+        self.assertNotIn(start_label, js)
+        self.assertNotIn(stop_label, js)
+        self.assertNotIn("#6ea8fe", js)
         ui = html + "\n" + js
         for marker in (
             "HKCU",
@@ -299,28 +308,37 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             runner.write_text(
                 """import assert from "node:assert/strict";
 import { esc, fmtDur, fmtBytes, trackingToggleState } from "./js/utils.js";
-import { ANALYTICS_CACHE, STATE, gameBySlug, invalidateAnalyticsCache } from "./js/state.js";
+import { ANALYTICS_CACHE, STATE, gameBySlug, getStateColor, getStateLabel, invalidateAnalyticsCache } from "./js/state.js";
 globalThis.window = { addEventListener() {} };
 const { applyDynamicStyles, buildGameContextMenuHtml, renderEmptyState, renderErrorBanner, setHidden, withBusyButton } = await import("./js/ui_primitives.js");
 
 assert.equal(esc('<script>"&'), "&lt;script&gt;&quot;&amp;");
 assert.equal(fmtDur(3665), "1ч 1м");
 assert.equal(fmtBytes(1536), "1.5 КБ");
-const macOff = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, false, false);
+const macOff = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, "Запустить трекинг");
 assert.equal(macOff.canTrack, true);
+assert.equal(macOff.fullTrack, false);
 assert.equal(macOff.label, "Запустить трекинг");
-const macOn = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, true, false);
+assert.equal(macOff.title, "");
+const macOn = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, "Остановить трекинг");
 assert.equal(macOn.label, "Остановить трекинг");
-const macAuto = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, true, true);
+const macAuto = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, "Остановить трекинг (авто)");
 assert.equal(macAuto.label, "Остановить трекинг (авто)");
-const winAuto = trackingToggleState({ os: "windows", live_tracking: true }, true, true);
+const winAuto = trackingToggleState({ os: "windows", live_tracking: true }, "Остановить трекинг (авто)");
+assert.equal(winAuto.fullTrack, true);
 assert.equal(winAuto.label, "Остановить трекинг (авто)");
-const blocked = trackingToggleState({ os: "linux", live_tracking: false, launched_tracking: false }, false, false);
+const blocked = trackingToggleState({ os: "linux", live_tracking: false, launched_tracking: false }, "Запустить трекинг");
 assert.equal(blocked.canTrack, false);
+assert.equal(blocked.fullTrack, false);
 assert.equal(blocked.label, "Запустить трекинг");
 assert.equal(blocked.title, "Захват экрана, OCR и опрос окна недоступны.");
 assert.equal(blocked.title.includes("Windows"), false);
-assert.equal(trackingToggleState(null, false, false).label, "Запустить трекинг");
+assert.equal(trackingToggleState(null, "Запустить трекинг").label, "Запустить трекинг");
+assert.equal(trackingToggleState(null, "Запустить трекинг").fullTrack, true);
+assert.equal(getStateLabel("FOCUSED"), "GAMEPLAY");
+assert.equal(getStateLabel("GAMEPLAY"), "GAMEPLAY");
+assert.equal(getStateColor("FOCUSED"), getStateColor("GAMEPLAY"));
+assert.equal(getStateColor("FOCUSED"), "#38d39f");
 assert.equal(STATE.platform.launched_tracking, true);
 assert.equal(STATE.platform.menu_bar, false);
 assert.equal(STATE.platform.login_item, false);

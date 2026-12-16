@@ -99,9 +99,9 @@ let _liveTickCount = 0;
 function updateTopChrome() {
   const btn = document.getElementById("trackToggleBtn");
   if (btn) {
-    const track = trackingToggleState(STATE.platform, STATE.trackingRunning, STATE.trackingAutoStarted);
+    const track = trackingToggleState(STATE.platform, STATE.trackingToggleLabel);
     btn.disabled = !track.canTrack;
-    btn.textContent = track.label;
+    if (track.label) btn.textContent = track.label;
     btn.title = track.title;
     btn.classList.toggle("btn-track-on", track.canTrack && STATE.trackingRunning);
   }
@@ -281,6 +281,9 @@ async function bootstrap() {
   STATE.games = data.games || [];
   STATE.trackingRunning = !!data.tracking_running;
   STATE.trackingAutoStarted = !!data.tracking_auto_started;
+  if (typeof data.tracking_toggle_label === "string") {
+    STATE.trackingToggleLabel = data.tracking_toggle_label;
+  }
   if (data.platform && typeof data.platform === "object") {
     STATE.platform = data.platform;
   }
@@ -350,6 +353,9 @@ async function syncLiveState(force = false) {
     if (!live) return;
     STATE.trackingRunning = !!live.tracking_running;
     STATE.trackingAutoStarted = !!live.tracking_auto_started;
+    if (typeof live.tracking_toggle_label === "string") {
+      STATE.trackingToggleLabel = live.tracking_toggle_label;
+    }
     STATE.activeLabels = live.active_labels || [];
     STATE.liveSessions = live.live_sessions || [];
     updateHealthBadge(live.health_error_count, live.health_overall);
