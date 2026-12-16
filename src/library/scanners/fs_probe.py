@@ -20,7 +20,7 @@ from tracker.io_utils import (
     loads_json_bounded,
     read_text_bounded,
 )
-from tracker.platform_gate import IS_MACOS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 from ..models import GameMeta
 from .base import IGNORED_DIRS, IGNORED_EXE_TOKENS, _clean_fs_path, _read_text_bounded
 from .macos_bundle import (
@@ -335,7 +335,7 @@ def read_pe_version_info(exe_path: str) -> Dict[str, str]:
     """Читает ProductVersion / FileVersion / CompanyName из PE-ресурсов .exe на Windows через version.dll."""
     out = {"version": "", "company": "", "product": ""}
     clean_exe = _clean_fs_path(exe_path)
-    if os.name != "nt" or not clean_exe:
+    if not IS_WINDOWS or not clean_exe:
         return out
     try:
         exe_p = Path(clean_exe)

@@ -3,6 +3,8 @@
 
 Модули:
 - `launcher/runtime.py`       — пути проекта (APP_DIR/BUNDLE_DIR), версия, boot-логирование и Win32-утилиты;
+- `launcher/macos_window.py`  — кадр Cocoa и подъём уже запущенного окна;
+- `launcher/macos_presence.py` — boot-лог для опроса фокуса в `tracker/macos_probe.py`;
 - `launcher/config.py`        — потокобезопасная атомарная работа с `app_config.json`;
 - `launcher/http_server.py`   — локальный HTTP-сервер (`127.0.0.1:<port>`) с белым списком `ui/*` и `games/*`;
 - `launcher/game_loop.py`      — общий каркас цикла: кэш игр, синхронизация трекеров, автоостановка;

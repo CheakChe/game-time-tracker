@@ -993,6 +993,14 @@ class PlatformGateTests(unittest.TestCase):
                     value = node.value
                     if isinstance(value, ast.Name) and value.id == "sys":
                         issues.append(f"{rel}:{node.lineno}: sys.platform")
+                if isinstance(node, ast.Compare) and isinstance(node.left, ast.Attribute):
+                    left = node.left
+                    if (
+                        left.attr == "name"
+                        and isinstance(left.value, ast.Name)
+                        and left.value.id == "os"
+                    ):
+                        issues.append(f"{rel}:{node.lineno}: os.name")
                 if isinstance(node, ast.ImportFrom) and node.module in transitive:
                     for alias in node.names:
                         if alias.name == "IS_WINDOWS":
@@ -1005,6 +1013,20 @@ class PlatformGateTests(unittest.TestCase):
             [],
             "Проверки ОС должны идти через tracker.platform_gate:\n" + "\n".join(issues),
         )
+
+    def test_macos_probe_stays_in_tracker_and_cocoa_geometry_leaves_runtime(self) -> None:
+        """Низкоуровневый опрос macOS — в tracker, кадр Cocoa — не в runtime.py."""
+        probe = (SRC_DIR / "tracker" / "macos_probe.py").read_text(encoding="utf-8")
+        bridge = (SRC_DIR / "launcher" / "macos_presence.py").read_text(encoding="utf-8")
+        runtime = (SRC_DIR / "launcher" / "runtime.py").read_text(encoding="utf-8")
+        window = (SRC_DIR / "launcher" / "macos_window.py").read_text(encoding="utf-8")
+        self.assertIn("IOHIDManagerCreate", probe)
+        self.assertNotIn("import launcher", probe)
+        self.assertNotIn("ctypes", bridge)
+        self.assertIn("set_presence_log", bridge)
+        self.assertNotIn("def _cocoa_rect_parts", runtime)
+        self.assertIn("def probe_macos_window_maximized", window)
+        self.assertIn("def is_macos_window_maximized", runtime)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ from tracker.system_probe import PosixProcessProbe
 
 class MacosPresenceTests(unittest.TestCase):
     def test_front_counts_as_gameplay_idle_does_not(self) -> None:
-        from launcher.macos_presence import describe_presence
+        from tracker.macos_probe import describe_presence
 
         names = ["horizon-launcher"]
         running = {"horizon-launcher"}
@@ -43,7 +43,7 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_gamepad_holds_gameplay_until_idle_timeout(self) -> None:
         """Игра с контроллера не становится AFK, пока стик или кнопка живы короче idle_timeout."""
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
 
         presence._reset_gamepad_idle()
         clock = {"now": 1000.0}
@@ -53,7 +53,7 @@ class MacosPresenceTests(unittest.TestCase):
             return clock["now"]
 
         try:
-            with mock.patch("launcher.macos_presence.time.monotonic", _mono), mock.patch.object(
+            with mock.patch("tracker.macos_probe.time.monotonic", _mono), mock.patch.object(
                 presence, "idle_seconds", return_value=90.0
             ), mock.patch.object(presence, "_connected_gamepad_samples", side_effect=lambda: list(samples[0])):
                 idle = presence._session_idle_seconds(7849, 30)
@@ -90,7 +90,7 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_hid_controls_match_xinput_deadzone(self) -> None:
         """Ось HID в центре — покой, край и кнопка — тот же порог, что у XInput."""
-        from launcher.macos_presence import _connected_gamepad_samples, _xinput_sample_from_controls
+        from tracker.macos_probe import _connected_gamepad_samples, _xinput_sample_from_controls
         from tracker.system_probe import is_gamepad_active_sample
 
         center = _xinput_sample_from_controls((
@@ -112,7 +112,7 @@ class MacosPresenceTests(unittest.TestCase):
         """Без ScheduleWithRunLoop и прокрутки цикла CopyDevices пуст, и геймпад не входит в простой."""
         import inspect
 
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
 
         self.assertIn("_schedule_and_open_hid_manager", inspect.getsource(presence._load_hid_api))
         order = []
@@ -155,7 +155,7 @@ class MacosPresenceTests(unittest.TestCase):
         """Ошибка IOHIDManagerOpen после Schedule снимает менеджер и не пишет глобальное состояние."""
         import inspect
 
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
 
         self.assertIn(
             "IOHIDManagerUnscheduleFromRunLoop.restype = None",
@@ -178,7 +178,7 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_hid_manager_missing_run_loop_releases_manager(self) -> None:
         """Нулевой CFRunLoopGetCurrent освобождает менеджер до Schedule."""
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
 
         saved = (presence._hid_owner_ident, presence._hid_run_loop)
         iokit = mock.Mock()
@@ -197,7 +197,7 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_hid_manager_missing_run_loop_mode_releases_manager(self) -> None:
         """Пустой kCFRunLoopDefaultMode освобождает менеджер до Open."""
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
 
         iokit = mock.Mock()
         cf = mock.Mock()
@@ -220,7 +220,7 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_hid_open_failure_retries_after_pause(self) -> None:
         """Сбой IOHIDManagerOpen не отключает геймпад навсегда: после паузы менеджер создаётся снова."""
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
 
         saved = (
             presence._hid_api,
@@ -247,7 +247,7 @@ class MacosPresenceTests(unittest.TestCase):
             return new_api
 
         try:
-            with mock.patch.object(presence, "boot_log") as log, mock.patch.object(
+            with mock.patch.object(presence, "_presence_log") as log, mock.patch.object(
                 presence, "_load_hid_api", side_effect=_load
             ) as load, mock.patch.object(
                 presence.time, "monotonic", side_effect=lambda: clock["t"]
@@ -276,7 +276,7 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_hid_framework_load_failure_disables_gamepad(self) -> None:
         """ImportError и OSError загрузки библиотеки отключают геймпад до конца процесса."""
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
 
         saved = (
             presence._hid_api,
@@ -293,7 +293,7 @@ class MacosPresenceTests(unittest.TestCase):
                     presence._hid_retry_after = 0.0
                     presence._gamepad_error_logged = False
                     presence._gamepad_open_retry_logged = False
-                    with mock.patch.object(presence, "boot_log"), mock.patch.object(
+                    with mock.patch.object(presence, "_presence_log"), mock.patch.object(
                         presence, "_load_hid_api", side_effect=exc
                     ) as load:
                         self.assertIsNone(presence._hid_api_or_none())
@@ -314,7 +314,7 @@ class MacosPresenceTests(unittest.TestCase):
         """Второй запуск трекинга — новый поток. Менеджер мёртвого run loop не опрашивается."""
         import inspect
 
-        import launcher.macos_presence as presence
+        import tracker.macos_probe as presence
         from launcher.tracking_loop import TrackingController
 
         self.assertIn("release_gamepad_monitor", inspect.getsource(TrackingController._run_worker))
@@ -379,7 +379,7 @@ class MacosPresenceTests(unittest.TestCase):
         Имя java в профиле (ручной ввод, так процесс виден в Activity Monitor) само по себе
         передний план не включает: cmdline idea.jar остаётся пустой меткой.
         """
-        from launcher.macos_presence import _frontmost_runtime_markers, describe_presence
+        from tracker.macos_probe import _frontmost_runtime_markers, describe_presence
 
         names = ["java", "1.20.4.jar"]
         running = {"java", "javaw", "dotnet", "1.20.4.jar", "gson.jar", "idea.jar", "game.dll"}
@@ -410,7 +410,7 @@ class MacosPresenceTests(unittest.TestCase):
         fake = mock.Mock()
         fake.Process.return_value = proc
         fake.Error = type("PsutilError", (Exception,), {})
-        with mock.patch("launcher.macos_presence.psutil", fake):
+        with mock.patch("tracker.macos_probe.psutil", fake):
             markers = _frontmost_runtime_markers("java", 42)
             ignored = _frontmost_runtime_markers("Finder", 42)
         fake.Process.assert_called_once_with(42)
@@ -800,7 +800,7 @@ class ProcessResolveTests(unittest.TestCase):
 
     def test_shared_jar_and_dll_front_follow_install_dir(self) -> None:
         """Две игры с одним client.jar или Game.dll: передний план только у той, чей файл в cmdline."""
-        from launcher.macos_presence import describe_presence
+        from tracker.macos_probe import describe_presence
         from tracker.system_probe import runtime_markers_for_name
 
         with tempfile.TemporaryDirectory() as tmp:

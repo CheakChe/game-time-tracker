@@ -14,4 +14,4 @@ _Очередь пуста — все запланированные задач�
 
 ### Технические заметки на следующий цикл
 
-_Нет открытых заметок. Порог декомпозиции разгружен: FS/PE остались в `fs_probe.py`, бандлы macOS — в `macos_bundle.py` (резолв `.app` вызывается из `guess_game_executable()`, сканеры ветку не дублируют; `CFBundleExecutable` читает `macos_bundle_executable()`), имена процессов Minecraft/Horizon — в `store_clients.py`, каркас цикла учёта — в `game_loop.py`, тик трекера — в `engine_tick.py`._
+_Нет открытых заметок. Порог декомпозиции разгружен: FS/PE остались в `fs_probe.py` (ветка Windows читает `IS_WINDOWS`), бандлы macOS — в `macos_bundle.py` (резолв `.app` вызывается из `guess_game_executable()`, сканеры ветку не дублируют; `CFBundleExecutable` читает `macos_bundle_executable()`), имена процессов Minecraft/Horizon — в `store_clients.py`, каркас цикла учёта — в `game_loop.py`, тик трекера — в `engine_tick.py`. Опрос фокуса и простоя macOS — в `tracker/macos_probe.py`, кадр Cocoa — в `launcher/macos_window.py`._

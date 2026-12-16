@@ -10,6 +10,7 @@ r"""
   проверку maximized-состояния, мягкое закрытие окон через WM_CLOSE и открытие путей в ОС;
 - на macOS повторный запуск тем же сигналом `GameTimeTracker_ShowWindow` просит уже
   открытый экземпляр показать окно и развернуть его из Dock, без записи на диск.
+  Кадр Cocoa и AppKit живут в `macos_window.py`; здесь остаётся ветка по `IS_MACOS`.
 """
 
 from __future__ import annotations
@@ -25,6 +26,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from launcher.macos_window import (
+    activate_macos_application,
+    post_show_window_notification,
+    probe_macos_window_maximized,
+    raise_own_macos_windows,
+)
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, read_text_bounded, rotate_log_file
 
@@ -559,152 +566,15 @@ def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> b
         return False
 
 
-# pywebview 6.2.1 maximize() ставит setFrame с (0, 0); AppKit иногда сдвигает кадр на 1 пункт.
-_MACOS_FRAME_SLACK = 2.0
-
-
-def _cocoa_rect_parts(rect: Any) -> Optional[tuple[float, float, float, float]]:
-    """(x, y, width, height) кадра Cocoa. None, если прямоугольник не прочитан."""
-    try:
-        return (
-            float(rect.origin.x),
-            float(rect.origin.y),
-            float(rect.size.width),
-            float(rect.size.height),
-        )
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def _cocoa_parts_close(
-    left: tuple[float, float, float, float],
-    right: tuple[float, float, float, float],
-    slack: float = _MACOS_FRAME_SLACK,
-) -> bool:
-    """Оба кадра почти совпадают и не вырождены."""
-    if left[2] <= 1 or left[3] <= 1:
-        return False
-    return all(abs(a - b) <= slack for a, b in zip(left, right))
-
-
-def _cocoa_covers(
-    outer: tuple[float, float, float, float],
-    inner: tuple[float, float, float, float],
-    slack: float = _MACOS_FRAME_SLACK,
-) -> bool:
-    """outer накрывает inner с допуском slack."""
-    ox, oy, ow, oh = outer
-    ix, iy, iw, ih = inner
-    return (
-        ox <= ix + slack
-        and oy <= iy + slack
-        and ox + ow >= ix + iw - slack
-        and oy + oh >= iy + ih - slack
-    )
-
-
-def _cocoa_inside(
-    inner: tuple[float, float, float, float],
-    outer: tuple[float, float, float, float],
-    slack: float = _MACOS_FRAME_SLACK,
-) -> bool:
-    """inner лежит внутри outer с допуском slack."""
-    ix, iy, iw, ih = inner
-    ox, oy, ow, oh = outer
-    return (
-        ix >= ox - slack
-        and iy >= oy - slack
-        and ix + iw <= ox + ow + slack
-        and iy + ih <= oy + oh + slack
-    )
-
-
-def _macos_frame_is_launcher_maximized(window: Any) -> Optional[bool]:
-    """True, если кадр — тот, что включает pywebview 6.2.1 `maximize()`.
-
-    Это `setFrame` на весь экран с `(0, 0)`, не zoom и не fullscreen.
-    AppKit часто ужимает такой кадр до `visibleFrame`: оба варианта развёрнуты.
-    None — кадр или экран прочитать не удалось, False — окно меньше экрана.
-    """
-    try:
-        frame = _cocoa_rect_parts(window.frame())
-        screen = window.screen()
-    except (OSError, AttributeError, TypeError, ValueError):
-        return None
-    if screen is None or frame is None:
-        return None
-    try:
-        screen_frame = _cocoa_rect_parts(screen.frame())
-    except (OSError, AttributeError, TypeError, ValueError):
-        return None
-    if screen_frame is None:
-        return None
-    visible: Optional[tuple[float, float, float, float]] = None
-    try:
-        visible = _cocoa_rect_parts(screen.visibleFrame())
-    except (OSError, AttributeError, TypeError, ValueError):
-        visible = None
-    if _cocoa_parts_close(frame, screen_frame):
-        return True
-    if visible is not None and _cocoa_parts_close(frame, visible):
-        return True
-    # До ужатия AppKit maximize() передаёт именно (0, 0) и размер экрана.
-    if _cocoa_parts_close(frame, (0.0, 0.0, screen_frame[2], screen_frame[3])):
-        return True
-    if visible is not None and _cocoa_covers(frame, visible) and _cocoa_inside(frame, screen_frame):
-        return True
-    return False
-
-
 def is_macos_window_maximized() -> Optional[bool]:
     """True, если окно этого процесса развёрнуто так же, как его включает лаунчер.
 
-    Канон — zoom (`isZoomed`) или маска полноэкранного режима, плюс кадр
-    `maximize()` pywebview 6.2.1: `setFrame` на весь экран с `(0, 0)`.
-    Событие при этом `resized`, не `maximized`.
-
-    None — AppKit не ответил. Вызывающий тогда не затирает сохранённый maximized:
-    `restored` от `deminiaturize_` приходит и когда окно всё ещё развёрнуто.
+    Кадр Cocoa считает `macos_window.probe_macos_window_maximized`.
+    None — не macOS или AppKit не ответил: сохранённый maximized не затирается.
     """
     if not IS_MACOS:
         return None
-    try:
-        import AppKit
-    except ImportError as exc:
-        boot_log(f"AppKit недоступен, состояние окна не прочитано: {exc}")
-        return None
-    ns_app = AppKit.NSApp
-    app = ns_app() if callable(ns_app) else ns_app
-    if app is None:
-        return None
-    try:
-        windows = list(app.windows() or [])
-    except (OSError, AttributeError, TypeError) as exc:
-        boot_log(f"Не удалось прочитать окна для maximized: {type(exc).__name__}")
-        return None
-    fullscreen_mask = int(getattr(AppKit, "NSWindowStyleMaskFullScreen", 1 << 14) or (1 << 14))
-    saw_window = False
-    for window in windows:
-        try:
-            zoomed = bool(window.isZoomed())
-        except (OSError, AttributeError, TypeError, ValueError):
-            zoomed = False
-        if zoomed:
-            return True
-        try:
-            mask = int(window.styleMask())
-        except (OSError, AttributeError, TypeError, ValueError):
-            mask = None
-        if mask is not None:
-            saw_window = True
-            if mask & fullscreen_mask:
-                return True
-        frame_max = _macos_frame_is_launcher_maximized(window)
-        if frame_max is True:
-            return True
-        if frame_max is False:
-            saw_window = True
-    return False if saw_window else None
+    return probe_macos_window_maximized(boot_log)
 
 
 def is_win32_window_maximized(title: str) -> Optional[bool]:
@@ -721,57 +591,11 @@ def is_win32_window_maximized(title: str) -> Optional[bool]:
     return None
 
 
-def _on_appkit_main_thread() -> bool:
-    """True на главном потоке. Если AppKit ещё не импортирован — считаем текущий поток главным."""
-    try:
-        from Foundation import NSThread
-
-        return bool(NSThread.isMainThread())
-    except (ImportError, OSError, AttributeError, TypeError):
-        return True
-
-
-def _raise_own_macos_windows_now() -> bool:
-    """Разворачивает окна этого процесса из Dock. `sharedApplication` не вызывает и на диск не пишет."""
-    try:
-        from AppKit import NSApp
-    except ImportError as exc:
-        boot_log(f"AppKit недоступен, свёрнутое окно не развёрнуто: {exc}")
-        return False
-    app = NSApp() if callable(NSApp) else NSApp
-    if app is None:
-        return False
-    try:
-        windows = list(app.windows() or [])
-    except (OSError, AttributeError, TypeError) as exc:
-        boot_log(f"Не удалось получить окна уже запущенной копии: {type(exc).__name__}")
-        return False
-    restored = False
-    for window in windows:
-        try:
-            if not window.isMiniaturized():
-                continue
-            window.deminiaturize_(None)
-            restored = True
-        except (OSError, AttributeError, TypeError) as exc:
-            boot_log(f"Не удалось развернуть окно из Dock: {type(exc).__name__}")
-    return restored
-
-
 def _raise_own_macos_windows() -> bool:
     """Аналог ShowWindow(SW_RESTORE) для своих окон. Чужой процесс этим вызовом не поднимается."""
     if not IS_MACOS:
         return False
-    if _on_appkit_main_thread():
-        return _raise_own_macos_windows_now()
-    try:
-        from PyObjCTools import AppHelper
-
-        AppHelper.callAfter(_raise_own_macos_windows_now)
-        return True
-    except (ImportError, OSError, AttributeError, TypeError) as exc:
-        boot_log(f"Не удалось запланировать разворот окна из Dock: {type(exc).__name__}")
-        return False
+    return raise_own_macos_windows(boot_log)
 
 
 def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray: bool = True) -> bool:
@@ -816,41 +640,12 @@ def _read_lock_pid(lock_path: Path) -> int:
 
 def _post_show_window_notification() -> bool:
     """Просит уже запущенную копию показать окно. На диск не пишет."""
-    try:
-        from Foundation import NSDistributedNotificationCenter
-    except ImportError as exc:
-        boot_log(f"Foundation недоступен, окно уже запущенной копии не поднято: {exc}")
-        return False
-    try:
-        center = NSDistributedNotificationCenter.defaultCenter()
-        center.postNotificationName_object_userInfo_deliverImmediately_(
-            SHOW_WINDOW_SIGNAL,
-            None,
-            None,
-            True,
-        )
-        return True
-    except (OSError, AttributeError, TypeError, ValueError) as exc:
-        boot_log(f"Не удалось попросить уже запущенную копию показать окно: {type(exc).__name__}")
-        return False
+    return post_show_window_notification(SHOW_WINDOW_SIGNAL, boot_log)
 
 
 def _activate_macos_application(pid: int) -> None:
     """Выводит процесс на передний план. Скрытое и свёрнутое окно поднимает сама эта копия."""
-    try:
-        import AppKit
-    except ImportError as exc:
-        boot_log(f"AppKit недоступен, окно уже запущенной копии не поднято: {exc}")
-        return
-    try:
-        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-        if app is None:
-            return
-        ignore_others = int(AppKit.NSApplicationActivateIgnoringOtherApps)
-        all_windows = int(getattr(AppKit, "NSApplicationActivateAllWindows", 0) or 0)
-        app.activateWithOptions_(ignore_others | all_windows)
-    except (OSError, AttributeError, TypeError, ValueError) as exc:
-        boot_log(f"Не удалось активировать уже запущенное окно: {type(exc).__name__}")
+    activate_macos_application(pid, boot_log)
 
 
 def _activate_locked_macos_instance(lock_path: Path) -> None:
