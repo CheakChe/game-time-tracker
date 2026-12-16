@@ -830,7 +830,10 @@ class BundleOpenTests(unittest.TestCase):
             self.assertEqual(open_argv_for_path(bundle, "darwin"), ["open", "-R", str(bundle)])
             self.assertEqual(open_argv_for_path(bare, "darwin"), ["open", "-R", str(bare)])
             self.assertEqual(open_argv_for_path(dashed, "darwin"), ["open", "-R", str(dashed)])
-            self.assertTrue(str(dashed).startswith("/"))
+            # На Windows временный каталог — `D:\...`, на POSIX — `/...`.
+            # В обоих случаях путь абсолютный и не выглядит флагом `open`.
+            self.assertTrue(dashed.is_absolute())
+            self.assertFalse(str(dashed).startswith("-"))
             self.assertEqual(open_argv_for_path(plain, "darwin"), ["open", str(plain)])
             self.assertEqual(open_argv_for_path(log_file, "darwin"), ["open", str(log_file)])
             self.assertEqual(open_argv_for_path(plain, "linux"), ["xdg-open", str(plain)])
@@ -843,11 +846,15 @@ class BundleOpenTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
             self.assertEqual(revealed[:2], ["open", "-R"])
-            self.assertTrue(revealed[2].startswith("/"))
-            self.assertTrue(revealed[2].endswith("/-Game.app"))
+            self.assertTrue(Path(revealed[2]).is_absolute())
+            self.assertFalse(revealed[2].startswith("-"))
+            self.assertEqual(Path(revealed[2]).name, "-Game.app")
+            self.assertEqual(Path(revealed[2]).resolve(), dashed.resolve())
             self.assertEqual(opened, ["open", opened[1]])
-            self.assertTrue(opened[1].startswith("/"))
-            self.assertTrue(opened[1].endswith("/-Notes"))
+            self.assertTrue(Path(opened[1]).is_absolute())
+            self.assertFalse(opened[1].startswith("-"))
+            self.assertEqual(Path(opened[1]).name, "-Notes")
+            self.assertEqual(Path(opened[1]).resolve(), dashed_dir.resolve())
 
             with mock.patch("launcher.runtime.IS_WINDOWS", False), mock.patch(
                 "launcher.runtime.IS_MACOS", True
