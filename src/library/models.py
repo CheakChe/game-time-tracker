@@ -194,7 +194,7 @@ FORBIDDEN_WINDOWS_EXECUTABLES = frozenset({
 FORBIDDEN_POSIX_EXECUTABLES = frozenset({
     "sh", "bash", "zsh", "dash",
     "osascript", "open", "curl", "wget",
-    "python", "python2", "python3", "pythonw",
+    "python", "python2", "python3", "pythonw", "pythonw2", "pythonw3",
     "perl", "ruby",
     "sudo", "launchctl",
     "env",
@@ -207,9 +207,10 @@ _WINDOWS_SCRIPT_EXTS = frozenset({
     ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".pif", ".lnk",
 })
 _POSIX_BINARY_SUFFIXES = (".exe", ".com", ".bin", ".appimage", ".app")
-# python3.12, perl5.34, ruby3.2 — те же интерпретаторы с суффиксом версии.
+# python3.12, python3.13t, pythonw3.11, perl5.34, ruby3.2.
+# Хвост d/m/dm/t/td — отладочная, pymalloc и free-threaded сборки CPython.
 _POSIX_VERSIONED_INTERPRETER_RE = re.compile(
-    r"^(?:python[23]?(?:\.\d+)+|perl\d+(?:\.\d+)*|ruby\d+(?:\.\d+)*)$"
+    r"^(?:pythonw?[23]?(?:\.\d+)+(?:dm|td|d|m|t)?|perl\d+(?:\.\d+)*|ruby\d+(?:\.\d+)*)$"
 )
 
 
@@ -222,6 +223,7 @@ def _posix_interpreter_basename(basename: str) -> str:
 
     Суффиксы снимаются по кругу, поэтому ``python.exe.app`` тоже схлопывается в ``python``.
     ``Hades.app`` становится ``hades`` и в запретный список не попадает.
+    Расширение скрипта проверяется уже по этому имени: ``exploit.py.exe`` остаётся ``exploit.py``.
     """
     name = basename.lower()
     while True:
@@ -241,10 +243,11 @@ def is_safe_local_executable_path(exe_path: str) -> bool:
     На Windows разрешён только ``.exe``, кроме ``FORBIDDEN_WINDOWS_EXECUTABLES``.
     На POSIX/macOS дополнительно запрещены системные интерпретаторы
     (``sh``, ``python3``, ``osascript``, ``open`` и остальные из ``FORBIDDEN_POSIX_EXECUTABLES``,
-    включая версии вроде ``python3.12``) и расширения скриптов
+    включая версии вроде ``python3.12``, ``python3.13t`` и ``pythonw3.11``) и расширения скриптов
     (``.command``, ``.scpt``, ``.sh``, ``.py`` и остальные из ``FORBIDDEN_POSIX_SCRIPT_EXTS``).
     Бандл ``.app`` игры и бинарник без расширения остаются допустимыми.
-    Суффикс ``.app`` снимается так же, как ``.exe``: ``Python.app`` запрещён.
+    Суффиксы ``.exe`` и ``.app`` снимаются по кругу: ``Python.app`` и ``python.exe.app`` запрещены,
+    скрытое расширение скрипта (``exploit.py.exe``, ``run.sh.app``) тоже.
     """
     s = str(exe_path or "").strip()
     if _is_unc_or_control_path(s):
@@ -258,6 +261,9 @@ def is_safe_local_executable_path(exe_path: str) -> bool:
     if ext in _WINDOWS_SCRIPT_EXTS or ext in FORBIDDEN_POSIX_SCRIPT_EXTS:
         return False
     interpreter = _posix_interpreter_basename(basename)
+    hidden_ext = Path(interpreter).suffix.lower()
+    if hidden_ext in _WINDOWS_SCRIPT_EXTS or hidden_ext in FORBIDDEN_POSIX_SCRIPT_EXTS:
+        return False
     if interpreter in FORBIDDEN_POSIX_EXECUTABLES or _POSIX_VERSIONED_INTERPRETER_RE.fullmatch(interpreter):
         return False
     return True

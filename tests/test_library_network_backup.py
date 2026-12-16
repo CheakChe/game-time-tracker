@@ -673,6 +673,19 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 "/usr/local/bin/python3.app",
                 "/usr/local/bin/python.exe.app",
                 "/Applications/Utilities/Open.app",
+                "/opt/homebrew/bin/python3.13t",
+                "/usr/local/bin/python3.13t.exe",
+                "/usr/local/bin/python3.8m",
+                "/usr/local/bin/python3.13td",
+                "/usr/local/bin/pythonw3",
+                "/usr/local/bin/pythonw3.11",
+                "/Library/Frameworks/Python.framework/Versions/3.13/python3.13t.app",
+                "/Users/me/Games/exploit.py.exe",
+                "/Users/me/Games/exploit.py.app",
+                "/Users/me/Games/exploit.py.exe.app",
+                "/Users/me/Games/run.sh.bin",
+                "/Users/me/Games/run.command.app",
+                "/Users/me/Games/evil.bat.exe",
             ):
                 self.assertFalse(is_safe_local_executable_path(path), path)
             for path in (
@@ -681,6 +694,8 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 "/Users/me/Games/Hades/Hades.exe",
                 "/home/me/Games/hades.AppImage",
                 "/home/me/Games/hades.bin",
+                "/Users/me/Games/my.game.exe",
+                "/Applications/My.Game.app",
             ):
                 self.assertTrue(is_safe_local_executable_path(path), path)
 
