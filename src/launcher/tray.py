@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from launcher.runtime import APP_ICON_ICO_PATH, APP_ICON_PNG_PATH, SHOW_WINDOW_SIGNAL, boot_log, ensure_ico_from_png
+from launcher.status_controller import status_menu_labels
 from tracker.platform_gate import IS_WINDOWS
 
 __all__ = [
@@ -64,14 +65,18 @@ _TPM_LEFTALIGN = 0x0000
 _TPM_BOTTOMALIGN = 0x0020
 _TPM_RIGHTBUTTON = 0x0002
 
+_TRAY_COMMAND_BY_KIND = {
+    "open": CMD_OPEN,
+    "toggle": CMD_TOGGLE_TRACKING,
+    "quit": CMD_QUIT,
+}
+
 
 def build_tray_menu_items(tracking_running: bool) -> List[Tuple[int, str]]:
-    """Возвращает актуальный список пунктов контекстного меню системного трея."""
-    track_label = "Остановить трекинг" if tracking_running else "Запустить трекинг"
+    """Пункты контекстного меню трея. Текст берётся из status_menu_labels."""
     return [
-        (CMD_OPEN, "Открыть Game Time Tracker"),
-        (CMD_TOGGLE_TRACKING, track_label),
-        (CMD_QUIT, "Выход"),
+        (_TRAY_COMMAND_BY_KIND[kind], label)
+        for kind, label in status_menu_labels(tracking_running)
     ]
 
 

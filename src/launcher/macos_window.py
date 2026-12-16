@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 
 __all__ = [
     "activate_macos_application",
+    "on_appkit_main_thread",
     "post_show_window_notification",
     "probe_macos_window_maximized",
     "raise_own_macos_windows",
@@ -161,14 +162,19 @@ def probe_macos_window_maximized(log: _Log) -> Optional[bool]:
     return False if saw_window else None
 
 
-def _on_appkit_main_thread() -> bool:
-    """True на главном потоке. Если AppKit ещё не импортирован — считаем текущий поток главным."""
+def on_appkit_main_thread(*, fallback: bool) -> bool:
+    """True, если текущий поток — главный поток AppKit.
+
+    fallback — ответ, когда Foundation недоступен. Подъём своего окна передаёт True:
+    до импорта AppKit вызов идёт с потока, который окно и создаёт. Снятие иконки меню
+    передаёт False и уходит в callAfter, не трогая NSStatusItem с чужого потока.
+    """
     try:
         from Foundation import NSThread
 
         return bool(NSThread.isMainThread())
     except (ImportError, OSError, AttributeError, TypeError):
-        return True
+        return fallback
 
 
 def _raise_own_macos_windows_now(log: _Log) -> bool:
@@ -200,7 +206,7 @@ def _raise_own_macos_windows_now(log: _Log) -> bool:
 
 def raise_own_macos_windows(log: _Log) -> bool:
     """Аналог ShowWindow(SW_RESTORE) для своих окон. Чужой процесс этим вызовом не поднимается."""
-    if _on_appkit_main_thread():
+    if on_appkit_main_thread(fallback=True):
         return _raise_own_macos_windows_now(log)
     try:
         from PyObjCTools import AppHelper

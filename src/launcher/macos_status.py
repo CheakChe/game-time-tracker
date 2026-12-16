@@ -10,7 +10,9 @@ import threading
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
+from launcher.macos_window import on_appkit_main_thread
 from launcher.runtime import SHOW_WINDOW_SIGNAL, boot_log
+from launcher.status_controller import status_menu_labels
 from tracker.platform_gate import IS_MACOS
 
 __all__ = ["MacStatusController", "build_status_menu_labels"]
@@ -23,13 +25,8 @@ _DELEGATE_LOCK = threading.Lock()
 
 
 def build_status_menu_labels(tracking_running: bool) -> List[Tuple[str, str]]:
-    """Подписи меню. Те же слова, что у трея Windows в tray.build_tray_menu_items."""
-    track = "Остановить трекинг" if tracking_running else "Запустить трекинг"
-    return [
-        ("open", "Открыть Game Time Tracker"),
-        ("toggle", track),
-        ("quit", "Выход"),
-    ]
+    """Подписи меню. Тот же источник, что у трея Windows."""
+    return status_menu_labels(tracking_running)
 
 
 def _status_delegate_class():
@@ -239,16 +236,6 @@ def _unbind_show_observer(delegate: object) -> None:
         boot_log(f"[MENU] Не удалось снять слушатель повторного запуска: {type(exc).__name__}")
 
 
-def _is_appkit_main_thread() -> bool:
-    """True, если текущий поток — главный поток AppKit. При сомнении — False."""
-    try:
-        from Foundation import NSThread
-
-        return bool(NSThread.isMainThread())
-    except (ImportError, OSError, AttributeError, TypeError):
-        return False
-
-
 def _remove_status_item(item: object) -> None:
     """Снимает NSStatusItem. Вне главного потока AppKit — только через callAfter."""
 
@@ -260,7 +247,7 @@ def _remove_status_item(item: object) -> None:
         except (ImportError, OSError, AttributeError, TypeError) as exc:
             boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")
 
-    if _is_appkit_main_thread():
+    if on_appkit_main_thread(fallback=False):
         _do_remove()
         return
     try:

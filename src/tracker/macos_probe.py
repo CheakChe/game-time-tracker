@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterable, List, Optional, Set, Tuple
 
 from .platform_gate import IS_MACOS
 from .system_probe import (
+    HOST_PROCESS_NAMES,
     is_gamepad_active_sample,
     process_names_match,
     psutil,
@@ -57,9 +58,6 @@ def set_presence_log(callback: Callable[[str], None] | None) -> None:
     """Куда писать сбои Quartz и IOHID. None возвращает тихий лог."""
     global _presence_log
     _presence_log = callback if callback is not None else _silent_presence_log
-
-# Имя хоста есть у любой такой программы. Игру отличает jar или dll в cmdline этого процесса.
-_HOST_PROCESS_NAMES = frozenset({"java", "javaw", "dotnet"})
 
 _presence_error_logged = False
 _gamepad_error_logged = False
@@ -102,7 +100,7 @@ def _front_is_this_game(front: str, names: Set[str], markers: Set[str]) -> bool:
     """
     if not front:
         return False
-    if front in _HOST_PROCESS_NAMES:
+    if front in HOST_PROCESS_NAMES:
         return runtime_markers_match(names, markers)
     return front in names or not set(markers).isdisjoint(names)
 
@@ -177,7 +175,7 @@ def frontmost_process_name() -> str:
 def _frontmost_runtime_markers(process_name: str, pid: int) -> Set[str]:
     """Jar/dll cmdline переднего java/javaw/dotnet. Чужие процессы не читаются."""
     low = str(process_name or "").strip().lower()
-    if pid <= 0 or low not in {"java", "javaw", "dotnet"} or psutil is None:
+    if pid <= 0 or low not in HOST_PROCESS_NAMES or psutil is None:
         return set()
     try:
         cmdline = psutil.Process(pid).cmdline()

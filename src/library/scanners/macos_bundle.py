@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import List, Optional, Set, Tuple
 
 from tracker.io_utils import has_symlink_in_path
+from tracker.system_probe import HOST_PROCESS_NAMES
 
 from .base import IGNORED_DIRS, IGNORED_EXE_TOKENS, _clean_fs_path
 from .store_clients import _loose_client_names, _version_jar_names
@@ -60,7 +61,7 @@ def _is_macos_bundle(path: Path) -> bool:
 def _is_launcher_process_name(name: str) -> bool:
     """Имя лаунчера или хоста java/javaw/dotnet, а не игрового процесса."""
     low = str(name or "").strip().lower()
-    if low in {"launcher", "java", "javaw", "dotnet"}:
+    if low == "launcher" or low in HOST_PROCESS_NAMES:
         return True
     return low.endswith("-launcher") or low.endswith(" launcher")
 

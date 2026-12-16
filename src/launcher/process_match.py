@@ -202,7 +202,7 @@ def _profile_with_macos_names(meta: object, prof: GameProfile) -> GameProfile:
         base = prof
         # Хост без найденной замены всё равно не матчится по голому имени.
         # .exe без резолва остаётся: это единственное имя, которое видит закрытие.
-        if primary.lower() in {"java", "javaw", "dotnet"}:
+        if primary.lower() in system_probe.HOST_PROCESS_NAMES:
             base = copy.copy(prof)
             base._omit_primary_from_match = True
         return _with_runtime_dir_markers(meta, _apply_comm_aliases(base))

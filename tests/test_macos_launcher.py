@@ -217,6 +217,27 @@ class MacosLockTests(unittest.TestCase):
             self.assertTrue(rt.focus_existing_launcher_window("Game Time Tracker", via_tray=False))
         self.assertEqual(calls, ["demini:None"])
 
+    def test_appkit_main_thread_fallback_is_explicit(self) -> None:
+        """Без Foundation подъём окна считает поток главным, снятие меню — нет."""
+        import types
+
+        from launcher.macos_window import on_appkit_main_thread
+
+        with mock.patch.dict(sys.modules, {"Foundation": None}):
+            self.assertTrue(on_appkit_main_thread(fallback=True))
+            self.assertFalse(on_appkit_main_thread(fallback=False))
+
+        class _Thread:
+            @staticmethod
+            def isMainThread() -> bool:
+                return False
+
+        foundation = types.ModuleType("Foundation")
+        foundation.NSThread = _Thread
+        with mock.patch.dict(sys.modules, {"Foundation": foundation}):
+            self.assertFalse(on_appkit_main_thread(fallback=True))
+            self.assertFalse(on_appkit_main_thread(fallback=False))
+
     def test_show_signal_uses_the_same_open_path_as_the_menu(self) -> None:
         """Сигнал повторного запуска вызывает window.show(), как пункт «Открыть», и не вызывает restore()."""
         from launcher.macos_status import MacStatusController
@@ -762,6 +783,21 @@ class MacosLoginAndMenuTests(unittest.TestCase):
         self.assertFalse(menu.is_active)
         if sys.platform != "darwin":
             self.assertFalse(menu.start())
+
+    def test_status_and_tray_share_menu_labels(self) -> None:
+        """Трей Windows и строка меню macOS берут подписи из одной функции."""
+        from launcher.macos_status import build_status_menu_labels
+        from launcher.status_controller import status_menu_labels
+        from launcher.tray import CMD_OPEN, CMD_QUIT, CMD_TOGGLE_TRACKING, build_tray_menu_items
+
+        commands = {"open": CMD_OPEN, "toggle": CMD_TOGGLE_TRACKING, "quit": CMD_QUIT}
+        for running in (False, True):
+            labels = status_menu_labels(running)
+            self.assertEqual(build_status_menu_labels(running), labels)
+            self.assertEqual(
+                build_tray_menu_items(running),
+                [(commands[kind], text) for kind, text in labels],
+            )
 
 
 class MacStatusControllerTests(unittest.TestCase):

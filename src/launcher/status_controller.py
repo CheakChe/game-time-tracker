@@ -4,7 +4,20 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-__all__ = ["StatusController"]
+__all__ = ["StatusController", "status_menu_labels"]
+
+
+def status_menu_labels(tracking_running: bool) -> list[tuple[str, str]]:
+    """Подписи пунктов строки состояния. Одни слова у трея Windows и меню macOS.
+
+    Ключи open, toggle и quit. Команды Win32 и селекторы AppKit к ним подключаются снаружи.
+    """
+    track = "Остановить трекинг" if tracking_running else "Запустить трекинг"
+    return [
+        ("open", "Открыть Game Time Tracker"),
+        ("toggle", track),
+        ("quit", "Выход"),
+    ]
 
 
 @runtime_checkable

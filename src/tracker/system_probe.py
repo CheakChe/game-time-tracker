@@ -19,6 +19,7 @@ from .platform_gate import IS_WINDOWS
 __all__ = [
     "IS_WINDOWS",
     "psutil",
+    "HOST_PROCESS_NAMES",
     "clamp_region",
     "find_monitor_for_bounds",
     "is_gamepad_active_sample",
@@ -621,13 +622,18 @@ class WindowsSystemProbe:
         return bool(ci.flags & self.CURSOR_SHOWING)
 
 
+# java и javaw несут игру в .jar, dotnet — в .dll. Голое имя хоста совпадением не является.
+_HOST_RUNTIME_SUFFIX = {
+    "java": ".jar",
+    "javaw": ".jar",
+    "dotnet": ".dll",
+}
+HOST_PROCESS_NAMES = frozenset(_HOST_RUNTIME_SUFFIX)
+
+
 def _runtime_suffix(name_low: str) -> str:
-    """java и javaw несут игру в .jar, dotnet — в .dll. Остальные процессы видны по имени."""
-    if name_low in {"java", "javaw"}:
-        return ".jar"
-    if name_low == "dotnet":
-        return ".dll"
-    return ""
+    """Суффикс jar/dll хост-процесса. У обычного имени пусто: процесс виден по имени."""
+    return _HOST_RUNTIME_SUFFIX.get(name_low, "")
 
 
 def _marker_text(name: object) -> str:

@@ -560,6 +560,24 @@ class ProcessResolveTests(unittest.TestCase):
     def tearDown(self) -> None:
         clear_resolve_cache()
 
+    def test_host_process_names_come_from_one_table(self) -> None:
+        """java, javaw и dotnet — одна таблица: суффикс jar/dll и проверка хоста не расходятся."""
+        import tracker.macos_probe as macos_probe
+        import tracker.system_probe as system_probe
+        from library.scanners.macos_bundle import stored_name_needs_macos_resolve
+
+        names = system_probe.HOST_PROCESS_NAMES
+        self.assertEqual(names, frozenset({"java", "javaw", "dotnet"}))
+        self.assertIs(macos_probe.HOST_PROCESS_NAMES, names)
+        self.assertEqual(system_probe._runtime_suffix("java"), ".jar")
+        self.assertEqual(system_probe._runtime_suffix("javaw"), ".jar")
+        self.assertEqual(system_probe._runtime_suffix("dotnet"), ".dll")
+        self.assertEqual(system_probe._runtime_suffix("game"), "")
+        for name in names:
+            self.assertTrue(stored_name_needs_macos_resolve(name))
+        self.assertTrue(stored_name_needs_macos_resolve("launcher"))
+        self.assertFalse(stored_name_needs_macos_resolve("Game"))
+
     def _proc(self, name: str, cmdline: list[str] | None = None, pid: int = 10) -> mock.Mock:
         proc = mock.Mock()
         proc.info = {"name": name, "pid": pid}
