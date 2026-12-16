@@ -64,11 +64,13 @@ class MacosLockTests(unittest.TestCase):
                     mock.patch.object(rt, "APP_DIR", root),
                     mock.patch.object(rt, "IS_WINDOWS", False),
                     mock.patch.object(rt, "_post_show_window_notification", return_value=True) as posted,
+                    mock.patch.object(rt, "_activate_macos_application") as activated,
                 ):
                     self.assertFalse(rt.acquire_single_instance("Game Time Tracker"))
                 self.assertEqual(lock.read_text(encoding="utf-8").strip(), "424242")
                 if sys.platform == "darwin":
                     posted.assert_called_once()
+                    activated.assert_called_once_with(424242)
             finally:
                 proc.kill()
                 proc.wait(timeout=5)
