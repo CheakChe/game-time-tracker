@@ -1051,6 +1051,91 @@ class MacStatusControllerTests(unittest.TestCase):
         self.assertEqual(scheduled, [])
         self.assertIn("AttributeError", boot.call_args.args[0])
 
+    def test_start_without_show_observer_keeps_icon_and_returns_false(self) -> None:
+        """Иконка без подписки на повторный запуск — не успех: диалог есть, второй start пробует снова."""
+        import launcher.macos_status as status
+
+        calls = {"add": 0, "removed": 0, "items": 0}
+        fail_add = {"value": True}
+
+        class _Center:
+            @staticmethod
+            def defaultCenter():
+                return _Center
+
+            @staticmethod
+            def addObserver_selector_name_object_(*_args) -> None:
+                calls["add"] += 1
+                if fail_add["value"]:
+                    raise OSError("center")
+
+            @staticmethod
+            def removeObserver_(_observer) -> None:
+                calls["removed"] += 1
+
+        class _NSObject:
+            @classmethod
+            def alloc(cls):
+                return cls.__new__(cls)
+
+        def _objc_super(_cls, obj):
+            proxy = mock.Mock()
+            proxy.init.return_value = obj
+            return proxy
+
+        class _CountingBar:
+            @staticmethod
+            def systemStatusBar():
+                return _CountingBar
+
+            @staticmethod
+            def statusItemWithLength_(_length: object):
+                calls["items"] += 1
+                item = mock.Mock()
+                item.button.return_value = None
+                return item
+
+            @staticmethod
+            def removeStatusItem_(_item: object) -> None:
+                return None
+
+        objc_mod = mock.Mock()
+        objc_mod.super = _objc_super
+        modules, _removed, _scheduled = self._patched_status_runtime(main_thread=True)
+        modules["objc"] = objc_mod
+        modules["Foundation"].NSObject = _NSObject
+        modules["Foundation"].NSDistributedNotificationCenter = _Center
+        modules["AppKit"].NSStatusBar = _CountingBar
+        saved = status._DELEGATE_CLS
+        status._DELEGATE_CLS = None
+        try:
+            with (
+                mock.patch.dict(sys.modules, modules),
+                mock.patch.object(status, "IS_MACOS", True),
+                mock.patch.object(status, "show_fatal_box") as fatal,
+                mock.patch.object(status, "boot_log"),
+            ):
+                menu = status.MacStatusController()
+                self.assertFalse(menu.start())
+                self.assertTrue(menu.is_active)
+                self.assertIsNotNone(menu._item)
+                self.assertFalse(menu._watching_show)
+                fatal.assert_called_once()
+                self.assertEqual(fatal.call_args.kwargs["once_key"], "menu-show-observer")
+                self.assertIn("повторный запуск", fatal.call_args.args[1])
+                self.assertFalse(menu.start())
+                self.assertEqual(calls["items"], 1)
+                self.assertEqual(calls["add"], 2)
+                fail_add["value"] = False
+                self.assertTrue(menu.start())
+                self.assertTrue(menu._watching_show)
+                self.assertEqual(calls["add"], 3)
+                menu.stop()
+                self.assertEqual(calls["removed"], 1)
+                self.assertEqual(fatal.call_count, 2)
+        finally:
+            status._DELEGATE_CLS = saved
+
     def test_start_without_appkit_shows_dialog(self) -> None:
         """Без AppKit строка меню не создаётся, и пользователь видит диалог."""
         import launcher.macos_status as status

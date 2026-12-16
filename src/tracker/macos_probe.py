@@ -17,7 +17,10 @@
 Имя java, javaw и dotnet само по себе игру не включает: передним считается
 только процесс, в чьей командной строке есть jar или dll этой игры.
 Общий basename не подходит: `1.20.1/client.jar` и `1.21.1/client.jar` — разные игры.
-Если AppKit или Quartz недоступны, учёт остаётся «запущена, не в фокусе».
+Если AppKit недоступен, учёт остаётся «запущена, не в фокусе».
+Нет модуля Quartz — простой клавиатуры и мыши равен нулю.
+Сбой вызова уже импортированного Quartz пишется в лог один раз и считается
+бесконечным простоем: передний план без живого геймпада — AFK, не GAMEPLAY.
 """
 
 from __future__ import annotations
@@ -98,6 +101,7 @@ def _disable_hid_for_process(exc: BaseException) -> None:
 
 
 _presence_error_logged = False
+_quartz_idle_error_logged = False
 _gamepad_error_logged = False
 _gamepad_lock = threading.Lock()
 _last_gamepad_mono = 0.0
@@ -616,7 +620,14 @@ def _session_idle_seconds(stick_deadzone: int, trigger_deadzone: int) -> float:
 
 
 def idle_seconds() -> float:
-    """Секунды с последнего события клавиатуры или мыши. Вне macOS и при ошибке Quartz — 0."""
+    """Секунды с последнего события клавиатуры или мыши.
+
+    Вне macOS и без модуля Quartz — 0: передний план выглядит как активная игра.
+    Сбой уже импортированного Quartz пишется в лог один раз и возвращает бесконечный
+    простой. Иначе сессия на переднем плане уходит в GAMEPLAY. Живой геймпад берёт
+    минимум и по-прежнему держит игру.
+    """
+    global _quartz_idle_error_logged
     if not IS_MACOS:
         return 0.0
     try:
@@ -629,8 +640,14 @@ def idle_seconds() -> float:
             Quartz.kCGAnyInputEventType,
         )
         return max(0.0, float(idle))
-    except (OSError, AttributeError, TypeError, ValueError):
-        return 0.0
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
+        if not _quartz_idle_error_logged:
+            _quartz_idle_error_logged = True
+            _presence_log(
+                "[PRESENCE] Quartz не отдал простой, передний план без геймпада "
+                f"пишется как AFK: {type(exc).__name__}"
+            )
+        return float("inf")
 
 
 def current_presence(

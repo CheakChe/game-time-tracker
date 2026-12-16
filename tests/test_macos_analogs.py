@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import sys
 import tempfile
 import threading
 import unittest
@@ -87,6 +88,49 @@ class MacosPresenceTests(unittest.TestCase):
             session_idle.assert_called_once_with(111, 9)
         finally:
             presence._reset_gamepad_idle()
+
+    def test_imported_quartz_call_failure_is_logged_and_counts_as_idle(self) -> None:
+        """Сбой уже импортированного Quartz не выглядит как активная игра и один раз пишется в лог."""
+        import tracker.macos_probe as presence
+
+        quartz = mock.Mock()
+        quartz.kCGEventSourceStateCombinedSessionState = 0
+        quartz.kCGAnyInputEventType = 1
+        quartz.CGEventSourceSecondsSinceLastEventType.side_effect = OSError("event source")
+        logs: list[str] = []
+        saved_flag = presence._quartz_idle_error_logged
+        presence._quartz_idle_error_logged = False
+        presence._reset_gamepad_idle()
+        presence.set_presence_log(logs.append)
+        try:
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.dict(sys.modules, {"Quartz": quartz}):
+                self.assertEqual(presence.idle_seconds(), float("inf"))
+                self.assertEqual(presence.idle_seconds(), float("inf"))
+                self.assertEqual(
+                    presence.describe_presence(["hades"], {"hades"}, 30, "hades", presence.idle_seconds()),
+                    "idle",
+                )
+                with mock.patch.object(
+                    presence, "_connected_gamepad_samples", return_value=[(1, 0, 0, 0, 0, 0, 0)]
+                ), mock.patch("tracker.macos_probe.time.monotonic", return_value=1000.0):
+                    session = presence._session_idle_seconds(7849, 30)
+                self.assertEqual(session, 0.0)
+                self.assertEqual(
+                    presence.describe_presence(["hades"], {"hades"}, 30, "hades", session),
+                    "front",
+                )
+            self.assertEqual(len(logs), 1)
+            self.assertIn("OSError", logs[0])
+            self.assertIn("AFK", logs[0])
+            logs.clear()
+            presence._quartz_idle_error_logged = False
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.dict(sys.modules, {"Quartz": None}):
+                self.assertEqual(presence.idle_seconds(), 0.0)
+            self.assertEqual(logs, [])
+        finally:
+            presence._quartz_idle_error_logged = saved_flag
+            presence._reset_gamepad_idle()
+            presence.set_presence_log(None)
 
     def test_hid_controls_match_xinput_deadzone(self) -> None:
         """Ось HID в центре — покой, край и кнопка — тот же порог, что у XInput."""

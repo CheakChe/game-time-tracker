@@ -145,11 +145,13 @@ class MacStatusController:
         """Ставит иконку в строку меню. Вне macOS и без AppKit возвращает False.
 
         Без AppKit диалог объясняет, что строки меню нет и повторный запуск окно не поднимет.
+        Если иконка есть, а подписка на сигнал не прошла, диалог говорит об этом и метод
+        возвращает False: меню остаётся, второй экземпляр окно не поднимает.
         """
         if not IS_MACOS:
             return False
         if self._active and self._item is not None:
-            return True
+            return self._ensure_show_observer()
         try:
             from AppKit import NSImage, NSMenu, NSStatusBar, NSVariableStatusItemLength
         except ImportError as exc:
@@ -176,12 +178,28 @@ class MacStatusController:
             self._delegate = delegate
             self._item = item
             self._active = True
-            self._watching_show = _bind_show_observer(delegate)
-            return True
+            return self._ensure_show_observer()
         except Exception as exc:
             boot_log(f"[MENU] Не удалось создать иконку в строке меню: {type(exc).__name__}: {exc}")
             self._active = False
             return False
+
+    def _ensure_show_observer(self) -> bool:
+        """Подписывает повторный запуск. Без подписки иконка остаётся, а start — неуспех."""
+        if self._watching_show:
+            return True
+        delegate = self._delegate
+        if delegate is not None and _bind_show_observer(delegate):
+            self._watching_show = True
+            return True
+        self._watching_show = False
+        show_fatal_box(
+            "Game Time Tracker — строка меню",
+            "Иконка в строке меню есть, но повторный запуск окно не поднимет: "
+            "подписка на сигнал не прошла. Откройте окно из меню.",
+            once_key="menu-show-observer",
+        )
+        return False
 
     def stop(self) -> None:
         """Убирает иконку. Повторный вызов ничего не делает.
