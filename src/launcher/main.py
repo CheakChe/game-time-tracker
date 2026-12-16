@@ -38,6 +38,7 @@ from launcher.runtime import (
     focus_existing_launcher_window,
     get_webview_storage_dir,
     init_boot_logging,
+    is_macos_window_maximized,
     is_win32_window_maximized,
     set_win32_app_id,
     show_fatal_box,
@@ -327,7 +328,8 @@ def _attach_window_events(
                 win_state["y"] = y
 
     # Cocoa шлёт restored и на deminiaturize_, и на выход из полноэкранного режима.
-    # Разворот из Dock не должен сбрасывать maximized: это состояние потом пишет close.
+    # Сброс maximized — только когда окно уже вышло из полноэкранного режима или zoom.
+    # Пока оно развёрнуто, deminiaturize_ это состояние не меняет, и close не пишет ложь на диск.
     left_fullscreen = False
 
     def _on_maximized() -> None:
@@ -340,6 +342,9 @@ def _attach_window_events(
         nonlocal left_fullscreen
         if IS_MACOS:
             if not left_fullscreen:
+                return
+            # True — окно всё ещё развёрнуто. None — AppKit не ответил, сохранённое не затираем.
+            if is_macos_window_maximized() is not False:
                 return
             left_fullscreen = False
         win_state["maximized"] = False

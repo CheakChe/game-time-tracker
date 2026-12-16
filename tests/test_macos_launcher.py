@@ -247,7 +247,7 @@ class MacosLockTests(unittest.TestCase):
         focus.assert_called_once_with("Game Time Tracker", via_tray=False)
 
     def test_macos_show_does_not_maximize_or_clear_saved_zoom(self) -> None:
-        """Показ на macOS — только show(). restored от deminiaturize_ не сбрасывает maximized."""
+        """Показ на macOS — только show(). restored от deminiaturize_ при ещё развёрнутом окне не сбрасывает maximized."""
         from launcher.main import _attach_window_events, _status_callbacks
 
         calls: list[str] = []
@@ -310,7 +310,13 @@ class MacosLockTests(unittest.TestCase):
 
         geometry = _Geometry()
         saved = {"maximized": True, "fullscreen": False, "width": 1440, "height": 900, "x": 10, "y": 20}
-        with mock.patch("launcher.main.IS_MACOS", True), mock.patch("launcher.main.save_window_state") as save_state:
+        with (
+            mock.patch("launcher.main.IS_MACOS", True),
+            mock.patch("launcher.main.save_window_state") as save_state,
+            mock.patch("launcher.main.load_app_settings", return_value={}),
+            mock.patch("launcher.main.is_win32_window_maximized", return_value=None),
+            mock.patch("launcher.main.is_macos_window_maximized", return_value=True) as zoomed,
+        ):
             _attach_window_events(
                 window=geometry,
                 win_title="Game Time Tracker",
@@ -325,8 +331,74 @@ class MacosLockTests(unittest.TestCase):
             self.assertTrue(saved["maximized"])
             geometry.events.maximized.fire()
             geometry.events.restored.fire()
+            self.assertTrue(saved["maximized"])
+            geometry.events.closing.fire()
+            self.assertTrue(saved["maximized"])
+            save_state.assert_called_once()
+            self.assertTrue(save_state.call_args.args[0]["maximized"])
+            zoomed.return_value = None
+            geometry.events.maximized.fire()
+            geometry.events.restored.fire()
+            self.assertTrue(saved["maximized"])
+            zoomed.return_value = False
+            geometry.events.restored.fire()
             self.assertFalse(saved["maximized"])
-            save_state.assert_not_called()
+
+    def test_macos_window_maximized_probe_uses_zoom_or_fullscreen_mask(self) -> None:
+        """Полноэкранный режим и zoom читаются из Cocoa; пустой ответ и сбой AppKit не становятся False."""
+        import types
+
+        from launcher import runtime as rt
+
+        class _Win:
+            def __init__(self, zoomed: bool, mask: int, *, zoom_error: bool = False) -> None:
+                self._zoomed = zoomed
+                self._mask = mask
+                self._zoom_error = zoom_error
+
+            def isZoomed(self) -> bool:
+                if self._zoom_error:
+                    raise AttributeError("isZoomed")
+                return self._zoomed
+
+            def styleMask(self) -> int:
+                return self._mask
+
+        class _App:
+            def __init__(self, windows: list) -> None:
+                self._windows = windows
+
+            def windows(self) -> list:
+                return self._windows
+
+        def _appkit(windows: list) -> types.ModuleType:
+            appkit = types.ModuleType("AppKit")
+            appkit.NSWindowStyleMaskFullScreen = 1 << 14
+            appkit.NSApp = lambda: _App(windows)
+            return appkit
+
+        with mock.patch.object(rt, "IS_MACOS", False):
+            self.assertIsNone(rt.is_macos_window_maximized())
+        mask = 1 << 14
+        cases = (
+            (_appkit([_Win(True, 0)]), True),
+            (_appkit([_Win(False, mask)]), True),
+            (_appkit([_Win(False, 0, zoom_error=True), _Win(False, mask, zoom_error=True)]), True),
+            (_appkit([_Win(False, 0)]), False),
+            (_appkit([]), None),
+        )
+        for appkit, expected in cases:
+            with (
+                mock.patch.object(rt, "IS_MACOS", True),
+                mock.patch.dict(sys.modules, {"AppKit": appkit}),
+            ):
+                self.assertIs(rt.is_macos_window_maximized(), expected)
+        broken = types.ModuleType("AppKit")
+        broken.NSApp = None
+        with mock.patch.object(rt, "IS_MACOS", True), mock.patch.dict(sys.modules, {"AppKit": broken}):
+            self.assertIsNone(rt.is_macos_window_maximized())
+        with mock.patch.object(rt, "IS_MACOS", True), mock.patch.dict(sys.modules, {"AppKit": None}):
+            self.assertIsNone(rt.is_macos_window_maximized())
 
 
 class MacosLoginAndMenuTests(unittest.TestCase):

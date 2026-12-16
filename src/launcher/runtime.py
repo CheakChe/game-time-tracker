@@ -59,6 +59,7 @@ __all__ = [
     "focus_existing_launcher_window",
     "get_webview_storage_dir",
     "init_boot_logging",
+    "is_macos_window_maximized",
     "is_win32_window_maximized",
     "open_argv_for_path",
     "open_path_in_os",
@@ -556,6 +557,47 @@ def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> b
     except (OSError, AttributeError) as e:
         boot_log(f"Failed to apply Win32 window icon: {e}")
         return False
+
+
+def is_macos_window_maximized() -> Optional[bool]:
+    """True, если окно этого процесса в полноэкранном режиме Cocoa или zoom.
+
+    None — AppKit не ответил. Вызывающий тогда не сбрасывает сохранённый maximized:
+    `restored` от `deminiaturize_` приходит и когда окно всё ещё развёрнуто.
+    """
+    if not IS_MACOS:
+        return None
+    try:
+        import AppKit
+    except ImportError as exc:
+        boot_log(f"AppKit недоступен, состояние окна не прочитано: {exc}")
+        return None
+    ns_app = AppKit.NSApp
+    app = ns_app() if callable(ns_app) else ns_app
+    if app is None:
+        return None
+    try:
+        windows = list(app.windows() or [])
+    except (OSError, AttributeError, TypeError) as exc:
+        boot_log(f"Не удалось прочитать окна для maximized: {type(exc).__name__}")
+        return None
+    fullscreen_mask = int(getattr(AppKit, "NSWindowStyleMaskFullScreen", 1 << 14) or (1 << 14))
+    saw_window = False
+    for window in windows:
+        try:
+            zoomed = bool(window.isZoomed())
+        except (OSError, AttributeError, TypeError, ValueError):
+            zoomed = False
+        if zoomed:
+            return True
+        try:
+            mask = int(window.styleMask())
+        except (OSError, AttributeError, TypeError, ValueError):
+            continue
+        saw_window = True
+        if mask & fullscreen_mask:
+            return True
+    return False if saw_window else None
 
 
 def is_win32_window_maximized(title: str) -> Optional[bool]:
