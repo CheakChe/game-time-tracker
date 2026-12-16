@@ -739,7 +739,7 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 GameMeta(slug="evil", title="Evil", process_name="sh", executable_path="/bin/sh", launch_args="-c id"),
                 GameProfile(process_name="sh"),
             )
-            with mock.patch("library.manager.subprocess.Popen") as popen:
+            with mock.patch("library.game_launch.subprocess.Popen") as popen:
                 ok, msg = mgr.launch_game("evil")
             self.assertFalse(ok)
             self.assertIn("интерпретатор", msg.lower())
@@ -755,7 +755,7 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 ),
                 GameProfile(process_name="Python"),
             )
-            with mock.patch("library.manager.subprocess.Popen") as popen:
+            with mock.patch("library.game_launch.subprocess.Popen") as popen:
                 ok, msg = mgr.launch_game("pyapp")
             self.assertFalse(ok)
             self.assertIn("интерпретатор", msg.lower())
@@ -769,8 +769,8 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 GameMeta(slug="hades", title="Hades", process_name="Hades", executable_path=str(game_exe)),
                 GameProfile(process_name="Hades"),
             )
-            with mock.patch("library.manager.has_symlink_in_path", return_value=False), mock.patch(
-                "library.manager.subprocess.Popen"
+            with mock.patch("library.game_launch.has_symlink_in_path", return_value=False), mock.patch(
+                "library.game_launch.subprocess.Popen"
             ) as popen:
                 ok, msg = mgr.launch_game("hades")
             self.assertTrue(ok, msg)
@@ -792,8 +792,8 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 ),
                 GameProfile(process_name="Hades"),
             )
-            with mock.patch("library.manager.has_symlink_in_path", return_value=False), mock.patch(
-                "library.manager.subprocess.Popen"
+            with mock.patch("library.game_launch.has_symlink_in_path", return_value=False), mock.patch(
+                "library.game_launch.subprocess.Popen"
             ) as popen:
                 ok, msg = mgr.launch_game("hades_app")
             self.assertTrue(ok, msg)
@@ -813,8 +813,8 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 ),
                 GameProfile(process_name="Trick"),
             )
-            with mock.patch("library.manager.has_symlink_in_path", return_value=False), mock.patch(
-                "library.manager.subprocess.Popen"
+            with mock.patch("library.game_launch.has_symlink_in_path", return_value=False), mock.patch(
+                "library.game_launch.subprocess.Popen"
             ) as popen:
                 ok, msg = mgr.launch_game("trick_app")
             self.assertTrue(ok, msg)
@@ -832,7 +832,7 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 ),
                 GameProfile(process_name="steam"),
             )
-            with mock.patch("library.manager.subprocess.Popen") as popen:
+            with mock.patch("library.game_launch.subprocess.Popen") as popen:
                 ok, msg = mgr.launch_game("steam_uri")
             self.assertTrue(ok, msg)
             self.assertEqual(popen.call_args.args[0], ["open", "steam://rungameid/1145360"])

@@ -2466,8 +2466,8 @@ class TestLauncherApiAndHttp(unittest.TestCase):
 
                 # Успешное применение кандидата обложки по URL
                 with (
-                    mock.patch("library.manager.is_safe_remote_image_url", return_value=True),
-                    mock.patch("library.manager._http_download_bytes", return_value=png_bytes),
+                    mock.patch("library.custom_media.is_safe_remote_image_url", return_value=True),
+                    mock.patch("library.custom_media._http_download_bytes", return_value=png_bytes),
                 ):
                     r_apply = api.apply_game_media_candidate("celeste", "cover", "https://cdn.example.com/hero.png")
                 self.assertTrue(r_apply.get("ok"))

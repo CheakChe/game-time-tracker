@@ -909,11 +909,11 @@ class TestScannersAndMetadata(unittest.TestCase):
                 install_dir=str(install),
             )
             with (
-                mock.patch("library.manager.IS_MACOS", True),
-                mock.patch("library.manager.IS_WINDOWS", False),
+                mock.patch("library.game_launch.IS_MACOS", True),
+                mock.patch("library.game_launch.IS_WINDOWS", False),
                 mock.patch("library.models.IS_WINDOWS", False),
-                mock.patch("library.manager.has_symlink_in_path", return_value=False),
-                mock.patch("library.manager.subprocess.Popen") as popen,
+                mock.patch("library.game_launch.has_symlink_in_path", return_value=False),
+                mock.patch("library.game_launch.subprocess.Popen") as popen,
             ):
                 ok, msg = mgr.launch_game(meta.slug)
             self.assertTrue(ok, msg)
