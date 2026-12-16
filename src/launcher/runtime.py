@@ -517,27 +517,25 @@ def open_argv_for_path(target: Path, platform_name: str | None = None) -> list[s
 
     Путь на macOS абсолютный: имя `-Game.app` не становится флагом `open`.
     На Windows список пустой: там используется `os.startfile`.
+    Без `platform_name` ветка берётся из `IS_MACOS` и `IS_WINDOWS`.
+    Строку (`darwin` / `win32`) передают только тесты.
     """
     if platform_name is None:
-        if IS_MACOS:
-            name = "darwin"
-        elif IS_WINDOWS:
-            name = "win32"
-        else:
-            name = "linux"
+        on_macos = IS_MACOS
+        on_windows = IS_WINDOWS
     else:
-        name = platform_name
-    if name == "darwin":
+        on_macos = platform_name == "darwin"
+        on_windows = platform_name == "win32"
+    if on_macos:
         # absolute(), не resolve(): симлинк `.app` остаётся собой и уходит в `-R`.
         shown = target if target.is_absolute() else target.absolute()
         text = str(shown)
         if _is_launchable_bundle_dir(target):
             return ["open", "-R", text]
         return ["open", text]
-    text = str(target)
-    if name == "win32":
+    if on_windows:
         return []
-    return ["xdg-open", text]
+    return ["xdg-open", str(target)]
 
 
 def open_path_in_os(target: Path) -> None:

@@ -982,17 +982,29 @@ class PlatformGateTests(unittest.TestCase):
             self.assertFalse(SUPPORTS_NATIVE_WINDOW)
 
     def test_os_checks_come_from_platform_gate(self) -> None:
-        """src/ не сравнивает sys.platform и не импортирует IS_WINDOWS через capture или models."""
+        """src/ и packaging/ не сравнивают sys.platform и не импортируют IS_WINDOWS через capture или models."""
         issues: List[str] = []
         transitive = {"tracker.capture", ".capture", "library.models", ".models", "..models"}
-        for py_file in sorted(SRC_DIR.rglob("*.py")):
-            rel = py_file.relative_to(SRC_DIR).as_posix()
+        py_files = sorted(SRC_DIR.rglob("*.py")) + sorted((BASE_DIR / "packaging").rglob("*.py"))
+        for py_file in py_files:
+            rel = py_file.relative_to(BASE_DIR).as_posix()
+            in_src = rel.startswith("src/")
+            gate_rel = "src/tracker/platform_gate.py"
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
-                if rel != "tracker/platform_gate.py" and isinstance(node, ast.Attribute) and node.attr == "platform":
+                if rel != gate_rel and isinstance(node, ast.Attribute) and node.attr == "platform":
                     value = node.value
                     if isinstance(value, ast.Name) and value.id == "sys":
                         issues.append(f"{rel}:{node.lineno}: sys.platform")
+                if (
+                    rel != gate_rel
+                    and isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Constant)
+                    and node.value.value in {"darwin", "win32"}
+                ):
+                    issues.append(f"{rel}:{node.lineno}: имя ОС записано строкой")
+                if not in_src:
+                    continue
                 if isinstance(node, ast.Compare) and isinstance(node.left, ast.Attribute):
                     left = node.left
                     if (

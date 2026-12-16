@@ -71,7 +71,7 @@
 
 ### 3.1. Ядро трекинга и `timeline.jsonl` (`src/tracker/*`)
 
-* **Проверки ОС:** сравнение `sys.platform` только в `platform_gate.py`. Остальной `src/` читает `IS_WINDOWS`, `IS_MACOS`, `IS_LINUX` и флаги `SUPPORTS_*` оттуда (реэкспорт `IS_WINDOWS` из `capture` и `library.models` для старых импортов не использовать). «Трей или строка меню» — `SUPPORTS_SYSTEM_TRAY or SUPPORTS_MENU_BAR`.
+* **Проверки ОС:** сравнение `sys.platform` только в `platform_gate.py`. Остальной `src/` и `packaging/` читают `IS_WINDOWS`, `IS_MACOS`, `IS_LINUX` и флаги `SUPPORTS_*` оттуда (реэкспорт `IS_WINDOWS` из `capture` и `library.models` для старых импортов не использовать). Имя `darwin` / `win32` из этих флагов заново не собирается. «Трей или строка меню» — `SUPPORTS_SYSTEM_TRAY or SUPPORTS_MENU_BAR`.
 
 * **Атомарная запись:** любая перезапись `timeline.jsonl` и JSON-файлов выполняется через временный файл + `flush()` + `os.fsync()` + `os.replace()`.
 

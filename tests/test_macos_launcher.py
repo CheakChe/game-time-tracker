@@ -1154,6 +1154,18 @@ class BundleOpenTests(unittest.TestCase):
             self.assertEqual(open_argv_for_path(plain, "darwin"), ["open", str(plain)])
             self.assertEqual(open_argv_for_path(log_file, "darwin"), ["open", str(log_file)])
             self.assertEqual(open_argv_for_path(plain, "linux"), ["xdg-open", str(plain)])
+            with mock.patch("launcher.runtime.IS_MACOS", True), mock.patch(
+                "launcher.runtime.IS_WINDOWS", False
+            ):
+                self.assertEqual(open_argv_for_path(bundle), ["open", "-R", str(bundle)])
+            with mock.patch("launcher.runtime.IS_MACOS", False), mock.patch(
+                "launcher.runtime.IS_WINDOWS", True
+            ):
+                self.assertEqual(open_argv_for_path(plain), [])
+            with mock.patch("launcher.runtime.IS_MACOS", False), mock.patch(
+                "launcher.runtime.IS_WINDOWS", False
+            ):
+                self.assertEqual(open_argv_for_path(plain), ["xdg-open", str(plain)])
 
             previous = os.getcwd()
             try:
@@ -1497,6 +1509,26 @@ class ClipboardCopyTests(unittest.TestCase):
 
 
 class MacosFrozenRuntimeTests(unittest.TestCase):
+    def test_dmg_script_uses_platform_gate_and_stops_off_macos(self) -> None:
+        """Сборка DMG читает IS_MACOS и не стартует PyInstaller на другой ОС."""
+        import contextlib
+        import importlib.util
+        import io
+
+        from tracker.platform_gate import IS_MACOS
+
+        path = BASE_DIR / "packaging" / "build_macos_dmg.py"
+        spec = importlib.util.spec_from_file_location("gtt_build_macos_dmg", path)
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module._host_is_macos(), IS_MACOS)
+        with mock.patch.object(module, "_host_is_macos", return_value=False), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            self.assertEqual(module.main([]), 2)
+
     def test_pyproject_declares_security_and_quartz_for_darwin(self) -> None:
         """Связка ключей и простой клавиатуры не должны зависеть от транзитивных зависимостей pywebview."""
         text = (BASE_DIR / "pyproject.toml").read_text(encoding="utf-8")

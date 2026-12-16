@@ -155,6 +155,16 @@ def _run_self_check(app_path: Path) -> None:
         raise RuntimeError(f"Smoke-тест --self-check завершился с кодом {proc.returncode}")
 
 
+def _host_is_macos() -> bool:
+    """Та же проверка, что в приложении: `IS_MACOS` из `platform_gate`."""
+    src = str(ROOT_DIR / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from tracker.platform_gate import IS_MACOS
+
+    return IS_MACOS
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
@@ -167,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-self-check", action="store_true", help="Не запускать GameTimeTracker.app --self-check.")
     args = parser.parse_args(argv)
 
-    if sys.platform != "darwin":
+    if not _host_is_macos():
         print("[build_macos_dmg] DMG собирается только на macOS.", file=sys.stderr)
         return 2
 
