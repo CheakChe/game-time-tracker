@@ -364,7 +364,7 @@ def annotate_scanned_games(lib: GameLibraryManager, scanned: Sequence[ScannedGam
             if not m_meta.install_dir and bool(g.install_dir) and is_safe_local_dir_path(g.install_dir):
                 reasons.append("папка установки")
             if not m_meta.executable_path and bool(g.executable_path) and is_safe_local_executable_path(g.executable_path):
-                reasons.append("путь к .exe")
+                reasons.append("путь к исполняемому файлу")
             if m_meta.size_bytes <= 0 and g.size_bytes > 0:
                 reasons.append("размер на диске")
             if not m_meta.last_updated and bool(g.last_updated):

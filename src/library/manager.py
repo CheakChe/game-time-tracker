@@ -815,7 +815,10 @@ class GameLibraryManager:
                 else:
                     return False, f"Исполняемый файл не найден: {meta.executable_path}"
             else:
-                return False, "Не указан путь к .exe или URI запуска. Укажите .exe в настройках игры."
+                return False, (
+                    "Не указан путь к исполняемому файлу или URI запуска. "
+                    "Укажите исполняемый файл в настройках игры."
+                )
 
             meta.last_played = datetime.now().isoformat(timespec="seconds")
             self.save_game(meta, prof)

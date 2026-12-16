@@ -712,6 +712,15 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             root = Path(tmp)
             mgr = GameLibraryManager(root / "games")
             mgr.save_game(
+                GameMeta(slug="nolink", title="No Link", process_name="nolink"),
+                GameProfile(process_name="nolink"),
+            )
+            ok, msg = mgr.launch_game("nolink")
+            self.assertFalse(ok)
+            self.assertIn("исполняемый файл", msg.lower())
+            self.assertNotIn(".exe", msg.lower())
+
+            mgr.save_game(
                 GameMeta(slug="evil", title="Evil", process_name="sh", executable_path="/bin/sh", launch_args="-c id"),
                 GameProfile(process_name="sh"),
             )

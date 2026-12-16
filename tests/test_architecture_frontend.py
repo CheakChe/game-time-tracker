@@ -263,9 +263,15 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             "_applyPlatformSettingsCopy",
             "appSettingsPlatformTitle",
             "manExeLabel",
+            "manExeHint",
+            "manProcLabel",
+            "appSettingCloseToTrayText",
+            "appSettingStartMinText",
+            "appSettingAutostartText",
             "secretStore",
         ):
             self.assertNotIn(marker, js)
+            self.assertNotIn(marker, html)
         ui = html + "\n" + js
         for marker in (
             "HKCU",
