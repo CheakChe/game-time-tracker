@@ -207,7 +207,7 @@ function renderCurrentSessionView(container) {
       <h3 class="u-fs-17px u-fw-600 u-mb-8px">Сейчас ни одна игра не запущена</h3>
       <p class="u-c-text-dim u-maxw-440px u-m-0-auto-16px">Запустите игру из библиотеки или включите ручной трекинг — здесь появится живая статистика текущей сессии.</p>
       <div class="u-d-flex u-justify-center u-gap-10px">
-        <button class="btn btn-primary" data-action="tracking-toggle"${track.canTrack ? "" : " disabled"}>${esc(track.label)}</button>
+        <button class="btn btn-primary" data-action="tracking-toggle"${track.canTrack ? "" : " disabled"}${track.title ? ` title="${esc(track.title)}"` : ""}>${esc(track.label)}</button>
         <button class="btn" data-action="nav-set" data-nav="games">Перейти к играм</button>
       </div>
     </div>

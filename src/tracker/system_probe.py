@@ -20,6 +20,7 @@ __all__ = [
     "IS_WINDOWS",
     "psutil",
     "HOST_PROCESS_NAMES",
+    "HOST_RUNTIME_SUFFIXES",
     "clamp_region",
     "find_monitor_for_bounds",
     "is_gamepad_active_sample",
@@ -629,6 +630,8 @@ _HOST_RUNTIME_SUFFIX = {
     "dotnet": ".dll",
 }
 HOST_PROCESS_NAMES = frozenset(_HOST_RUNTIME_SUFFIX)
+# Значения той же таблицы: матчинг, cmdline и усечение comm не держат свой литерал .jar/.dll.
+HOST_RUNTIME_SUFFIXES = tuple(dict.fromkeys(_HOST_RUNTIME_SUFFIX.values()))
 
 
 def _runtime_suffix(name_low: str) -> str:
@@ -643,12 +646,12 @@ def _marker_text(name: object) -> str:
 def _path_runtime_marker(name: str) -> bool:
     """Хвост пути jar/dll (`1.20.1/client.jar`), а не голое имя файла."""
     low = _marker_text(name)
-    return "/" in low and low.endswith((".jar", ".dll"))
+    return "/" in low and low.endswith(HOST_RUNTIME_SUFFIXES)
 
 
 def _bare_runtime_name(name: str) -> bool:
     low = _marker_text(name)
-    return bool(low) and "/" not in low and low.endswith((".jar", ".dll"))
+    return bool(low) and "/" not in low and low.endswith(HOST_RUNTIME_SUFFIXES)
 
 
 def _normalized_names(names: object) -> set[str]:
@@ -692,7 +695,7 @@ def process_names_match(wanted: object, observed: object) -> bool:
         return False
     plain = {
         name for name in names
-        if not name.endswith((".jar", ".dll")) and not _runtime_suffix(name)
+        if not name.endswith(HOST_RUNTIME_SUFFIXES) and not _runtime_suffix(name)
     }
     if not plain.isdisjoint(running):
         return True
@@ -780,7 +783,7 @@ def _runtime_markers_in_cmdline(cmdline: object, suffix: str) -> set[str]:
     Голый basename общий у двух версий (`client.jar`). Хвост пути их различает.
     В журнал и на диск не пишутся.
     """
-    if not isinstance(cmdline, (list, tuple)) or suffix not in {".jar", ".dll"}:
+    if not isinstance(cmdline, (list, tuple)) or suffix not in HOST_RUNTIME_SUFFIXES:
         return set()
     found: set[str] = set()
     for part in cmdline:

@@ -650,13 +650,18 @@ class ProcessResolveTests(unittest.TestCase):
 
     def test_host_process_names_come_from_one_table(self) -> None:
         """java, javaw и dotnet — одна таблица: суффикс jar/dll и проверка хоста не расходятся."""
+        import library.scanners.macos_bundle as macos_bundle
         import tracker.macos_probe as macos_probe
         import tracker.system_probe as system_probe
         from library.scanners.macos_bundle import stored_name_needs_macos_resolve
 
         names = system_probe.HOST_PROCESS_NAMES
+        suffixes = system_probe.HOST_RUNTIME_SUFFIXES
         self.assertEqual(names, frozenset({"java", "javaw", "dotnet"}))
+        self.assertEqual(suffixes, (".jar", ".dll"))
+        self.assertEqual(set(suffixes), set(system_probe._HOST_RUNTIME_SUFFIX.values()))
         self.assertIs(macos_probe.HOST_PROCESS_NAMES, names)
+        self.assertIs(macos_bundle.HOST_RUNTIME_SUFFIXES, suffixes)
         self.assertEqual(system_probe._runtime_suffix("java"), ".jar")
         self.assertEqual(system_probe._runtime_suffix("javaw"), ".jar")
         self.assertEqual(system_probe._runtime_suffix("dotnet"), ".dll")

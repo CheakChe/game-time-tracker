@@ -133,7 +133,7 @@ def _runtime_dir_markers(install_dir: str, names: list[str]) -> list[str]:
     for name in names:
         base = Path(str(name)).name
         low = base.lower()
-        if "/" in str(name) or not low.endswith((".jar", ".dll")) or low in seen:
+        if "/" in str(name) or not low.endswith(system_probe.HOST_RUNTIME_SUFFIXES) or low in seen:
             continue
         seen.add(low)
         located = _locate_runtime_file(root, base)

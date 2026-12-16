@@ -315,19 +315,42 @@ const { applyDynamicStyles, buildGameContextMenuHtml, renderEmptyState, renderEr
 assert.equal(esc('<script>"&'), "&lt;script&gt;&quot;&amp;");
 assert.equal(fmtDur(3665), "1ч 1м");
 assert.equal(fmtBytes(1536), "1.5 КБ");
-const macOff = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, "Запустить трекинг");
+const macSnap = {
+  os: "macos",
+  live_tracking: false,
+  launched_tracking: true,
+  dxgi_capture: false,
+  winrt_ocr: false,
+};
+const macOff = trackingToggleState(macSnap, "Запустить трекинг");
 assert.equal(macOff.canTrack, true);
 assert.equal(macOff.fullTrack, false);
 assert.equal(macOff.label, "Запустить трекинг");
-assert.equal(macOff.title, "");
-const macOn = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, "Остановить трекинг");
+assert.equal(macOff.title, "Захват экрана, OCR и опрос окна недоступны.");
+const macOn = trackingToggleState(macSnap, "Остановить трекинг");
 assert.equal(macOn.label, "Остановить трекинг");
-const macAuto = trackingToggleState({ os: "macos", live_tracking: false, launched_tracking: true }, "Остановить трекинг (авто)");
+assert.equal(macOn.title, macOff.title);
+const macAuto = trackingToggleState(macSnap, "Остановить трекинг (авто)");
 assert.equal(macAuto.label, "Остановить трекинг (авто)");
-const winAuto = trackingToggleState({ os: "windows", live_tracking: true }, "Остановить трекинг (авто)");
+assert.equal(macAuto.canTrack, true);
+const winAuto = trackingToggleState({
+  os: "windows",
+  live_tracking: true,
+  launched_tracking: true,
+  dxgi_capture: true,
+  winrt_ocr: true,
+}, "Остановить трекинг (авто)");
 assert.equal(winAuto.fullTrack, true);
+assert.equal(winAuto.canTrack, true);
 assert.equal(winAuto.label, "Остановить трекинг (авто)");
-const blocked = trackingToggleState({ os: "linux", live_tracking: false, launched_tracking: false }, "Запустить трекинг");
+assert.equal(winAuto.title, "");
+const blocked = trackingToggleState({
+  os: "linux",
+  live_tracking: false,
+  launched_tracking: false,
+  dxgi_capture: false,
+  winrt_ocr: false,
+}, "Запустить трекинг");
 assert.equal(blocked.canTrack, false);
 assert.equal(blocked.fullTrack, false);
 assert.equal(blocked.label, "Запустить трекинг");

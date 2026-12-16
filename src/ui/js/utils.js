@@ -203,13 +203,19 @@ function orderAnnotationsTree(list) {
 }
 
 function trackingToggleState(platform, label) {
-  const fullTrack = !platform || platform.live_tracking !== false;
-  const canTrack = fullTrack || !!(platform && platform.launched_tracking);
+  const known = !!platform && typeof platform === "object";
+  const fullTrack = !known || platform.live_tracking !== false;
+  const canTrack = fullTrack || !!(known && platform.launched_tracking);
+  // Подпись берётся из dxgi_capture, winrt_ocr и live_tracking. Учёт запуска оставляет кнопку включённой.
+  const captureStackOff = known
+    && platform.dxgi_capture === false
+    && platform.winrt_ocr === false
+    && platform.live_tracking === false;
   return {
     fullTrack,
     canTrack,
     label: typeof label === "string" ? label : "",
-    title: canTrack ? "" : "Захват экрана, OCR и опрос окна недоступны.",
+    title: captureStackOff ? "Захват экрана, OCR и опрос окна недоступны." : "",
   };
 }
 

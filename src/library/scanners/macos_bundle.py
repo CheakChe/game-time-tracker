@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import List, Optional, Set, Tuple
 
 from tracker.io_utils import has_symlink_in_path
-from tracker.system_probe import HOST_PROCESS_NAMES
+from tracker.system_probe import HOST_PROCESS_NAMES, HOST_RUNTIME_SUFFIXES
 
 from .base import IGNORED_DIRS, IGNORED_EXE_TOKENS, _clean_fs_path
 from .store_clients import _loose_client_names, _version_jar_names
@@ -51,8 +51,6 @@ MAC_COMM_LIMITS = (15, 16)
 # Не имя процесса в comm: установщик Windows и бандл, затем библиотека.
 _LAUNCH_NAME_SUFFIXES = (".exe", ".app", ".bat", ".cmd")
 _NOT_PROCESS_COMM_SUFFIXES = _LAUNCH_NAME_SUFFIXES + (".dylib", ".so")
-# Хвост из командной строки: psutil отдаёт его целиком, усечение было бы ложным совпадением.
-_CMDLINE_RUNTIME_SUFFIXES = (".jar", ".dll")
 
 
 def _is_macos_bundle(path: Path) -> bool:
@@ -94,7 +92,8 @@ def macos_comm_aliases(name: str) -> List[str]:
     if not text or stored_name_needs_macos_resolve(text):
         return []
     low = text.lower()
-    if low.endswith(_NOT_PROCESS_COMM_SUFFIXES) or low.endswith(_CMDLINE_RUNTIME_SUFFIXES):
+    # jar/dll из cmdline (HOST_RUNTIME_SUFFIXES) psutil отдаёт целиком: усечение — ложное совпадение.
+    if low.endswith(_NOT_PROCESS_COMM_SUFFIXES) or low.endswith(HOST_RUNTIME_SUFFIXES):
         return []
     found: List[str] = []
     seen: Set[str] = set()
