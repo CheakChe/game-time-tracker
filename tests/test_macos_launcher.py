@@ -742,7 +742,9 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             denied = mod.set_autostart_enabled(True)
         self.assertFalse(denied["ok"])
         self.assertFalse(denied["supported"])
-        self.assertIn("Windows и macOS", denied["error"])
+        self.assertEqual(denied["error"], "Автозапуск при входе в систему недоступен.")
+        self.assertNotIn("Windows", denied["error"])
+        self.assertNotIn("macOS", denied["error"])
 
     def test_login_agent_errors_do_not_mention_windows_registry(self) -> None:
         """Сбой записи и удаления LaunchAgent не ссылается на реестр Windows."""

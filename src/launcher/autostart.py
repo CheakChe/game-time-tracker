@@ -160,7 +160,7 @@ def set_autostart_enabled(
             "supported": False,
             "enabled": False,
             "command": "",
-            "error": "Автозапуск при старте системы поддерживается только в Windows и macOS.",
+            "error": "Автозапуск при входе в систему недоступен.",
         }
 
     if want:

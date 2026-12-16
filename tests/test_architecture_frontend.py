@@ -279,6 +279,8 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             "DPAPI-ключ",
             "(.exe)",
             "Game.exe",
+            "только в Windows",
+            "текущей ОС",
         ):
             self.assertNotIn(marker, ui)
 
@@ -316,6 +318,8 @@ assert.equal(winAuto.label, "Остановить трекинг (авто)");
 const blocked = trackingToggleState({ os: "linux", live_tracking: false, launched_tracking: false }, false, false);
 assert.equal(blocked.canTrack, false);
 assert.equal(blocked.label, "Запустить трекинг");
+assert.equal(blocked.title, "Захват экрана, OCR и опрос окна недоступны.");
+assert.equal(blocked.title.includes("Windows"), false);
 assert.equal(trackingToggleState(null, false, false).label, "Запустить трекинг");
 assert.equal(STATE.platform.launched_tracking, true);
 assert.equal(STATE.platform.menu_bar, false);

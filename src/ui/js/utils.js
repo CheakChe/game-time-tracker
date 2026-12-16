@@ -210,7 +210,7 @@ function trackingToggleState(platform, running, autoStarted) {
       fullTrack,
       canTrack,
       label: "Запустить трекинг",
-      title: "Захват экрана, OCR и опрос окна доступны только в Windows.",
+      title: "Захват экрана, OCR и опрос окна недоступны.",
     };
   }
   if (running) {
