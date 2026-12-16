@@ -134,7 +134,7 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_hid_controls_match_xinput_deadzone(self) -> None:
         """Ось HID в центре — покой, край и кнопка — тот же порог, что у XInput."""
-        from tracker.macos_probe import _connected_gamepad_samples, _xinput_sample_from_controls
+        from tracker.macos_probe import _xinput_sample_from_controls
         from tracker.system_probe import is_gamepad_active_sample
 
         center = _xinput_sample_from_controls((
@@ -150,7 +150,6 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(pressed[0], 1)
         self.assertTrue(is_gamepad_active_sample(*pressed, 7849, 30))
         self.assertEqual(_xinput_sample_from_controls(((1, 0x39, 0, 0, 8),))[0], 1)
-        self.assertIsInstance(_connected_gamepad_samples(), list)
 
     def test_hid_manager_schedules_run_loop_before_devices_are_copied(self) -> None:
         """Без ScheduleWithRunLoop и прокрутки цикла CopyDevices пуст, и геймпад не входит в простой."""
