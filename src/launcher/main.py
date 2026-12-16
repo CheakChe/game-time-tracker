@@ -48,7 +48,7 @@ from launcher.tray import TrayController
 from library.secrets import enable_keychain_backend
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS, SUPPORTS_SYSTEM_TRAY, platform_capabilities
 
-__all__ = ["main", "run_self_check", "should_minimize_to_tray"]
+__all__ = ["bind_mac_status_on_window_events", "macos_runtime_module_names", "main", "run_self_check", "should_minimize_to_tray"]
 
 
 def should_minimize_to_tray(
@@ -63,15 +63,26 @@ def should_minimize_to_tray(
     return bool(isinstance(app_settings, dict) and app_settings.get("close_to_tray", False))
 
 
+def macos_runtime_module_names() -> Tuple[str, ...]:
+    """Модули PyObjC, без которых macOS молча теряет меню, подъём окна и геймпад.
+
+    `objc` и `PyObjCTools` — пакет pyobjc-core. `Cocoa`, `AppKit` и `Foundation` —
+    pyobjc-framework-Cocoa. Их же требуют Security, Quartz и pywebview на darwin,
+    но в сборке они должны быть прямыми: иначе `--self-check` их не видит.
+    """
+    return ("objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz")
+
+
 def _self_check_runtime_modules() -> Tuple[str, ...]:
     """Модули, без которых frozen-сборка не выполняет обещание своей ОС.
 
-    На macOS `Security` и `Quartz` импортируются лениво. Если PyInstaller их
-    не положил в `.app`, связка ключей недоступна и секрет пишется открытым
-    текстом, а простой клавиатуры и мыши всегда равен нулю.
+    На macOS PyObjC импортируется лениво. Если PyInstaller не положил пакеты в `.app`,
+    связка ключей пишет секрет открытым текстом, простой клавиатуры всегда равен нулю,
+    строки меню нет, повторный запуск не поднимает окно, а игра только с контроллера
+    пишется как AFK.
     """
     if IS_MACOS:
-        return ("Security", "Quartz")
+        return macos_runtime_module_names()
     if IS_WINDOWS:
         return (
             "webview",
@@ -91,7 +102,7 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
     Headless самопроверка собранного приложения (`--self-check`):
     проверяет пути APP_DIR/BUNDLE_DIR, наличие UI, локальный HTTP-сервер с CSP
     и, в frozen-сборке, импорт ключевых runtime-зависимостей без открытия окна.
-    На macOS это `Security` и `Quartz`.
+    На macOS это pyobjc-core, pyobjc-framework-Cocoa, Security и Quartz.
     """
     errors: List[str] = []
     report: Dict[str, Any] = {
@@ -417,6 +428,87 @@ def _attach_window_events(
     window.events.closing += _on_closing
 
 
+def _reveal_window_after_menu_failure(window: Any, *, start_hidden: bool) -> None:
+    """Скрытый автовход без строки меню иначе нечем открыть."""
+    if not start_hidden:
+        return
+    try:
+        window.show()
+    except Exception as exc:
+        boot_log(f"window.show() после сбоя строки меню: {exc}")
+
+
+def bind_mac_status_on_window_events(window: Any, tray: Any, *, start_hidden: bool) -> None:
+    """Подписывает loaded/shown на создание строки меню.
+
+    Импорт PyObjCTools меню не создаёт: его создаёт `tray.start()` на главном потоке.
+    Если AppHelper не импортировался, пользователь видит диалог, а скрытое окно открывается.
+    """
+
+    def _install() -> None:
+        try:
+            from PyObjCTools import AppHelper
+        except ImportError as exc:
+            boot_log(f"PyObjCTools не импортирован, строка меню не создана: {exc}")
+            show_fatal_box(
+                "Game Time Tracker — строка меню",
+                "PyObjCTools не импортирован, строка меню не создана. "
+                "Повторный запуск не поднимет окно.\n\n"
+                f"{exc}\n\nЛог: {BOOT_LOG_PATH}",
+                once_key="menu-apphelper",
+            )
+            _reveal_window_after_menu_failure(window, start_hidden=start_hidden)
+            return
+
+        def _on_main() -> None:
+            ok = tray.start()
+            boot_log(f"MacStatusController started={ok}")
+            if not ok:
+                _reveal_window_after_menu_failure(window, start_hidden=start_hidden)
+
+        try:
+            AppHelper.callAfter(_on_main)
+        except (OSError, AttributeError, TypeError) as exc:
+            boot_log(f"Не удалось поставить строку меню на главный поток: {type(exc).__name__}: {exc}")
+            show_fatal_box(
+                "Game Time Tracker — строка меню",
+                "Строка меню не создана: не удалось вызвать AppHelper.callAfter.\n\n"
+                f"{type(exc).__name__}: {exc}\n\nЛог: {BOOT_LOG_PATH}",
+                once_key="menu-callafter",
+            )
+            _reveal_window_after_menu_failure(window, start_hidden=start_hidden)
+
+    events = getattr(window, "events", None)
+    for name in ("loaded", "shown"):
+        event = getattr(events, name, None)
+        if event is not None:
+            event += _install
+
+
+def _abort_if_macos_runtime_missing() -> None:
+    """Без прямых модулей PyObjC приложение не стартует молча урезанным."""
+    if not IS_MACOS:
+        return
+    errors: List[str] = []
+    for mod_name in macos_runtime_module_names():
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:
+            errors.append(f"{mod_name}: {type(exc).__name__}: {exc}")
+    if not errors:
+        return
+    show_fatal_box(
+        "Game Time Tracker — нет PyObjC",
+        "Не импортируются модули macOS. Без pyobjc-core и pyobjc-framework-Cocoa "
+        "нет строки меню, повторный запуск не поднимает окно, а игра только с контроллера "
+        "пишется как AFK.\n\n"
+        + "\n".join(errors)
+        + f"\n\nЛог: {BOOT_LOG_PATH}",
+        once_key="macos-runtime",
+    )
+    sys.exit(1)
+
+
 def main() -> None:
     if IS_MACOS:
         enable_keychain_backend()
@@ -427,6 +519,7 @@ def main() -> None:
 
     init_boot_logging()
     boot_log(f"Entered main() (autostart={launched_from_autostart})")
+    _abort_if_macos_runtime_missing()
     boot_log(f"Platform capabilities: {platform_capabilities()}")
     set_win32_app_id("GameTimeTracker.Launcher.1")
     if not acquire_single_instance("Game Time Tracker"):
@@ -573,27 +666,10 @@ def main() -> None:
             need_manual_maximize=need_manual_maximize,
         )
         if IS_MACOS and tray is not None and not SUPPORTS_SYSTEM_TRAY:
-            def _install_mac_status() -> None:
-                from PyObjCTools import AppHelper
-
-                def _on_main() -> None:
-                    ok = tray.start()
-                    boot_log(f"MacStatusController started={ok}")
-                    if not ok and start_hidden:
-                        try:
-                            window.show()
-                        except Exception as exc:
-                            boot_log(f"window.show() после сбоя строки меню: {exc}")
-
-                AppHelper.callAfter(_on_main)
-
             # Скрытый автовход не шлёт shown, пока окно не откроют, а открыть его
             # можно только из строки меню. loaded приходит после загрузки страницы
             # и у скрытого окна тоже.
-            for _event_name in ("loaded", "shown"):
-                _event = getattr(window.events, _event_name, None)
-                if _event is not None:
-                    _event += _install_mac_status
+            bind_mac_status_on_window_events(window, tray, start_hidden=start_hidden)
 
         boot_log("Calling webview.start(debug=False)...")
         start_kwargs: Dict[str, Any] = {"debug": False}

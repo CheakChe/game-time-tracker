@@ -22,6 +22,8 @@ dependencies = [
     "winrt-Windows.Graphics.Imaging>=3.0; sys_platform == 'win32'",
     "winrt-Windows.Media.Ocr>=3.0; sys_platform == 'win32'",
     "winrt-Windows.Storage.Streams>=3.0; sys_platform == 'win32'",
+    "pyobjc-core>=9.0,<14; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=9.0,<14; sys_platform == 'darwin'",
     "pyobjc-framework-Security>=9.0,<14; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz>=9.0,<14; sys_platform == 'darwin'",
 ]

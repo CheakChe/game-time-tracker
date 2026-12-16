@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from launcher.macos_window import on_appkit_main_thread
-from launcher.runtime import SHOW_WINDOW_SIGNAL, boot_log
+from launcher.runtime import SHOW_WINDOW_SIGNAL, boot_log, show_fatal_box
 from launcher.status_controller import status_menu_labels
 from tracker.platform_gate import IS_MACOS
 
@@ -142,7 +142,10 @@ class MacStatusController:
             menu.addItem_(item)
 
     def start(self) -> bool:
-        """Ставит иконку в строку меню. Вне macOS и без AppKit возвращает False."""
+        """Ставит иконку в строку меню. Вне macOS и без AppKit возвращает False.
+
+        Без AppKit диалог объясняет, что строки меню нет и повторный запуск окно не поднимет.
+        """
         if not IS_MACOS:
             return False
         if self._active and self._item is not None:
@@ -151,6 +154,13 @@ class MacStatusController:
             from AppKit import NSImage, NSMenu, NSStatusBar, NSVariableStatusItemLength
         except ImportError as exc:
             boot_log(f"[MENU] AppKit недоступен, строка меню не создана: {exc}")
+            show_fatal_box(
+                "Game Time Tracker — строка меню",
+                "AppKit не импортирован, строка меню не создана. "
+                "Повторный запуск не поднимет окно: слушать сигнал некому.\n\n"
+                f"{exc}",
+                once_key="menu-appkit",
+            )
             return False
         try:
             # NSApplication уже создан pywebview. Повторный sharedApplication()
@@ -256,3 +266,10 @@ def _remove_status_item(item: object) -> None:
         AppHelper.callAfter(_do_remove)
     except (ImportError, OSError, AttributeError, TypeError) as exc:
         boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")
+        if isinstance(exc, ImportError):
+            show_fatal_box(
+                "Game Time Tracker — строка меню",
+                "PyObjCTools не импортирован, иконка строки меню не снята.\n\n"
+                f"{exc}",
+                once_key="menu-remove",
+            )

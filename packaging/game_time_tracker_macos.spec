@@ -29,8 +29,8 @@ def _find_icon(filename: str) -> Path | None:
     return None
 
 
-# Без этих модулей .app собирается, но связка ключей и простой клавиатуры молча не работают.
-_REQUIRED_COLLECT = frozenset({"Security", "Quartz"})
+# Без этих модулей .app собирается, но связка ключей, простой, строка меню и геймпад молча не работают.
+_REQUIRED_COLLECT = frozenset({"objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz"})
 
 
 def _safe_collect_all(pkg_name: str):
@@ -68,6 +68,7 @@ for pkg in (
     "PIL",
     "psutil",
     "objc",
+    "PyObjCTools",
     "AppKit",
     "Foundation",
     "WebKit",

@@ -284,7 +284,9 @@ class MacosPresenceTests(unittest.TestCase):
             presence._hid_retry_after,
             presence._gamepad_error_logged,
             presence._gamepad_open_retry_logged,
+            presence._gamepad_unavailable_hook,
         )
+        presence.set_gamepad_unavailable_hook(None)
         try:
             for exc in (ImportError("objc"), OSError("dlopen")):
                 with self.subTest(exc=type(exc).__name__):
@@ -308,6 +310,48 @@ class MacosPresenceTests(unittest.TestCase):
                 presence._hid_retry_after,
                 presence._gamepad_error_logged,
                 presence._gamepad_open_retry_logged,
+                presence._gamepad_unavailable_hook,
+            ) = saved
+
+    def test_hid_import_error_notifies_once_and_oserror_does_not(self) -> None:
+        """ImportError objc/Foundation зовёт подписчика один раз. OSError IOKit — только лог."""
+        import tracker.macos_probe as presence
+
+        saved = (
+            presence._hid_api,
+            presence._hid_unavailable,
+            presence._hid_retry_after,
+            presence._gamepad_error_logged,
+            presence._gamepad_unavailable_hook,
+        )
+        seen: list[BaseException] = []
+        try:
+            presence.set_gamepad_unavailable_hook(seen.append)
+            presence._hid_api = None
+            presence._hid_unavailable = False
+            presence._hid_retry_after = 0.0
+            presence._gamepad_error_logged = False
+            with mock.patch.object(presence, "_presence_log"), mock.patch.object(
+                presence, "_load_hid_api", side_effect=ImportError("objc")
+            ):
+                self.assertIsNone(presence._hid_api_or_none())
+                self.assertIsNone(presence._hid_api_or_none())
+            self.assertEqual(len(seen), 1)
+            self.assertIsInstance(seen[0], ImportError)
+            presence._hid_unavailable = False
+            presence._gamepad_error_logged = False
+            with mock.patch.object(presence, "_presence_log"), mock.patch.object(
+                presence, "_load_hid_api", side_effect=OSError("dlopen")
+            ):
+                self.assertIsNone(presence._hid_api_or_none())
+            self.assertEqual(len(seen), 1)
+        finally:
+            (
+                presence._hid_api,
+                presence._hid_unavailable,
+                presence._hid_retry_after,
+                presence._gamepad_error_logged,
+                presence._gamepad_unavailable_hook,
             ) = saved
 
     def test_hid_manager_follows_the_tracking_thread(self) -> None:

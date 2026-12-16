@@ -42,6 +42,7 @@ __all__ = [
     "frontmost_process_name",
     "idle_seconds",
     "release_gamepad_monitor",
+    "set_gamepad_unavailable_hook",
     "set_presence_log",
 ]
 
@@ -58,6 +59,43 @@ def set_presence_log(callback: Callable[[str], None] | None) -> None:
     """Куда писать сбои Quartz и IOHID. None возвращает тихий лог."""
     global _presence_log
     _presence_log = callback if callback is not None else _silent_presence_log
+
+
+_gamepad_unavailable_hook: Callable[[BaseException], None] | None = None
+
+
+def set_gamepad_unavailable_hook(callback: Callable[[BaseException], None] | None) -> None:
+    """Кого звать, когда ImportError отключил геймпад до конца процесса.
+
+    None снимает подписчика. OSError загрузки IOKit сюда не приходит: он только пишет лог.
+    Лаунчер показывает диалог: без сэмплов игра только с контроллера пишется как AFK.
+    """
+    global _gamepad_unavailable_hook
+    _gamepad_unavailable_hook = callback
+
+
+def _disable_hid_for_process(exc: BaseException) -> None:
+    """Геймпад до конца процесса недоступен. ImportError ещё зовёт подписчика."""
+    global _hid_unavailable, _gamepad_error_logged
+    _hid_unavailable = True
+    if not _gamepad_error_logged:
+        _gamepad_error_logged = True
+        _presence_log(
+            "[PRESENCE] Геймпад macOS недоступен, простой считается по клавиатуре и мыши: "
+            f"{type(exc).__name__}"
+        )
+    if not isinstance(exc, ImportError):
+        return
+    hook = _gamepad_unavailable_hook
+    if hook is None:
+        return
+    try:
+        hook(exc)
+    except Exception as hook_exc:
+        _presence_log(
+            f"[PRESENCE] Не удалось сообщить, что геймпад недоступен: {type(hook_exc).__name__}"
+        )
+
 
 _presence_error_logged = False
 _gamepad_error_logged = False
@@ -418,11 +456,13 @@ def _drop_foreign_hid_api() -> None:
 def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
     """Менеджер этого потока. Чужой run loop не опрашивается: сэмплы на нём не обновляются.
 
-    ImportError и OSError загрузки IOKit или CoreFoundation отключают опрос до конца
-    процесса. Сбой IOHIDManagerOpen менеджер уже освободил: флаг недоступности не
-    ставится, следующая попытка — после паузы.
+    ImportError и OSError загрузки IOKit, CoreFoundation, objc или Foundation отключают
+    опрос до конца процесса. ImportError дополнительно зовёт set_gamepad_unavailable_hook:
+    сэмплов геймпада нет, и игра только с контроллера пишется как AFK по простою Quartz.
+    Сбой IOHIDManagerOpen менеджер уже освободил: флаг недоступности не ставится,
+    следующая попытка — после паузы.
     """
-    global _hid_api, _hid_unavailable, _gamepad_error_logged, _gamepad_open_retry_logged
+    global _hid_api, _gamepad_open_retry_logged
     global _hid_owner_ident, _hid_retry_after
     if _hid_unavailable:
         return None
@@ -442,10 +482,7 @@ def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
             _presence_log("[PRESENCE] IOHIDManagerOpen не открылся, повтор после паузы")
         return None
     except Exception as exc:
-        _hid_unavailable = True
-        if not _gamepad_error_logged:
-            _gamepad_error_logged = True
-            _presence_log(f"[PRESENCE] Геймпад macOS недоступен, простой считается по клавиатуре и мыши: {type(exc).__name__}")
+        _disable_hid_for_process(exc)
         return None
     _hid_retry_after = 0.0
     _hid_owner_ident = ident

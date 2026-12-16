@@ -14,11 +14,31 @@ __all__ = [
     "post_show_window_notification",
     "probe_macos_window_maximized",
     "raise_own_macos_windows",
+    "set_pyobjc_import_alert",
 ]
 
 # pywebview 6.2.1 maximize() ставит setFrame с (0, 0); AppKit иногда сдвигает кадр на 1 пункт.
 _MACOS_FRAME_SLACK = 2.0
 _Log = Callable[[str], None]
+
+
+_pyobjc_import_alert: Callable[[str, BaseException], None] | None = None
+
+
+def set_pyobjc_import_alert(callback: Callable[[str, BaseException], None] | None) -> None:
+    """Кого звать при ImportError подъёма окна. Кадр окна этот колбэк не трогает.
+
+    Регистрирует `runtime`, чтобы модуль не импортировал лаунчер обратно.
+    """
+    global _pyobjc_import_alert
+    _pyobjc_import_alert = callback
+
+
+def _alert_missing_pyobjc(detail: str, exc: BaseException) -> None:
+    alert = _pyobjc_import_alert
+    if alert is None:
+        return
+    alert(detail, exc)
 
 
 def _cocoa_rect_parts(rect: Any) -> Optional[tuple[float, float, float, float]]:
@@ -183,6 +203,7 @@ def _raise_own_macos_windows_now(log: _Log) -> bool:
         from AppKit import NSApp
     except ImportError as exc:
         log(f"AppKit недоступен, свёрнутое окно не развёрнуто: {exc}")
+        _alert_missing_pyobjc("AppKit не импортирован, свёрнутое окно не развёрнуто.", exc)
         return False
     app = NSApp() if callable(NSApp) else NSApp
     if app is None:
@@ -215,6 +236,8 @@ def raise_own_macos_windows(log: _Log) -> bool:
         return True
     except (ImportError, OSError, AttributeError, TypeError) as exc:
         log(f"Не удалось запланировать разворот окна из Dock: {type(exc).__name__}")
+        if isinstance(exc, ImportError):
+            _alert_missing_pyobjc("PyObjCTools не импортирован, свёрнутое окно не развёрнуто.", exc)
         return False
 
 
@@ -224,6 +247,7 @@ def post_show_window_notification(signal: str, log: _Log) -> bool:
         from Foundation import NSDistributedNotificationCenter
     except ImportError as exc:
         log(f"Foundation недоступен, окно уже запущенной копии не поднято: {exc}")
+        _alert_missing_pyobjc("Foundation не импортирован, окно уже запущенной копии не поднято.", exc)
         return False
     try:
         center = NSDistributedNotificationCenter.defaultCenter()
@@ -245,6 +269,7 @@ def activate_macos_application(pid: int, log: _Log) -> None:
         import AppKit
     except ImportError as exc:
         log(f"AppKit недоступен, окно уже запущенной копии не поднято: {exc}")
+        _alert_missing_pyobjc("AppKit не импортирован, окно уже запущенной копии не поднято.", exc)
         return
     try:
         app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)

@@ -31,6 +31,7 @@ from launcher.macos_window import (
     post_show_window_notification,
     probe_macos_window_maximized,
     raise_own_macos_windows,
+    set_pyobjc_import_alert,
 )
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, read_text_bounded, rotate_log_file
@@ -414,14 +415,88 @@ def _load_win32_shell32() -> Any:
     return shell32
 
 
-def show_fatal_box(title: str, message: str) -> None:
-    """Логирует критическую ошибку и на Windows показывает диалог MessageBoxW."""
+_FATAL_DIALOG_KEYS: set[str] = set()
+
+
+def _show_macos_alert(title: str, message: str) -> None:
+    """Системный диалог CoreFoundation. AppKit для него не нужен."""
+    import ctypes
+
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFUserNotificationDisplayAlert.argtypes = [
+        ctypes.c_double,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    cf.CFUserNotificationDisplayAlert.restype = ctypes.c_int32
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
+    encoding = 0x08000100
+    refs: list[int] = []
+
+    def _text(value: str) -> int:
+        ref = int(cf.CFStringCreateWithCString(None, value.encode("utf-8"), encoding) or 0)
+        if ref:
+            refs.append(ref)
+        return ref
+
+    try:
+        header = _text(title)
+        body = _text(message[:1800])
+        button = _text("OK")
+        if not header or not body or not button:
+            return
+        response = ctypes.c_ulong(0)
+        cf.CFUserNotificationDisplayAlert(
+            0.0,
+            0,
+            None,
+            None,
+            None,
+            header,
+            body,
+            button,
+            None,
+            None,
+            ctypes.byref(response),
+        )
+    finally:
+        for ref in refs:
+            cf.CFRelease(ref)
+
+
+def show_fatal_box(title: str, message: str, *, once_key: str | None = None) -> None:
+    """Логирует критическую ошибку и показывает диалог.
+
+    Windows — MessageBoxW. macOS — CFUserNotification, без AppKit: окно видно,
+    даже когда PyObjC не импортируется. `once_key` показывает диалог один раз на процесс.
+    """
     boot_log(f"FATAL {title}:\n{message}")
+    if once_key is not None:
+        if once_key in _FATAL_DIALOG_KEYS:
+            return
+        _FATAL_DIALOG_KEYS.add(once_key)
     if IS_WINDOWS:
         try:
             user32 = _load_win32_user32()
             user32.MessageBoxW(0, message[:1800], title, 0x10)
         except (OSError, AttributeError):
+            pass
+        return
+    if IS_MACOS:
+        try:
+            _show_macos_alert(title, message)
+        except (OSError, AttributeError, TypeError, ValueError):
             pass
 
 
@@ -736,6 +811,18 @@ def send_win32_wm_close(pids: set[int]) -> int:
     except (OSError, AttributeError) as e:
         boot_log(f"send_win32_wm_close failed: {e}")
     return sent
+
+
+def _report_window_import_failure(detail: str, exc: BaseException) -> None:
+    """Диалог, если подъём уже запущенного окна погас из-за ImportError."""
+    show_fatal_box(
+        "Game Time Tracker — окно",
+        f"{detail}\n\n{type(exc).__name__}: {exc}",
+        once_key=detail,
+    )
+
+
+set_pyobjc_import_alert(_report_window_import_failure)
 
 
 # Алиасы обратной совместимости

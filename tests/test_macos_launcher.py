@@ -419,8 +419,13 @@ class MacosLockTests(unittest.TestCase):
         broken.NSApp = None
         with mock.patch.object(rt, "IS_MACOS", True), mock.patch.dict(sys.modules, {"AppKit": broken}):
             self.assertIsNone(rt.is_macos_window_maximized())
-        with mock.patch.object(rt, "IS_MACOS", True), mock.patch.dict(sys.modules, {"AppKit": None}):
+        with (
+            mock.patch.object(rt, "IS_MACOS", True),
+            mock.patch.dict(sys.modules, {"AppKit": None}),
+            mock.patch("launcher.runtime.show_fatal_box") as fatal,
+        ):
             self.assertIsNone(rt.is_macos_window_maximized())
+        fatal.assert_not_called()
 
     def test_macos_window_maximized_probe_sees_pywebview_set_frame(self) -> None:
         """maximize() pywebview — кадр на весь экран с (0, 0), не isZoomed. Ужатый visibleFrame тоже развёрнут."""
@@ -1014,11 +1019,14 @@ class MacStatusControllerTests(unittest.TestCase):
             mock.patch.dict(sys.modules, modules),
             mock.patch.object(status, "IS_MACOS", True),
             mock.patch("launcher.macos_status.boot_log") as boot,
+            mock.patch("launcher.macos_status.show_fatal_box") as fatal,
         ):
             ctrl.stop()
         self.assertEqual(removed, [])
         self.assertTrue(boot.called)
         self.assertIn("иконку строки меню", boot.call_args.args[0])
+        fatal.assert_called_once()
+        self.assertIn("PyObjCTools", fatal.call_args.args[1])
 
     def test_stop_failure_on_main_thread_is_logged(self) -> None:
         import launcher.macos_status as status
@@ -1040,6 +1048,22 @@ class MacStatusControllerTests(unittest.TestCase):
             ctrl.stop()
         self.assertEqual(scheduled, [])
         self.assertIn("AttributeError", boot.call_args.args[0])
+
+    def test_start_without_appkit_shows_dialog(self) -> None:
+        """Без AppKit строка меню не создаётся, и пользователь видит диалог."""
+        import launcher.macos_status as status
+
+        ctrl = status.MacStatusController()
+        with (
+            mock.patch.object(status, "IS_MACOS", True),
+            mock.patch.dict(sys.modules, {"AppKit": None}),
+            mock.patch.object(status, "show_fatal_box") as fatal,
+            mock.patch.object(status, "boot_log"),
+        ):
+            self.assertFalse(ctrl.start())
+        fatal.assert_called_once()
+        self.assertIn("строка меню не создана", fatal.call_args.args[1])
+        self.assertFalse(ctrl.is_active)
 
     def test_stop_outside_darwin_does_not_touch_appkit(self) -> None:
         import launcher.macos_status as status
@@ -1474,12 +1498,21 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
     def test_pyproject_declares_security_and_quartz_for_darwin(self) -> None:
         """Связка ключей и простой клавиатуры не должны зависеть от транзитивных зависимостей pywebview."""
         text = (BASE_DIR / "pyproject.toml").read_text(encoding="utf-8")
-        for name in ("pyobjc-framework-Security", "pyobjc-framework-Quartz"):
-            matched = [line.strip() for line in text.splitlines() if name in line]
+        for name in (
+            "pyobjc-core",
+            "pyobjc-framework-Cocoa",
+            "pyobjc-framework-Security",
+            "pyobjc-framework-Quartz",
+        ):
+            matched = [line.strip() for line in text.splitlines() if line.strip().startswith(f'"{name}')]
             self.assertEqual(matched, [f'"{name}>=9.0,<14; sys_platform == \'darwin\'",'])
         spec = (BASE_DIR / "packaging" / "game_time_tracker_macos.spec").read_text(encoding="utf-8")
-        self.assertIn('_REQUIRED_COLLECT = frozenset({"Security", "Quartz"})', spec)
+        self.assertIn(
+            '_REQUIRED_COLLECT = frozenset({"objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz"})',
+            spec,
+        )
         self.assertIn("if pkg_name in _REQUIRED_COLLECT:", spec)
+        self.assertIn('"PyObjCTools",', spec)
 
     def test_opencv_is_windows_only_and_excluded_from_dmg(self) -> None:
         """На macOS нет захвата кадра: OpenCV не ставится и не пакуется в .app."""
@@ -1502,10 +1535,17 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         real_import = importlib.import_module
         missing: set[str] = set()
 
+        with mock.patch.object(main_mod, "IS_MACOS", True), mock.patch.object(main_mod, "IS_WINDOWS", False):
+            required = main_mod._self_check_runtime_modules()
+        self.assertEqual(
+            required,
+            ("objc", "PyObjCTools", "Cocoa", "AppKit", "Foundation", "Security", "Quartz"),
+        )
+
         def _import(name: str, *args, **kwargs):
             if name in missing:
                 raise ImportError(name)
-            if name in {"Security", "Quartz"}:
+            if name in required:
                 return types.ModuleType(name)
             return real_import(name, *args, **kwargs)
 
@@ -1521,10 +1561,10 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
             ):
                 return main_mod.run_self_check(), buf.getvalue()
 
-        for missing_name in ("Security", "Quartz"):
+        for missing_name in required:
             missing = {missing_name}
             code, payload = _run()
-            self.assertEqual(code, 1)
+            self.assertEqual(code, 1, missing_name)
             self.assertIn(missing_name, payload)
 
         missing = set()
@@ -1542,8 +1582,125 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
             modules = main_mod._self_check_runtime_modules()
         self.assertIn("dxcam", modules)
         self.assertIn("winrt.windows.media.ocr", modules)
-        self.assertNotIn("Security", modules)
-        self.assertNotIn("Quartz", modules)
+        for name in ("Security", "Quartz", "objc", "Cocoa", "AppKit", "Foundation", "PyObjCTools"):
+            self.assertNotIn(name, modules)
+
+    def test_abort_when_pyobjc_missing_shows_dialog_and_exits(self) -> None:
+        """Без pyobjc-core и Cocoa процесс не остаётся запущенным без диалога."""
+        import importlib
+
+        main_mod = importlib.import_module("launcher.main")
+
+        def _import(name: str, *args, **kwargs):
+            raise ImportError(name)
+
+        with (
+            mock.patch.object(main_mod, "IS_MACOS", True),
+            mock.patch.object(main_mod.importlib, "import_module", side_effect=_import),
+            mock.patch.object(main_mod, "show_fatal_box") as fatal,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                main_mod._abort_if_macos_runtime_missing()
+        self.assertEqual(ctx.exception.code, 1)
+        fatal.assert_called_once()
+        text = fatal.call_args.args[1]
+        self.assertIn("pyobjc-core", text)
+        self.assertIn("objc", text)
+        self.assertIn("AFK", text)
+
+    def test_abort_skips_dialog_when_pyobjc_imports(self) -> None:
+        import importlib
+        import types
+
+        main_mod = importlib.import_module("launcher.main")
+        with (
+            mock.patch.object(main_mod, "IS_MACOS", True),
+            mock.patch.object(main_mod.importlib, "import_module", return_value=types.ModuleType("stub")),
+            mock.patch.object(main_mod, "show_fatal_box") as fatal,
+        ):
+            main_mod._abort_if_macos_runtime_missing()
+        fatal.assert_not_called()
+
+    def test_missing_apphelper_reveals_hidden_window_and_dialog(self) -> None:
+        """Импорт AppHelper меню не создаёт. Сбой показывает диалог и открывает скрытое окно."""
+        import importlib
+        import types
+
+        main_mod = importlib.import_module("launcher.main")
+        shown: list[bool] = []
+
+        class _Event:
+            def __init__(self) -> None:
+                self.handlers: list = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+        loaded = _Event()
+        window = types.SimpleNamespace(
+            events=types.SimpleNamespace(loaded=loaded, shown=None),
+            show=lambda: shown.append(True),
+        )
+        tray = mock.Mock()
+        with (
+            mock.patch.dict(sys.modules, {"PyObjCTools": None}),
+            mock.patch.object(main_mod, "show_fatal_box") as fatal,
+        ):
+            main_mod.bind_mac_status_on_window_events(window, tray, start_hidden=True)
+            loaded.handlers[0]()
+        fatal.assert_called_once()
+        self.assertIn("строка меню не создана", fatal.call_args.args[1])
+        self.assertEqual(shown, [True])
+        tray.start.assert_not_called()
+
+    def test_macos_fatal_box_uses_corefoundation_alert_once(self) -> None:
+        from launcher import runtime as rt
+
+        rt._FATAL_DIALOG_KEYS.discard("unit-alert")
+        with (
+            mock.patch.object(rt, "IS_MACOS", True),
+            mock.patch.object(rt, "IS_WINDOWS", False),
+            mock.patch.object(rt, "_show_macos_alert") as alert,
+            mock.patch.object(rt, "boot_log"),
+        ):
+            rt.show_fatal_box("t", "m", once_key="unit-alert")
+            rt.show_fatal_box("t", "m2", once_key="unit-alert")
+        alert.assert_called_once_with("t", "m")
+
+    def test_macos_alert_asks_corefoundation_without_appkit(self) -> None:
+        from launcher import runtime as rt
+
+        cf = mock.Mock()
+        cf.CFStringCreateWithCString.side_effect = [11, 22, 33]
+        with mock.patch("ctypes.CDLL", return_value=cf):
+            rt._show_macos_alert("Заголовок", "Текст")
+        self.assertEqual(cf.CFStringCreateWithCString.call_count, 3)
+        self.assertEqual(cf.CFStringCreateWithCString.call_args_list[0].args[2], 0x08000100)
+        cf.CFUserNotificationDisplayAlert.assert_called_once()
+        self.assertEqual(cf.CFRelease.call_count, 3)
+
+    def test_import_error_while_raising_window_shows_dialog(self) -> None:
+        from launcher.macos_window import post_show_window_notification, raise_own_macos_windows
+
+        with (
+            mock.patch.dict(sys.modules, {"AppKit": None, "Foundation": None}),
+            mock.patch("launcher.runtime.show_fatal_box") as fatal,
+        ):
+            self.assertFalse(raise_own_macos_windows(lambda _msg: None))
+            self.assertFalse(post_show_window_notification("GameTimeTracker_ShowWindow", lambda _msg: None))
+        self.assertEqual(fatal.call_count, 2)
+        self.assertIn("не развёрнуто", fatal.call_args_list[0].args[1])
+        self.assertIn("не поднято", fatal.call_args_list[1].args[1])
+
+    def test_gamepad_import_hook_tells_the_user_about_afk(self) -> None:
+        from launcher.macos_presence import _report_gamepad_import_failure
+
+        with mock.patch("launcher.macos_presence.show_fatal_box") as fatal:
+            _report_gamepad_import_failure(ImportError("objc"))
+        fatal.assert_called_once()
+        self.assertIn("AFK", fatal.call_args.args[1])
+        self.assertEqual(fatal.call_args.kwargs["once_key"], "gamepad-import")
 
 
 if __name__ == "__main__":
