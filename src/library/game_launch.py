@@ -29,7 +29,7 @@ def start_game_process(meta: GameMeta) -> Tuple[bool, str]:
         elif IS_MACOS:
             subprocess.Popen(["open", meta.launch_uri])
         else:
-            return False, f"URI-запуск ({meta.launch_uri}) поддерживается только на Windows и macOS."
+            return False, f"URI-запуск ({meta.launch_uri}) на этой системе недоступен."
     elif meta.executable_path:
         if not is_safe_local_executable_path(meta.executable_path):
             return False, (

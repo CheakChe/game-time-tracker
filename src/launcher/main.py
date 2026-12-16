@@ -454,7 +454,7 @@ def bind_mac_status_on_window_events(window: Any, tray: Any, *, start_hidden: bo
             boot_log(f"PyObjCTools не импортирован, строка меню не создана: {exc}")
             show_fatal_box(
                 "Game Time Tracker — строка меню",
-                "PyObjCTools не импортирован, строка меню не создана. "
+                "Строка меню не создана. "
                 "Повторный запуск не поднимет окно.\n\n"
                 f"{exc}\n\nЛог: {BOOT_LOG_PATH}",
                 once_key="menu-apphelper",
@@ -474,7 +474,7 @@ def bind_mac_status_on_window_events(window: Any, tray: Any, *, start_hidden: bo
             boot_log(f"Не удалось поставить строку меню на главный поток: {type(exc).__name__}: {exc}")
             show_fatal_box(
                 "Game Time Tracker — строка меню",
-                "Строка меню не создана: не удалось вызвать AppHelper.callAfter.\n\n"
+                "Строка меню не создана: не удалось передать создание на главный поток.\n\n"
                 f"{type(exc).__name__}: {exc}\n\nЛог: {BOOT_LOG_PATH}",
                 once_key="menu-callafter",
             )
@@ -500,9 +500,9 @@ def _abort_if_macos_runtime_missing() -> None:
     if not errors:
         return
     show_fatal_box(
-        "Game Time Tracker — нет PyObjC",
-        "Не импортируются обязательные модули приложения. Без pyobjc-core и pyobjc-framework-Cocoa "
-        "нет строки меню, повторный запуск не поднимает окно. Без WebKit окно не "
+        "Game Time Tracker — не хватает компонентов",
+        "Не импортируются обязательные модули приложения. "
+        "Нет строки меню, повторный запуск не поднимает окно, само окно не "
         "поднимается. Игра только с контроллера пишется как AFK.\n\n"
         + "\n".join(errors)
         + f"\n\nЛог: {BOOT_LOG_PATH}",

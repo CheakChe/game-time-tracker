@@ -203,7 +203,7 @@ def _raise_own_macos_windows_now(log: _Log) -> bool:
         from AppKit import NSApp
     except ImportError as exc:
         log(f"AppKit недоступен, свёрнутое окно не развёрнуто: {exc}")
-        _alert_missing_pyobjc("AppKit не импортирован, свёрнутое окно не развёрнуто.", exc)
+        _alert_missing_pyobjc("Свёрнутое окно не развёрнуто.", exc)
         return False
     app = NSApp() if callable(NSApp) else NSApp
     if app is None:
@@ -237,7 +237,7 @@ def raise_own_macos_windows(log: _Log) -> bool:
     except (ImportError, OSError, AttributeError, TypeError) as exc:
         log(f"Не удалось запланировать разворот окна из Dock: {type(exc).__name__}")
         if isinstance(exc, ImportError):
-            _alert_missing_pyobjc("PyObjCTools не импортирован, свёрнутое окно не развёрнуто.", exc)
+            _alert_missing_pyobjc("Свёрнутое окно не развёрнуто: вызов с главного потока недоступен.", exc)
         return False
 
 
@@ -247,7 +247,7 @@ def post_show_window_notification(signal: str, log: _Log) -> bool:
         from Foundation import NSDistributedNotificationCenter
     except ImportError as exc:
         log(f"Foundation недоступен, окно уже запущенной копии не поднято: {exc}")
-        _alert_missing_pyobjc("Foundation не импортирован, окно уже запущенной копии не поднято.", exc)
+        _alert_missing_pyobjc("Окно уже запущенной копии не поднято.", exc)
         return False
     try:
         center = NSDistributedNotificationCenter.defaultCenter()
@@ -269,7 +269,7 @@ def activate_macos_application(pid: int, log: _Log) -> None:
         import AppKit
     except ImportError as exc:
         log(f"AppKit недоступен, окно уже запущенной копии не поднято: {exc}")
-        _alert_missing_pyobjc("AppKit не импортирован, окно уже запущенной копии не поднято.", exc)
+        _alert_missing_pyobjc("Уже запущенная копия не вышла на передний план.", exc)
         return
     try:
         app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)

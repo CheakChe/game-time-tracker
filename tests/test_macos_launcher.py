@@ -1028,7 +1028,8 @@ class MacStatusControllerTests(unittest.TestCase):
         self.assertTrue(boot.called)
         self.assertIn("иконку строки меню", boot.call_args.args[0])
         fatal.assert_called_once()
-        self.assertIn("PyObjCTools", fatal.call_args.args[1])
+        self.assertIn("не снята", fatal.call_args.args[1])
+        self.assertNotIn("PyObjCTools не импортирован", fatal.call_args.args[1])
 
     def test_stop_failure_on_main_thread_is_logged(self) -> None:
         import launcher.macos_status as status
@@ -1149,7 +1150,8 @@ class MacStatusControllerTests(unittest.TestCase):
         ):
             self.assertFalse(ctrl.start())
         fatal.assert_called_once()
-        self.assertIn("строка меню не создана", fatal.call_args.args[1])
+        self.assertIn("Строка меню не создана", fatal.call_args.args[1])
+        self.assertNotIn("AppKit не импортирован", fatal.call_args.args[1])
         self.assertFalse(ctrl.is_active)
 
     def test_stop_outside_darwin_does_not_touch_appkit(self) -> None:
@@ -1719,10 +1721,11 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 1)
         fatal.assert_called_once()
         text = fatal.call_args.args[1]
-        self.assertIn("pyobjc-core", text)
-        self.assertIn("objc", text)
-        self.assertIn("WebKit", text)
+        self.assertIn("строки меню", text)
+        self.assertIn("WebKit:", text)
         self.assertIn("AFK", text)
+        self.assertNotIn("pyobjc-core", text)
+        self.assertNotIn("pyobjc-framework", text)
         self.assertNotIn("macOS", text)
         self.assertNotIn("Windows", text)
 
@@ -1768,7 +1771,8 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
             main_mod.bind_mac_status_on_window_events(window, tray, start_hidden=True)
             loaded.handlers[0]()
         fatal.assert_called_once()
-        self.assertIn("строка меню не создана", fatal.call_args.args[1])
+        self.assertIn("Строка меню не создана", fatal.call_args.args[1])
+        self.assertNotIn("PyObjCTools не импортирован", fatal.call_args.args[1])
         self.assertEqual(shown, [True])
         tray.start.assert_not_called()
 
@@ -1818,6 +1822,7 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
             _report_gamepad_import_failure(ImportError("objc"))
         fatal.assert_called_once()
         self.assertIn("AFK", fatal.call_args.args[1])
+        self.assertNotIn("PyObjC", fatal.call_args.args[1])
         self.assertEqual(fatal.call_args.kwargs["once_key"], "gamepad-import")
 
 

@@ -783,8 +783,7 @@ class ProcessResolveTests(unittest.TestCase):
 
     def test_stored_macho_name_matches_truncated_comm(self) -> None:
         """Полное имя бинарника в профиле совпадает с comm, который psutil обрезал."""
-        import launcher.process_match as process_match
-        from library.scanners.macos_bundle import MAC_COMM_LIMITS
+        from library.scanners.macos_bundle import MAC_COMM_LIMITS, macos_comm_aliases
 
         full = "SuperLongProcessName"
         meta = GameMeta(slug="game", title="Game", process_name=full)
@@ -795,7 +794,7 @@ class ProcessResolveTests(unittest.TestCase):
         self.assertFalse(getattr(resolved, "_omit_primary_from_match", False))
         self.assertEqual(prof.process_names, [])
         match_names = resolved.all_process_names()
-        self.assertIs(process_match.MAC_COMM_LIMITS, MAC_COMM_LIMITS)
+        self.assertEqual(macos_comm_aliases(full), [full[:limit] for limit in MAC_COMM_LIMITS])
         self.assertIn(full.lower(), match_names)
         for limit in MAC_COMM_LIMITS:
             self.assertIn(full[:limit].lower(), match_names)
@@ -803,13 +802,59 @@ class ProcessResolveTests(unittest.TestCase):
 
     def test_jar_name_is_not_cut_to_comm(self) -> None:
         """Имя jar сравнивается целиком: усечённый comm от него не появляется."""
+        from library.scanners.macos_bundle import macos_comm_aliases
+
         jar = "fabric-loader-0.16.9.jar"
         meta = GameMeta(slug="game", title="Game", process_name=jar)
         prof = GameProfile(process_name=jar)
         with mock.patch("launcher.process_match.IS_MACOS", True):
             resolved = runtime_match_profile(meta, prof, fresh=True)
         self.assertEqual(resolved.all_process_names(), [jar])
+        self.assertEqual(macos_comm_aliases(jar), [])
         self.assertEqual(prof.process_names, [])
+
+    def test_comm_alias_exclusions_are_shared(self) -> None:
+        """Сканер и матчинг режут comm одним списком: jar, dll и библиотеки не усекаются."""
+        from library.scanners.macos_bundle import macos_comm_aliases, macos_launch_process_names
+
+        full = "SuperLongProcessName"
+        self.assertEqual(macos_comm_aliases(full), [full[:15], full[:16]])
+        for skipped in (
+            "fabric-loader-0.16.9.jar",
+            "StardewValley.Game.dll",
+            "GamePlugin.dylib",
+            "libgame.so",
+            "game.exe",
+            "Game.app",
+            "launcher",
+            "java",
+            "dotnet",
+        ):
+            self.assertEqual(macos_comm_aliases(skipped), [], skipped)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ver = Path(tmp) / "super-long-version-name"
+            ver.mkdir()
+            (ver / "super-long-version-name.jar").write_bytes(b"PK")
+            with mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False), mock.patch(
+                "library.scanners.store_clients.has_symlink_in_path", return_value=False
+            ):
+                names = macos_launch_process_names(str(ver), "", "java")
+        self.assertIn("super-long-version-name.jar", names)
+        self.assertNotIn("super-long-versi", names)
+        self.assertNotIn("super-long-versio", names)
+
+    def test_uri_launch_message_does_not_name_os(self) -> None:
+        """Ошибка URI на неподдерживаемой ОС не называет Windows и macOS."""
+        from library.game_launch import start_game_process
+
+        meta = GameMeta(slug="game", title="Game", process_name="game", launch_uri="steam://rungameid/1")
+        with mock.patch("library.game_launch.IS_WINDOWS", False), mock.patch("library.game_launch.IS_MACOS", False):
+            ok, message = start_game_process(meta)
+        self.assertFalse(ok)
+        self.assertIn("на этой системе недоступен", message)
+        self.assertNotIn("Windows", message)
+        self.assertNotIn("macOS", message)
 
     def test_exe_profile_matches_truncated_macho_name(self) -> None:
         """Профиль .exe совпадает с comm, который psutil на macOS обрезал до 15 символов."""

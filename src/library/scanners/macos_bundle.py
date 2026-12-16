@@ -24,6 +24,7 @@ __all__ = [
     "is_macos_app_bundle",
     "MAC_COMM_LIMITS",
     "macos_bundle_executable",
+    "macos_comm_aliases",
     "macos_launch_process_names",
     "stored_name_needs_macos_resolve",
 ]
@@ -45,8 +46,12 @@ _MAC_HELPER_TOKENS = (
     "overlay", "webhelper", "dedicated", "server", "-ctl", "ffmpeg",
 )
 _MAC_RUNTIME_NAMES = {"createdump", "dotnet", "apphost"}
-# psutil на macOS отдаёт comm не длиннее одного из этих пределов. Jar и dll из cmdline не режутся.
+# psutil на macOS отдаёт comm не длиннее одного из этих пределов.
 MAC_COMM_LIMITS = (15, 16)
+# Не имя процесса в comm: установщик Windows, бандл, библиотека.
+_NOT_PROCESS_COMM_SUFFIXES = (".exe", ".app", ".bat", ".cmd", ".dylib", ".so")
+# Хвост из командной строки: psutil отдаёт его целиком, усечение было бы ложным совпадением.
+_CMDLINE_RUNTIME_SUFFIXES = (".jar", ".dll")
 
 
 def _is_macos_bundle(path: Path) -> bool:
@@ -76,6 +81,32 @@ def stored_name_needs_macos_resolve(stored: str) -> bool:
     if low.endswith((".exe", ".app", ".bat", ".cmd")):
         return True
     return _is_launcher_process_name(low)
+
+
+def macos_comm_aliases(name: str) -> List[str]:
+    """Усечения comm по MAC_COMM_LIMITS. Пусто, если это имя comm не режет.
+
+    Один список исключений для сканера бандла и для копии профиля в матчинге:
+    лаунчер, хост java/javaw/dotnet, .exe/.app/.bat/.cmd, .dylib/.so и jar/dll.
+    """
+    text = str(name or "").strip()
+    if not text or stored_name_needs_macos_resolve(text):
+        return []
+    low = text.lower()
+    if low.endswith(_NOT_PROCESS_COMM_SUFFIXES) or low.endswith(_CMDLINE_RUNTIME_SUFFIXES):
+        return []
+    found: List[str] = []
+    seen: Set[str] = set()
+    for limit in MAC_COMM_LIMITS:
+        if len(text) <= limit:
+            continue
+        short = text[:limit]
+        key = short.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(short)
+    return found
 
 
 def _read_bytes_capped(path: Path, read_len: int, *, max_size: int) -> bytes:
@@ -247,20 +278,17 @@ def _macos_bundle_process_names(bundle: Path, title_tokens: Optional[Set[str]] =
 
 
 def _append_proc_alias(names: List[str], seen: Set[str], raw_name: str) -> None:
-    """Добавляет имя процесса и усечённые варианты comm из MAC_COMM_LIMITS."""
+    """Добавляет имя процесса и те же усечения comm, что macos_comm_aliases."""
     text = str(raw_name or "").strip()
     if not text:
         return
     low = text.lower()
-    if low.endswith((".exe", ".app", ".bat", ".cmd", ".dylib", ".so")):
+    if low.endswith(_NOT_PROCESS_COMM_SUFFIXES):
         return
     if low not in seen:
         seen.add(low)
         names.append(text)
-    for limit in MAC_COMM_LIMITS:
-        if len(text) <= limit:
-            continue
-        short = text[:limit]
+    for short in macos_comm_aliases(text):
         short_low = short.lower()
         if short_low not in seen:
             seen.add(short_low)

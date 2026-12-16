@@ -158,7 +158,7 @@ class MacStatusController:
             boot_log(f"[MENU] AppKit недоступен, строка меню не создана: {exc}")
             show_fatal_box(
                 "Game Time Tracker — строка меню",
-                "AppKit не импортирован, строка меню не создана. "
+                "Строка меню не создана. "
                 "Повторный запуск не поднимет окно: слушать сигнал некому.\n\n"
                 f"{exc}",
                 once_key="menu-appkit",
@@ -287,7 +287,7 @@ def _remove_status_item(item: object) -> None:
         if isinstance(exc, ImportError):
             show_fatal_box(
                 "Game Time Tracker — строка меню",
-                "PyObjCTools не импортирован, иконка строки меню не снята.\n\n"
+                "Иконка строки меню не снята.\n\n"
                 f"{exc}",
                 once_key="menu-remove",
             )

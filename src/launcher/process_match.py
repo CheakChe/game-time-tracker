@@ -17,7 +17,7 @@ from pathlib import Path
 
 import tracker.system_probe as system_probe
 from library.scanners.fs_probe import macos_launch_process_names
-from library.scanners.macos_bundle import MAC_COMM_LIMITS, stored_name_needs_macos_resolve
+from library.scanners.macos_bundle import macos_comm_aliases, stored_name_needs_macos_resolve
 from tracker.io_utils import BoundedStatCache, has_symlink_in_path
 from tracker.models import GameProfile
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
@@ -41,22 +41,9 @@ _RESOLVE_CACHE: BoundedStatCache[_ResolveKey, tuple[float, _ResolveExtra | None]
 )
 
 
-def _comm_alias_source(name: str) -> bool:
-    """Имя, которое psutil может обрезать: не .exe/.app, не лаунчер и не jar/dll из cmdline."""
-    text = str(name or "").strip()
-    if not text or stored_name_needs_macos_resolve(text):
-        return False
-    return not text.lower().endswith((".jar", ".dll"))
-
-
 def _append_comm_aliases(extras: list[str], known: set[str], raw: str) -> None:
-    text = str(raw or "").strip()
-    if not _comm_alias_source(text):
-        return
-    for limit in MAC_COMM_LIMITS:
-        if len(text) <= limit:
-            continue
-        short = text[:limit]
+    """Дописывает усечённый comm. Полное имя уже в списке; исключения — в macos_comm_aliases."""
+    for short in macos_comm_aliases(raw):
         low = short.lower()
         if low in known:
             continue

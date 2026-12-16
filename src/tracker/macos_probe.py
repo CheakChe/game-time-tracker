@@ -457,6 +457,11 @@ def _drop_foreign_hid_api() -> None:
     _hid_run_loop = None
 
 
+def _this_thread_owns_hid() -> bool:
+    """Менеджер создан на этом потоке. Чужой run loop отсюда не читается и не закрывается."""
+    return _hid_api is not None and _hid_owner_ident == threading.get_ident()
+
+
 def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
     """Менеджер этого потока. Чужой run loop не опрашивается: сэмплы на нём не обновляются.
 
@@ -473,7 +478,7 @@ def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
     if _hid_retry_after > time.monotonic():
         return None
     ident = threading.get_ident()
-    if _hid_api is not None and _hid_owner_ident == ident:
+    if _this_thread_owns_hid():
         return _hid_api  # type: ignore[return-value]
     if _hid_api is not None:
         _drop_foreign_hid_api()
@@ -500,12 +505,10 @@ def release_gamepad_monitor() -> None:
     Unschedule с мёртвого run loop не вызывается.
     """
     global _hid_api, _hid_owner_ident, _hid_run_loop
-    ident = threading.get_ident()
     api = _hid_api
-    owner = _hid_owner_ident
     loop = _hid_run_loop
     mode = _hid_run_loop_mode
-    if api is None or owner != ident:
+    if not _this_thread_owns_hid():
         return
     _hid_api = None
     _hid_owner_ident = None
