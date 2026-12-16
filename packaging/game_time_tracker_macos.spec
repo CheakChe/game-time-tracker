@@ -29,10 +29,16 @@ def _find_icon(filename: str) -> Path | None:
     return None
 
 
+# Без этих модулей .app собирается, но связка ключей и простой клавиатуры молча не работают.
+_REQUIRED_COLLECT = frozenset({"Security", "Quartz"})
+
+
 def _safe_collect_all(pkg_name: str):
     try:
         return collect_all(pkg_name)
     except Exception:
+        if pkg_name in _REQUIRED_COLLECT:
+            raise
         return [], [], []
 
 

@@ -63,11 +63,35 @@ def should_minimize_to_tray(
     return bool(isinstance(app_settings, dict) and app_settings.get("close_to_tray", False))
 
 
+def _self_check_runtime_modules() -> Tuple[str, ...]:
+    """Модули, без которых frozen-сборка не выполняет обещание своей ОС.
+
+    На macOS `Security` и `Quartz` импортируются лениво. Если PyInstaller их
+    не положил в `.app`, связка ключей недоступна и секрет пишется открытым
+    текстом, а простой клавиатуры и мыши всегда равен нулю.
+    """
+    if IS_MACOS:
+        return ("Security", "Quartz")
+    if IS_WINDOWS:
+        return (
+            "webview",
+            "psutil",
+            "numpy",
+            "cv2",
+            "dxcam",
+            "winrt.windows.media.ocr",
+            "winrt.windows.graphics.imaging",
+            "winrt.windows.storage.streams",
+        )
+    return ()
+
+
 def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
     """
     Headless самопроверка собранного приложения (`--self-check`):
     проверяет пути APP_DIR/BUNDLE_DIR, наличие UI, локальный HTTP-сервер с CSP
-    и (на Windows) доступность ключевых runtime-зависимостей без открытия окна.
+    и, в frozen-сборке, импорт ключевых runtime-зависимостей без открытия окна.
+    На macOS это `Security` и `Quartz`.
     """
     errors: List[str] = []
     report: Dict[str, Any] = {
@@ -85,21 +109,12 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
         errors.append(f"Отсутствует UI entrypoint: {UI_DIR / 'js' / 'app.js'}")
 
     should_check_deps = (
-        (IS_FROZEN and IS_WINDOWS)
+        (IS_FROZEN and (IS_WINDOWS or IS_MACOS))
         if check_runtime_deps is None
         else bool(check_runtime_deps)
     )
     if should_check_deps:
-        required_modules = (
-            "webview",
-            "psutil",
-            "numpy",
-            "cv2",
-            "dxcam",
-            "winrt.windows.media.ocr",
-            "winrt.windows.graphics.imaging",
-            "winrt.windows.storage.streams",
-        )
+        required_modules = _self_check_runtime_modules()
         for mod_name in required_modules:
             try:
                 importlib.import_module(mod_name)

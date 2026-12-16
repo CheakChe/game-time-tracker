@@ -151,7 +151,7 @@
 
 * **Иконка и консоль:** для `pywebview` на Windows использовать `.ico`; при `sys.stdout is None` / `sys.stderr is None` (`pythonw.exe`) перенаправлять вывод в `logs/launcher_boot.log`.
 
-* **Портативный frozen-режим (`PyInstaller --onedir`):** строго разделять `APP_DIR` (`BASE_DIR`, каталог `.exe` — только пользовательские данные `games/`, `logs/`, `app_config.json`) и `BUNDLE_DIR` (`sys._MEIPASS`, `_internal/` — read-only `src/ui/` и встроенные `app_icon.*`); не писать файлы внутрь `BUNDLE_DIR`; кэш Edge WebView2 (`storage_path`) выносить в `%LOCALAPPDATA%\GameTimeTracker\WebView2`; поддерживать флаг `--self-check` для headless smoke-проверки собранного `.exe` в CI; версию синхронизировать между `pyproject.toml` и `src/launcher/runtime.py:APP_VERSION`.
+* **Портативный frozen-режим (`PyInstaller --onedir`):** строго разделять `APP_DIR` (`BASE_DIR`, каталог `.exe` — только пользовательские данные `games/`, `logs/`, `app_config.json`) и `BUNDLE_DIR` (`sys._MEIPASS`, `_internal/` — read-only `src/ui/` и встроенные `app_icon.*`); не писать файлы внутрь `BUNDLE_DIR`; кэш Edge WebView2 (`storage_path`) выносить в `%LOCALAPPDATA%\GameTimeTracker\WebView2`; поддерживать флаг `--self-check` для headless smoke-проверки собранного `.exe` в CI и собранного `.app` на macOS (импорт `Security` и `Quartz`: без них связка ключей пишет секрет открытым текстом, а простой клавиатуры и мыши всегда равен нулю); версию синхронизировать между `pyproject.toml` и `src/launcher/runtime.py:APP_VERSION`.
 
 ### 3.4. Фронтенд и UX (`src/ui/index.html`, `src/ui/css/*.css`, `src/ui/js/*.js`)
 

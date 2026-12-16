@@ -14,6 +14,7 @@ from unittest import mock
 
 from launcher.launched_time import advance_auto_stop, run_launched_time_loop
 from library.models import GameMeta
+from tests.helpers import BASE_DIR
 from tracker.models import GameProfile
 from tracker.platform_gate import platform_capabilities
 from tracker.state import GameState
@@ -1431,6 +1432,71 @@ class ClipboardCopyTests(unittest.TestCase):
             self.assertTrue(api_helpers.copy_text_to_clipboard(None))
         win.assert_called_once_with("")
         run.assert_not_called()
+
+
+class MacosFrozenRuntimeTests(unittest.TestCase):
+    def test_pyproject_declares_security_and_quartz_for_darwin(self) -> None:
+        """Связка ключей и простой клавиатуры не должны зависеть от транзитивных зависимостей pywebview."""
+        text = (BASE_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        for name in ("pyobjc-framework-Security", "pyobjc-framework-Quartz"):
+            matched = [line.strip() for line in text.splitlines() if name in line]
+            self.assertEqual(matched, [f'"{name}>=9.0,<14; sys_platform == \'darwin\'",'])
+        spec = (BASE_DIR / "packaging" / "game_time_tracker_macos.spec").read_text(encoding="utf-8")
+        self.assertIn('_REQUIRED_COLLECT = frozenset({"Security", "Quartz"})', spec)
+        self.assertIn("if pkg_name in _REQUIRED_COLLECT:", spec)
+
+    def test_frozen_macos_self_check_fails_without_security_or_quartz(self) -> None:
+        """Битый .app без Security или Quartz не проходит --self-check."""
+        import importlib
+        import io
+        import types
+
+        main_mod = importlib.import_module("launcher.main")
+        real_import = importlib.import_module
+        missing: set[str] = set()
+
+        def _import(name: str, *args, **kwargs):
+            if name in missing:
+                raise ImportError(name)
+            if name in {"Security", "Quartz"}:
+                return types.ModuleType(name)
+            return real_import(name, *args, **kwargs)
+
+        def _run() -> tuple[int, str]:
+            buf = io.StringIO()
+            with (
+                mock.patch.object(main_mod, "IS_FROZEN", True),
+                mock.patch.object(main_mod, "IS_MACOS", True),
+                mock.patch.object(main_mod, "IS_WINDOWS", False),
+                mock.patch.object(main_mod.importlib, "import_module", side_effect=_import),
+                mock.patch("sys.stdout", buf),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                return main_mod.run_self_check(), buf.getvalue()
+
+        for missing_name in ("Security", "Quartz"):
+            missing = {missing_name}
+            code, payload = _run()
+            self.assertEqual(code, 1)
+            self.assertIn(missing_name, payload)
+
+        missing = set()
+        code, payload = _run()
+        self.assertEqual(code, 0)
+        self.assertNotIn("Security", payload)
+        self.assertNotIn("Quartz", payload)
+
+    def test_frozen_windows_self_check_does_not_require_pyobjc(self) -> None:
+        """Windows-сборка по-прежнему проверяет DXGI и OCR, а не модули macOS."""
+        import importlib
+
+        main_mod = importlib.import_module("launcher.main")
+        with mock.patch.object(main_mod, "IS_MACOS", False), mock.patch.object(main_mod, "IS_WINDOWS", True):
+            modules = main_mod._self_check_runtime_modules()
+        self.assertIn("dxcam", modules)
+        self.assertIn("winrt.windows.media.ocr", modules)
+        self.assertNotIn("Security", modules)
+        self.assertNotIn("Quartz", modules)
 
 
 if __name__ == "__main__":
