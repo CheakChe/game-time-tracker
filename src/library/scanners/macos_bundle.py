@@ -48,8 +48,9 @@ _MAC_HELPER_TOKENS = (
 _MAC_RUNTIME_NAMES = {"createdump", "dotnet", "apphost"}
 # psutil на macOS отдаёт comm не длиннее одного из этих пределов.
 MAC_COMM_LIMITS = (15, 16)
-# Не имя процесса в comm: установщик Windows, бандл, библиотека.
-_NOT_PROCESS_COMM_SUFFIXES = (".exe", ".app", ".bat", ".cmd", ".dylib", ".so")
+# Не имя процесса в comm: установщик Windows и бандл, затем библиотека.
+_LAUNCH_NAME_SUFFIXES = (".exe", ".app", ".bat", ".cmd")
+_NOT_PROCESS_COMM_SUFFIXES = _LAUNCH_NAME_SUFFIXES + (".dylib", ".so")
 # Хвост из командной строки: psutil отдаёт его целиком, усечение было бы ложным совпадением.
 _CMDLINE_RUNTIME_SUFFIXES = (".jar", ".dll")
 
@@ -78,7 +79,7 @@ def stored_name_needs_macos_resolve(stored: str) -> bool:
     low = str(stored or "").strip().lower()
     if not low:
         return True
-    if low.endswith((".exe", ".app", ".bat", ".cmd")):
+    if low.endswith(_LAUNCH_NAME_SUFFIXES):
         return True
     return _is_launcher_process_name(low)
 

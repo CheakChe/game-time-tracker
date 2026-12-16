@@ -776,6 +776,33 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertNotIn("реестр", written["error"])
             self.assertIn("автозапуск системы", written["error"])
 
+    def test_windows_autostart_errors_do_not_name_the_registry(self) -> None:
+        """Сбой записи и удаления в реестре говорит «автозапуск системы», как LaunchAgent."""
+        from launcher.autostart import set_autostart_enabled
+
+        class _Reg:
+            HKEY_CURRENT_USER = 1
+            KEY_SET_VALUE = 2
+            REG_SZ = 1
+
+            def CreateKeyEx(self, *_args):
+                raise OSError("denied")
+
+            def OpenKey(self, *_args):
+                raise OSError("denied")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "GameTimeTracker.exe"
+            exe.write_bytes(b"")
+            written = set_autostart_enabled(True, winreg_mod=_Reg(), frozen=True, executable=exe, app_dir=root)
+            removed = set_autostart_enabled(False, winreg_mod=_Reg(), frozen=True, executable=exe, app_dir=root)
+        for result in (written, removed):
+            self.assertFalse(result["ok"])
+            self.assertNotIn("реестр", result["error"])
+            self.assertNotIn("Windows", result["error"])
+            self.assertIn("автозапуск системы", result["error"])
+
     def test_status_menu_labels_and_dispatch(self) -> None:
         from launcher.macos_status import MacStatusController, build_status_menu_labels
 
@@ -1823,22 +1850,38 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         with (
             mock.patch.dict(sys.modules, {"AppKit": None, "Foundation": None}),
             mock.patch("launcher.runtime.show_fatal_box") as fatal,
+            mock.patch("launcher.runtime.boot_log") as logged,
         ):
             self.assertFalse(raise_own_macos_windows(lambda _msg: None))
             self.assertFalse(post_show_window_notification("GameTimeTracker_ShowWindow", lambda _msg: None))
         self.assertEqual(fatal.call_count, 2)
         self.assertIn("не развёрнуто", fatal.call_args_list[0].args[1])
         self.assertIn("не поднято", fatal.call_args_list[1].args[1])
+        logged_text = " ".join(str(call.args[0]) for call in logged.call_args_list)
+        self.assertIn("AppKit", logged_text)
+        self.assertIn("Foundation", logged_text)
+        for call in fatal.call_args_list:
+            text = call.args[1]
+            self.assertNotIn("AppKit", text)
+            self.assertNotIn("Foundation", text)
+            self.assertNotIn("ImportError", text)
 
     def test_gamepad_import_hook_tells_the_user_about_afk(self) -> None:
         from launcher.macos_presence import _report_gamepad_import_failure
 
-        with mock.patch("launcher.macos_presence.show_fatal_box") as fatal:
+        with (
+            mock.patch("launcher.macos_presence.show_fatal_box") as fatal,
+            mock.patch("launcher.macos_presence.boot_log") as logged,
+        ):
             _report_gamepad_import_failure(ImportError("objc"))
         fatal.assert_called_once()
-        self.assertIn("AFK", fatal.call_args.args[1])
-        self.assertNotIn("PyObjC", fatal.call_args.args[1])
+        text = fatal.call_args.args[1]
+        self.assertIn("AFK", text)
+        self.assertNotIn("PyObjC", text)
+        self.assertNotIn("objc", text)
+        self.assertNotIn("ImportError", text)
         self.assertEqual(fatal.call_args.kwargs["once_key"], "gamepad-import")
+        self.assertIn("objc", logged.call_args.args[0])
 
 
 if __name__ == "__main__":

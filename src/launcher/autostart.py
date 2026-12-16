@@ -190,7 +190,7 @@ def set_autostart_enabled(
                 "supported": True,
                 "enabled": False,
                 "command": "",
-                "error": f"Не удалось записать автозапуск в реестр Windows: {exc}",
+                "error": f"Не удалось записать автозапуск системы: {exc}",
             }
 
     try:
@@ -208,7 +208,7 @@ def set_autostart_enabled(
             "supported": True,
             "enabled": True,
             "command": "",
-            "error": f"Не удалось удалить автозапуск из реестра Windows: {exc}",
+            "error": f"Не удалось удалить автозапуск системы: {exc}",
         }
 
     return {

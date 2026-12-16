@@ -826,6 +826,8 @@ class ProcessResolveTests(unittest.TestCase):
             "libgame.so",
             "game.exe",
             "Game.app",
+            "launch-script.bat",
+            "launch-script.cmd",
             "launcher",
             "java",
             "dotnet",

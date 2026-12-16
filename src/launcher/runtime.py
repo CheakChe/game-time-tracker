@@ -805,10 +805,14 @@ def send_win32_wm_close(pids: set[int]) -> int:
 
 
 def _report_window_import_failure(detail: str, exc: BaseException) -> None:
-    """Диалог, если подъём уже запущенного окна погас из-за ImportError."""
+    """Диалог, если подъём уже запущенного окна погас из-за ImportError.
+
+    Имя модуля остаётся в boot-логе. В диалоге его нет.
+    """
+    boot_log(f"[WINDOW] {detail} {type(exc).__name__}: {exc}")
     show_fatal_box(
         "Game Time Tracker — окно",
-        f"{detail}\n\n{type(exc).__name__}: {exc}",
+        f"{detail}\n\nЛог: {BOOT_LOG_PATH}",
         once_key=detail,
     )
 
