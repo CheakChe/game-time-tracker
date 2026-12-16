@@ -30,7 +30,6 @@ __all__ = [
     "SUPPORTS_KEYCHAIN",
     "platform_capabilities",
     "import_windows_module",
-    "feature_unavailable_message",
 ]
 
 IS_WINDOWS: bool = sys.platform == "win32"
@@ -89,10 +88,3 @@ def import_windows_module(module_name: str) -> Optional[ModuleType]:
         return importlib.import_module(module_name)
     except (ImportError, OSError, AttributeError):
         return None
-
-
-def feature_unavailable_message(feature: str) -> str:
-    """Короткое сообщение, если Windows-only подсистему вызвали на другой ОС."""
-    if IS_MACOS:
-        return f"{feature} нужен Windows и на macOS не запускается."
-    return f"{feature} доступен только в Windows."
