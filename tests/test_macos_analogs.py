@@ -153,15 +153,21 @@ class MacosPresenceTests(unittest.TestCase):
 
     def test_hid_manager_open_failure_releases_scheduled_manager(self) -> None:
         """Ошибка IOHIDManagerOpen после Schedule снимает менеджер и не пишет глобальное состояние."""
+        import inspect
+
         import launcher.macos_presence as presence
 
+        self.assertIn(
+            "IOHIDManagerUnscheduleFromRunLoop.restype = None",
+            inspect.getsource(presence._load_hid_api),
+        )
         saved = (presence._hid_owner_ident, presence._hid_run_loop)
         iokit = mock.Mock()
         cf = mock.Mock()
         cf.CFRunLoopGetCurrent.return_value = 42
         iokit.IOHIDManagerOpen.return_value = -1
         try:
-            with self.assertRaises(OSError):
+            with self.assertRaises(presence._HidOpenRetry):
                 presence._schedule_and_open_hid_manager(iokit, cf, 99, 7)
             iokit.IOHIDManagerUnscheduleFromRunLoop.assert_called_once_with(99, 42, 7)
             cf.CFRelease.assert_called_once_with(99)
@@ -169,6 +175,140 @@ class MacosPresenceTests(unittest.TestCase):
             self.assertEqual((presence._hid_owner_ident, presence._hid_run_loop), saved)
         finally:
             presence._hid_owner_ident, presence._hid_run_loop = saved
+
+    def test_hid_manager_missing_run_loop_releases_manager(self) -> None:
+        """Нулевой CFRunLoopGetCurrent освобождает менеджер до Schedule."""
+        import launcher.macos_presence as presence
+
+        saved = (presence._hid_owner_ident, presence._hid_run_loop)
+        iokit = mock.Mock()
+        cf = mock.Mock()
+        cf.CFRunLoopGetCurrent.return_value = 0
+        try:
+            with self.assertRaises(OSError) as ctx:
+                presence._schedule_and_open_hid_manager(iokit, cf, 99, 7)
+            self.assertNotIsInstance(ctx.exception, presence._HidOpenRetry)
+            iokit.IOHIDManagerScheduleWithRunLoop.assert_not_called()
+            iokit.IOHIDManagerUnscheduleFromRunLoop.assert_not_called()
+            cf.CFRelease.assert_called_once_with(99)
+            self.assertEqual((presence._hid_owner_ident, presence._hid_run_loop), saved)
+        finally:
+            presence._hid_owner_ident, presence._hid_run_loop = saved
+
+    def test_hid_manager_missing_run_loop_mode_releases_manager(self) -> None:
+        """Пустой kCFRunLoopDefaultMode освобождает менеджер до Open."""
+        import launcher.macos_presence as presence
+
+        iokit = mock.Mock()
+        cf = mock.Mock()
+        ctypes_mod = mock.Mock()
+        mode_ref = mock.Mock()
+        mode_ref.value = 0
+        ctypes_mod.c_void_p.in_dll.return_value = mode_ref
+        with self.assertRaises(OSError) as ctx:
+            presence._configure_hid_manager(iokit, cf, ctypes_mod, mock.Mock(), mock.Mock(), mock.Mock(), 99)
+        self.assertNotIsInstance(ctx.exception, presence._HidOpenRetry)
+        cf.CFRelease.assert_called_once_with(99)
+        iokit.IOHIDManagerUnscheduleFromRunLoop.assert_not_called()
+        mode_ref.value = 7
+        cf.CFRelease.reset_mock()
+        self.assertEqual(
+            presence._configure_hid_manager(iokit, cf, ctypes_mod, mock.Mock(), mock.Mock(), mock.Mock(), 99),
+            7,
+        )
+        cf.CFRelease.assert_not_called()
+
+    def test_hid_open_failure_retries_after_pause(self) -> None:
+        """Сбой IOHIDManagerOpen не отключает геймпад навсегда: после паузы менеджер создаётся снова."""
+        import launcher.macos_presence as presence
+
+        saved = (
+            presence._hid_api,
+            presence._hid_unavailable,
+            presence._hid_owner_ident,
+            presence._hid_run_loop,
+            presence._hid_retry_after,
+            presence._gamepad_error_logged,
+            presence._gamepad_open_retry_logged,
+        )
+        presence._hid_api = None
+        presence._hid_unavailable = False
+        presence._hid_owner_ident = None
+        presence._hid_run_loop = None
+        presence._hid_retry_after = 0.0
+        presence._gamepad_error_logged = False
+        presence._gamepad_open_retry_logged = False
+        clock = {"t": 100.0}
+        new_api = (mock.Mock(), mock.Mock(), 2, object())
+
+        def _load() -> object:
+            if clock["t"] < 100.0 + presence._HID_OPEN_RETRY_SEC:
+                raise presence._HidOpenRetry("IOHIDManagerOpen")
+            return new_api
+
+        try:
+            with mock.patch.object(presence, "boot_log") as log, mock.patch.object(
+                presence, "_load_hid_api", side_effect=_load
+            ) as load, mock.patch.object(
+                presence.time, "monotonic", side_effect=lambda: clock["t"]
+            ):
+                self.assertIsNone(presence._hid_api_or_none())
+                self.assertFalse(presence._hid_unavailable)
+                self.assertIsNone(presence._hid_api)
+                self.assertIsNone(presence._hid_api_or_none())
+                self.assertEqual(load.call_count, 1)
+                clock["t"] = 100.0 + presence._HID_OPEN_RETRY_SEC
+                self.assertIs(presence._hid_api_or_none(), new_api)
+                self.assertEqual(load.call_count, 2)
+                self.assertFalse(presence._hid_unavailable)
+                self.assertEqual(presence._hid_retry_after, 0.0)
+            self.assertEqual(log.call_count, 1)
+        finally:
+            (
+                presence._hid_api,
+                presence._hid_unavailable,
+                presence._hid_owner_ident,
+                presence._hid_run_loop,
+                presence._hid_retry_after,
+                presence._gamepad_error_logged,
+                presence._gamepad_open_retry_logged,
+            ) = saved
+
+    def test_hid_framework_load_failure_disables_gamepad(self) -> None:
+        """ImportError и OSError загрузки библиотеки отключают геймпад до конца процесса."""
+        import launcher.macos_presence as presence
+
+        saved = (
+            presence._hid_api,
+            presence._hid_unavailable,
+            presence._hid_retry_after,
+            presence._gamepad_error_logged,
+            presence._gamepad_open_retry_logged,
+        )
+        try:
+            for exc in (ImportError("objc"), OSError("dlopen")):
+                with self.subTest(exc=type(exc).__name__):
+                    presence._hid_api = None
+                    presence._hid_unavailable = False
+                    presence._hid_retry_after = 0.0
+                    presence._gamepad_error_logged = False
+                    presence._gamepad_open_retry_logged = False
+                    with mock.patch.object(presence, "boot_log"), mock.patch.object(
+                        presence, "_load_hid_api", side_effect=exc
+                    ) as load:
+                        self.assertIsNone(presence._hid_api_or_none())
+                        self.assertTrue(presence._hid_unavailable)
+                        self.assertEqual(presence._hid_retry_after, 0.0)
+                        self.assertIsNone(presence._hid_api_or_none())
+                    self.assertEqual(load.call_count, 1)
+        finally:
+            (
+                presence._hid_api,
+                presence._hid_unavailable,
+                presence._hid_retry_after,
+                presence._gamepad_error_logged,
+                presence._gamepad_open_retry_logged,
+            ) = saved
 
     def test_hid_manager_follows_the_tracking_thread(self) -> None:
         """Второй запуск трекинга — новый поток. Менеджер мёртвого run loop не опрашивается."""
@@ -184,8 +324,11 @@ class MacosPresenceTests(unittest.TestCase):
             presence._hid_owner_ident,
             presence._hid_run_loop,
             presence._hid_run_loop_mode,
+            presence._hid_retry_after,
+            presence._gamepad_open_retry_logged,
         )
         presence._hid_unavailable = False
+        presence._hid_retry_after = 0.0
         presence._hid_run_loop_mode = 7
         stale_iokit = mock.Mock()
         stale_cf = mock.Mock()
@@ -226,6 +369,8 @@ class MacosPresenceTests(unittest.TestCase):
                 presence._hid_owner_ident,
                 presence._hid_run_loop,
                 presence._hid_run_loop_mode,
+                presence._hid_retry_after,
+                presence._gamepad_open_retry_logged,
             ) = saved
 
     def test_java_front_uses_only_that_process_jar(self) -> None:

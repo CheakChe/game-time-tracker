@@ -58,11 +58,19 @@ _HID_TRIGGER_USAGE = {0x32: 0, 0x35: 1}
 _HID_HAT_USAGE = 0x39
 _HID_INPUT_TYPES = frozenset({1, 2, 3})
 _HidControl = Tuple[int, int, int, int, int]
+class _HidOpenRetry(OSError):
+    """IOHIDManagerOpen не открылся. Менеджер уже освобождён, повтор после паузы."""
+
+
 _hid_api: Optional[object] = None
 _hid_unavailable = False
 _hid_run_loop_mode: Optional[int] = None
 _hid_owner_ident: Optional[int] = None
 _hid_run_loop: Optional[int] = None
+# Тик опроса бывает 0.2 с. Повтор Open чаще этой паузы только нагружает IOKit.
+_HID_OPEN_RETRY_SEC = 5.0
+_hid_retry_after = 0.0
+_gamepad_open_retry_logged = False
 # CFRunLoopRunResult.kCFRunLoopRunHandledSource — источник обработан, можно забрать ещё один.
 _HID_RUN_LOOP_HANDLED_SOURCE = 4
 _HID_RUN_LOOP_PUMP_ROUNDS = 8
@@ -248,6 +256,15 @@ def _pump_hid_run_loop(cf: Any, mode: Optional[int] = None) -> None:
             return
 
 
+def _release_hid_manager(cf: Any, manager: int) -> None:
+    """Освобождает менеджер, который ещё не открыт и не стоит на run loop."""
+    try:
+        if manager:
+            cf.CFRelease(manager)
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass
+
+
 def _release_unopened_hid_manager(iokit: Any, cf: Any, manager: int, run_loop: int, mode: int) -> None:
     """Снимает менеджер, который уже на run loop, но IOHIDManagerOpen не удался.
 
@@ -257,29 +274,54 @@ def _release_unopened_hid_manager(iokit: Any, cf: Any, manager: int, run_loop: i
         iokit.IOHIDManagerUnscheduleFromRunLoop(manager, run_loop, mode)
     except (OSError, AttributeError, TypeError, ValueError):
         pass
-    try:
-        cf.CFRelease(manager)
-    except (OSError, AttributeError, TypeError, ValueError):
-        pass
+    _release_hid_manager(cf, manager)
 
 
 def _schedule_and_open_hid_manager(iokit: Any, cf: Any, manager: int, mode: int) -> None:
     """Schedule, затем Open. Без расписания IOHIDManagerCopyDevices остаётся пустым.
 
-    Ошибка Open снимает менеджер с run loop и освобождает его. Глобальное состояние
-    при этом не записывается: следующий тик создаст менеджер заново.
+    Ошибка Open снимает менеджер с run loop и освобождает его. Флаг недоступности
+    не ставится: вызывающий повторит создание после паузы. Нулевой run loop
+    освобождает менеджер до Schedule.
     """
     global _hid_owner_ident, _hid_run_loop
     run_loop = cf.CFRunLoopGetCurrent()
     if not run_loop:
+        _release_hid_manager(cf, manager)
         raise OSError("CFRunLoopGetCurrent")
     iokit.IOHIDManagerScheduleWithRunLoop(manager, run_loop, mode)
     if int(iokit.IOHIDManagerOpen(manager, 0)) != 0:
         _release_unopened_hid_manager(iokit, cf, manager, int(run_loop), mode)
-        raise OSError("IOHIDManagerOpen")
+        raise _HidOpenRetry("IOHIDManagerOpen")
     _hid_run_loop = int(run_loop)
     _hid_owner_ident = threading.get_ident()
     _pump_hid_run_loop(cf, mode)
+
+
+def _configure_hid_manager(
+    iokit: Any,
+    cf: Any,
+    ctypes: Any,
+    objc: Any,
+    array_type: Any,
+    dict_type: Any,
+    manager: int,
+) -> int:
+    """Фильтр устройств и режим run loop. До Open сбой освобождает менеджер."""
+    try:
+        matches = array_type.arrayWithArray_([
+            dict_type.dictionaryWithDictionary_({"DeviceUsagePage": _HID_PAGE_DESKTOP, "DeviceUsage": usage})
+            for usage in _HID_DESKTOP_USAGES
+        ])
+        iokit.IOHIDManagerSetDeviceMatchingMultiple(manager, objc.pyobjc_id(matches))
+        mode_ref = ctypes.c_void_p.in_dll(cf, "kCFRunLoopDefaultMode")
+        mode = int(mode_ref.value or 0)
+        if not mode:
+            raise OSError("kCFRunLoopDefaultMode")
+        return mode
+    except Exception:
+        _release_hid_manager(cf, manager)
+        raise
 
 
 def _load_hid_api() -> object:
@@ -299,7 +341,8 @@ def _load_hid_api() -> object:
     iokit.IOHIDManagerOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     iokit.IOHIDManagerScheduleWithRunLoop.restype = None
     iokit.IOHIDManagerScheduleWithRunLoop.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    iokit.IOHIDManagerUnscheduleFromRunLoop.restype = ctypes.c_int32
+    # void, не IOReturn: restype=c_int32 читает мусор из регистра возврата.
+    iokit.IOHIDManagerUnscheduleFromRunLoop.restype = None
     iokit.IOHIDManagerUnscheduleFromRunLoop.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     iokit.IOHIDManagerClose.restype = ctypes.c_int32
     iokit.IOHIDManagerClose.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
@@ -341,16 +384,8 @@ def _load_hid_api() -> object:
     manager = iokit.IOHIDManagerCreate(None, 0)
     if not manager:
         raise OSError("IOHIDManagerCreate")
-    matches = NSArray.arrayWithArray_([
-        NSDictionary.dictionaryWithDictionary_({"DeviceUsagePage": _HID_PAGE_DESKTOP, "DeviceUsage": usage})
-        for usage in _HID_DESKTOP_USAGES
-    ])
-    iokit.IOHIDManagerSetDeviceMatchingMultiple(manager, objc.pyobjc_id(matches))
+    mode = _configure_hid_manager(iokit, cf, ctypes, objc, NSArray, NSDictionary, manager)
     global _hid_run_loop_mode
-    mode_ref = ctypes.c_void_p.in_dll(cf, "kCFRunLoopDefaultMode")
-    mode = int(mode_ref.value or 0)
-    if not mode:
-        raise OSError("kCFRunLoopDefaultMode")
     _hid_run_loop_mode = mode
     _schedule_and_open_hid_manager(iokit, cf, manager, mode)
     return iokit, cf, manager, ctypes
@@ -365,9 +400,17 @@ def _drop_foreign_hid_api() -> None:
 
 
 def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
-    """Менеджер этого потока. Чужой run loop не опрашивается: сэмплы на нём не обновляются."""
-    global _hid_api, _hid_unavailable, _gamepad_error_logged, _hid_owner_ident
+    """Менеджер этого потока. Чужой run loop не опрашивается: сэмплы на нём не обновляются.
+
+    ImportError и OSError загрузки IOKit или CoreFoundation отключают опрос до конца
+    процесса. Сбой IOHIDManagerOpen менеджер уже освободил: флаг недоступности не
+    ставится, следующая попытка — после паузы.
+    """
+    global _hid_api, _hid_unavailable, _gamepad_error_logged, _gamepad_open_retry_logged
+    global _hid_owner_ident, _hid_retry_after
     if _hid_unavailable:
+        return None
+    if _hid_retry_after > time.monotonic():
         return None
     ident = threading.get_ident()
     if _hid_api is not None and _hid_owner_ident == ident:
@@ -376,12 +419,19 @@ def _hid_api_or_none() -> Optional[Tuple[object, object, int, object]]:
         _drop_foreign_hid_api()
     try:
         _hid_api = _load_hid_api()
+    except _HidOpenRetry:
+        _hid_retry_after = time.monotonic() + _HID_OPEN_RETRY_SEC
+        if not _gamepad_open_retry_logged:
+            _gamepad_open_retry_logged = True
+            boot_log("[PRESENCE] IOHIDManagerOpen не открылся, повтор после паузы")
+        return None
     except Exception as exc:
         _hid_unavailable = True
         if not _gamepad_error_logged:
             _gamepad_error_logged = True
             boot_log(f"[PRESENCE] Геймпад macOS недоступен, простой считается по клавиатуре и мыши: {type(exc).__name__}")
         return None
+    _hid_retry_after = 0.0
     _hid_owner_ident = ident
     return _hid_api  # type: ignore[return-value]
 
