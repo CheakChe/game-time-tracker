@@ -23,3 +23,5 @@ python packaging/build_macos_dmg.py --version v1.1.0
 - `dist/GameTimeTracker.app`
 
 Повторный запуск перезаписывает образ с тем же именем. Приложение не подписывается сертификатом Apple Developer и не нотаризуется. Первый запуск скачанного файла: правый клик по приложению, затем «Открыть». Данные этой сборки пишутся в `~/Library/Application Support/GameTimeTracker`, не внутрь `.app`.
+
+Локальный образ берёт архитектуру той машины, на которой запущен скрипт. Релизная джоба `build-macos` идёт на `macos-15-intel` и публикует x86_64: на Apple Silicon он работает через Rosetta. OpenCV в macOS-сборку не входит — захват кадра и OCR есть только на Windows.

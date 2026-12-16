@@ -133,7 +133,9 @@ jobs:
 
   build-macos:
     name: Build macOS DMG
-    runs-on: macos-latest
+    # macos-latest — arm64. С ноября 2026 GitHub часто не выдаёт такую машину
+    # («not acquired»), как и в ci.yml. Образ выходит x86_64.
+    runs-on: macos-15-intel
     needs: [verify, verify-macos]
     steps:
       - name: Checkout repository

@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller-спецификация macOS .app (Cocoa / pywebview, без WinRT и DXGI).
+PyInstaller-спецификация macOS .app (Cocoa / pywebview, без WinRT, DXGI и OpenCV).
 
 Запуск:
     python packaging/build_macos_dmg.py
@@ -64,7 +64,6 @@ if (ROOT / "master_prompt.md").is_file():
 
 for pkg in (
     "webview",
-    "cv2",
     "numpy",
     "PIL",
     "psutil",
@@ -87,6 +86,7 @@ for local_pkg in ("tracker", "library", "launcher"):
 hiddenimports = list(dict.fromkeys(hiddenimports))
 
 excludes = [
+    "cv2",
     "IPython",
     "PyQt5",
     "PyQt6",

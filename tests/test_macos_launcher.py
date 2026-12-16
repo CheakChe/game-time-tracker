@@ -1481,6 +1481,17 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         self.assertIn('_REQUIRED_COLLECT = frozenset({"Security", "Quartz"})', spec)
         self.assertIn("if pkg_name in _REQUIRED_COLLECT:", spec)
 
+    def test_opencv_is_windows_only_and_excluded_from_dmg(self) -> None:
+        """На macOS нет захвата кадра: OpenCV не ставится и не пакуется в .app."""
+        text = (BASE_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        matched = [line.strip() for line in text.splitlines() if "opencv-python" in line]
+        self.assertEqual(matched, ['"opencv-python>=4.10,<6; sys_platform == \'win32\'",'])
+        spec = (BASE_DIR / "packaging" / "game_time_tracker_macos.spec").read_text(encoding="utf-8")
+        collect = spec.split("for pkg in (", 1)[1].split("):", 1)[0]
+        self.assertNotIn("cv2", collect)
+        excludes = spec.split("excludes = [", 1)[1].split("]", 1)[0]
+        self.assertIn('"cv2"', excludes)
+
     def test_frozen_macos_self_check_fails_without_security_or_quartz(self) -> None:
         """Битый .app без Security или Quartz не проходит --self-check."""
         import importlib
