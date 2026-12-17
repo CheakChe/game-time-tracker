@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import List, Optional
 
@@ -13,7 +12,7 @@ from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from ..models import ScannedGame
 from ..network import INTEGRATION_HEALTH
-from .base import _first_existing_file, _safe_dir, _safe_file
+from .base import _env_dir, _first_existing_file, _safe_dir, _safe_file
 from .fs_probe import macos_bundle_executable, macos_launch_process_names
 
 __all__ = [
@@ -25,7 +24,7 @@ __all__ = [
 def _minecraft_data_dirs() -> List[Path]:
     candidates: List[Path] = []
     if IS_WINDOWS:
-        appdata = os.environ.get("APPDATA", "")
+        appdata = _env_dir("APPDATA")
         if appdata:
             candidates.append(Path(appdata) / ".minecraft")
     elif IS_MACOS:
@@ -44,9 +43,9 @@ def _minecraft_launcher_executable() -> str:
                 return found
         return ""
     if IS_WINDOWS:
-        local = os.environ.get("LOCALAPPDATA", "")
-        prog_x86 = os.environ.get("ProgramFiles(x86)", "")
-        prog = os.environ.get("PROGRAMFILES", "")
+        local = _env_dir("LOCALAPPDATA")
+        prog_x86 = _env_dir("ProgramFiles(x86)")
+        prog = _env_dir("PROGRAMFILES")
         candidates: List[Path] = []
         if local:
             candidates.append(Path(local) / "Programs" / "minecraft-launcher" / "MinecraftLauncher.exe")

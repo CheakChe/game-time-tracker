@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 import urllib.request
@@ -688,6 +689,21 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         else:
             # На Windows Path('/Applications/...').resolve() получает букву текущего диска.
             self.assertEqual(mac_paths["app_dir"], mac_exe.resolve().parent)
+
+    def test_gtt_app_dir_rejects_unc(self):
+        """GTT_APP_DIR с UNC не становится папкой данных .app. Обычный путь остаётся."""
+        import launcher.runtime as l_rt
+
+        mac_exe = Path("/Applications/GameTimeTracker.app/Contents/MacOS/GameTimeTracker")
+        fallback = Path.home() / "Library" / "Application Support" / "GameTimeTracker"
+        with mock.patch.object(l_rt, "IS_MACOS", True), mock.patch.dict(
+            os.environ, {"GTT_APP_DIR": r"\\evil\share"}, clear=False
+        ):
+            self.assertEqual(l_rt._frozen_user_data_dir(mac_exe), fallback)
+        with mock.patch.object(l_rt, "IS_MACOS", True), mock.patch.dict(
+            os.environ, {"GTT_APP_DIR": "/tmp/gtt-data"}, clear=False
+        ):
+            self.assertEqual(l_rt._frozen_user_data_dir(mac_exe), Path("/tmp/gtt-data"))
 
     def test_bundle_icon_symlink_inside_app_is_served(self):
         """PyInstaller: симлинк Frameworks/app_icon.png → Resources отдаётся, ссылка наружу — нет."""

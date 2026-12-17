@@ -45,6 +45,30 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertTrue(_is_real_state("FOCUSED", "horizon-launcher", {}, {}, {}))
         self.assertTrue(_is_real_state("GAMEPLAY", "horizon-launcher", {}, {}, {}))
 
+    def test_launched_tracker_keeps_profile_checkpoint_interval(self) -> None:
+        """Копия для учёта запуска не подменяет checkpoint_interval_sec и не пишет профиль."""
+        import launcher.launched_time as launched_time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host = mock.Mock()
+            host.debug_enabled = False
+            host._lib.game_dir.return_value = root
+            prof = GameProfile(
+                process_name="Game",
+                checkpoint_interval_sec=90.0,
+                jsonl_log_file=str(root / "session.jsonl"),
+                ocr_enabled=False,
+            )
+            platform = launched_time._LaunchedTimePlatform(host)
+            tracker = platform.create_tracker("game", prof)
+            try:
+                self.assertEqual(tracker.profile.checkpoint_interval_sec, 90.0)
+                self.assertEqual(tracker.profile.window_title_filter, "")
+            finally:
+                tracker.finalize()
+            self.assertEqual(prof.checkpoint_interval_sec, 90.0)
+
     def test_gamepad_holds_gameplay_until_idle_timeout(self) -> None:
         """Игра с контроллера не становится AFK, пока стик или кнопка живы короче idle_timeout."""
         import tracker.macos_probe as presence

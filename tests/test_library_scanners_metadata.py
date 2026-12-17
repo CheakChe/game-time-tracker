@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import struct
 import tempfile
@@ -1017,7 +1018,7 @@ class TestScannersAndMetadata(unittest.TestCase):
 
 
     def test_guess_game_executable_resolves_macos_bundle(self):
-        """На macOS общий резолв предпочитает бандл .app, без macOS остаётся .exe."""
+        """На macOS общий резолв берёт бандл .app и не возвращает .exe. Без macOS остаётся .exe."""
         from unittest import mock
         from library.scanners.fs_probe import guess_game_executable
 
@@ -1038,8 +1039,8 @@ class TestScannersAndMetadata(unittest.TestCase):
                 exe_path, exe_proc = guess_game_executable(str(exe_only), "Game")
             self.assertTrue(app_path.endswith("Demo.app"), app_path)
             self.assertEqual(app_proc, "Demo.app")
-            self.assertTrue(exe_path.endswith("Game.exe"), exe_path)
-            self.assertEqual(exe_proc, "Game.exe")
+            self.assertEqual(exe_path, "")
+            self.assertEqual(exe_proc, "")
             with (
                 mock.patch("library.scanners.fs_probe.IS_MACOS", False),
                 mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
@@ -1047,6 +1048,47 @@ class TestScannersAndMetadata(unittest.TestCase):
                 win_path, win_proc = guess_game_executable(str(root), "Demo")
             self.assertTrue(win_path.endswith("Demo.exe"), win_path)
             self.assertEqual(win_proc, "Demo.exe")
+
+
+    def test_horizon_and_minecraft_env_dirs_reject_unc(self):
+        """APPDATA, LOCALAPPDATA, Program Files и XDG_DATA_HOME с UNC не становятся каталогом сканера."""
+        from unittest import mock
+        from tracker.io_utils import is_unc_or_control_path
+        from library.scanners.horizon import _horizon_launcher_dirs, _horizon_launcher_executable
+        from library.scanners.minecraft import _minecraft_data_dirs, _minecraft_launcher_executable
+
+        unc = r"\\evil\share"
+        env = {
+            "APPDATA": unc,
+            "LOCALAPPDATA": unc,
+            "XDG_DATA_HOME": unc,
+            "ProgramFiles(x86)": unc,
+            "PROGRAMFILES": unc,
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("library.scanners.horizon.IS_WINDOWS", True),
+            mock.patch("library.scanners.horizon.IS_MACOS", False),
+            mock.patch("library.scanners.minecraft.IS_WINDOWS", True),
+            mock.patch("library.scanners.minecraft.IS_MACOS", False),
+            mock.patch("library.scanners.horizon._safe_dir", return_value=True),
+            mock.patch("library.scanners.minecraft._safe_dir", return_value=True),
+            mock.patch("library.scanners.base._safe_file", return_value=True),
+        ):
+            self.assertEqual(_horizon_launcher_dirs(), [])
+            self.assertEqual(_horizon_launcher_executable(), "")
+            self.assertEqual(_minecraft_data_dirs(), [])
+            self.assertEqual(_minecraft_launcher_executable(), "")
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("library.scanners.horizon.IS_WINDOWS", False),
+            mock.patch("library.scanners.horizon.IS_MACOS", False),
+            mock.patch("library.scanners.horizon._safe_dir", return_value=True),
+        ):
+            dirs = _horizon_launcher_dirs()
+            self.assertEqual(len(dirs), 1)
+            self.assertFalse(is_unc_or_control_path(str(dirs[0])))
+            self.assertTrue(str(dirs[0]).endswith(".local/share/horizon-launcher") or str(dirs[0]).endswith(".local\\share\\horizon-launcher"))
 
 
     def test_minecraft_and_horizon_installed_versions(self):

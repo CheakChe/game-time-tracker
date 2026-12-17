@@ -16,6 +16,7 @@ __all__ = [
     "IGNORED_EXE_TOKENS",
     "IGNORED_DIRS",
     "_clean_fs_path",
+    "_env_dir",
     "_safe_dir",
     "_safe_file",
     "_first_existing_file",
@@ -69,6 +70,14 @@ def _first_existing_file(candidates: List[Path]) -> str:
         if _safe_file(path):
             return str(path)
     return ""
+
+
+def _env_dir(name: str) -> str:
+    """Каталог из переменной окружения. Пустое значение, UNC и управляющие символы отбрасываются."""
+    raw = os.environ.get(name, "").strip()
+    if is_unc_or_control_path(raw):
+        return ""
+    return raw
 
 
 def _clean_fs_path(p_str: str) -> str:

@@ -34,7 +34,14 @@ from launcher.macos_window import (
     set_pyobjc_import_alert,
 )
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
-from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, read_text_bounded, rotate_log_file
+from tracker.io_utils import (
+    LOG_MAX_BYTES,
+    atomic_write_bytes,
+    is_unc_or_control_path,
+    read_bytes_bounded,
+    read_text_bounded,
+    rotate_log_file,
+)
 
 __all__ = [
     "APP_CONFIG_PATH",
@@ -113,7 +120,7 @@ def _frozen_user_data_dir(exe_path: Path) -> Path:
     """Папка данных frozen-сборки. Внутри `.app` это Application Support, чтобы не писать в бандл."""
     if IS_MACOS and _is_macos_app_bundle(exe_path):
         override = os.environ.get("GTT_APP_DIR", "").strip()
-        if override:
+        if override and not is_unc_or_control_path(override):
             return Path(override).expanduser()
         return Path.home() / "Library" / "Application Support" / "GameTimeTracker"
     return exe_path.parent

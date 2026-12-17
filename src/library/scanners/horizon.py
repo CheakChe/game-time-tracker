@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -12,7 +11,7 @@ from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from ..models import ScannedGame
 from ..network import INTEGRATION_HEALTH
-from .base import _first_existing_file, _safe_dir, _safe_file
+from .base import _env_dir, _first_existing_file, _safe_dir, _safe_file
 from .fs_probe import macos_bundle_executable, macos_launch_process_names
 
 __all__ = [
@@ -53,13 +52,13 @@ def _read_json_object(path: Path, integration: str) -> tuple[dict, bool]:
 def _horizon_launcher_dirs() -> List[Path]:
     candidates: List[Path] = []
     if IS_WINDOWS:
-        appdata = os.environ.get("APPDATA", "")
+        appdata = _env_dir("APPDATA")
         if appdata:
             candidates.append(Path(appdata) / "horizon-launcher")
     elif IS_MACOS:
         candidates.append(Path.home() / "Library" / "Application Support" / "horizon-launcher")
     else:
-        xdg = os.environ.get("XDG_DATA_HOME", "")
+        xdg = _env_dir("XDG_DATA_HOME")
         base = Path(xdg) if xdg else Path.home() / ".local" / "share"
         candidates.append(base / "horizon-launcher")
     return [path for path in candidates if _safe_dir(path)]
@@ -75,8 +74,8 @@ def _horizon_launcher_executable(version_dir: Optional[Path] = None) -> str:
             return macos_bundle_executable(version_dir / "Horizon.app")
         return ""
     if IS_WINDOWS:
-        local = os.environ.get("LOCALAPPDATA", "")
-        appdata = os.environ.get("APPDATA", "")
+        local = _env_dir("LOCALAPPDATA")
+        appdata = _env_dir("APPDATA")
         candidates: List[Path] = []
         if local:
             candidates.append(Path(local) / "Programs" / "horizon-launcher" / "horizon-launcher.exe")

@@ -104,7 +104,6 @@ class _LaunchedTimePlatform:
     def create_tracker(self, slug: str, prof: GameProfile) -> GameTimeTracker:
         fresh = copy.deepcopy(prof)
         fresh.window_title_filter = ""
-        fresh.checkpoint_interval_sec = 15.0
         return GameTimeTracker(
             fresh,
             debug=self._host.debug_enabled,
