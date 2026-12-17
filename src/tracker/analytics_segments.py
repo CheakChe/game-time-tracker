@@ -521,8 +521,8 @@ def _compute_streaks_and_heatmap(
 ) -> Tuple[int, int, Optional[Dict], List[Dict]]:
     """Считает стрики, лучший день и календарь по неделям (Пн–Вс).
 
-    color_by="real_play" — интенсивность клеток по чистой игре (Windows).
-    color_by="launched" — по времени, пока процесс был запущен (macOS).
+    color_by="real_play" — интенсивность клеток по чистой игре (Windows и macOS).
+    color_by="launched" — по времени запуска, если ОС не опрашивает фокус.
     """
     active_days = sorted(d for d, v in by_day.items() if v["real_play_sec"] >= 60.0 or v["launched_sec"] >= 60.0)
     longest_streak = 0

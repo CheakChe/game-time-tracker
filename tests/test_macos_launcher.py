@@ -987,6 +987,7 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertTrue(caps["system_tray"])
             self.assertTrue(caps["autostart"])
             self.assertTrue(caps["dpapi"])
+            self.assertTrue(caps["focus_polling"])
             self.assertFalse(caps["menu_bar"])
             self.assertFalse(caps["keychain"])
             return
@@ -998,11 +999,14 @@ class MacosLoginAndMenuTests(unittest.TestCase):
             self.assertTrue(caps["menu_bar"])
             self.assertTrue(caps["login_item"])
             self.assertTrue(caps["keychain"])
+            self.assertTrue(caps["focus_polling"])
+            self.assertFalse(caps["live_tracking"])
             self.assertEqual(caps["os"], "macos")
         else:
             self.assertFalse(caps["menu_bar"])
             self.assertFalse(caps["login_item"])
             self.assertFalse(caps["keychain"])
+            self.assertFalse(caps["focus_polling"])
 
     def test_pick_exe_dialog_filter_follows_platform(self) -> None:
         """Подпись диалога одна — «Исполняемый файл»; маска *.app или *.exe зависит от ОС."""

@@ -352,6 +352,106 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 api._shutdown()
 
+    def test_activity_calendar_uses_real_play_when_focus_is_polled(self):
+        """Календарь и рекорд дня следуют опросу фокуса, а не захвату экрана.
+
+        UNFOCUSED и AFK входят в launched_sec и не красят клетку, пока ОС
+        отличает чистую игру. Без опроса фокуса та же хронология красится по запуску.
+        """
+        from tracker.platform_gate import SUPPORTS_FOCUS_POLLING, activity_heatmap_color
+
+        self.assertEqual(activity_heatmap_color(), "real_play" if SUPPORTS_FOCUS_POLLING else "launched")
+
+        def _cell(habits: dict, day: str) -> dict:
+            return next(cell for cell in habits["heatmap"] if cell["day"] == day)
+
+        def _read(base: Path, slug: str, focus: bool) -> tuple[dict, dict]:
+            with mock.patch("tracker.platform_gate.SUPPORTS_FOCUS_POLLING", focus):
+                api = glaunch.LauncherApi(base, 0)
+                try:
+                    per_game = api.get_analytics(slug=slug)
+                    overall = api.get_analytics()
+                finally:
+                    api._shutdown()
+            return per_game, overall
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            api = glaunch.LauncherApi(base, 0)
+            try:
+                meta, prof = api._lib.add_game(title="Hades", process_name="hades")
+                rows = (
+                    {
+                        "type": "interval",
+                        "interval_id": "away",
+                        "session_id": "s-away",
+                        "process": "hades",
+                        "state": "UNFOCUSED",
+                        "start": "2026-12-01T10:00:00",
+                        "end": "2026-12-01T12:00:00",
+                        "duration_sec": 7200.0,
+                    },
+                    {
+                        "type": "interval",
+                        "interval_id": "afk",
+                        "session_id": "s-away",
+                        "process": "hades",
+                        "state": "AFK",
+                        "start": "2026-12-01T12:00:00",
+                        "end": "2026-12-01T12:30:00",
+                        "duration_sec": 1800.0,
+                    },
+                    {
+                        "type": "interval",
+                        "interval_id": "play",
+                        "session_id": "s-play",
+                        "process": "hades",
+                        "state": "GAMEPLAY",
+                        "start": "2026-12-02T20:00:00",
+                        "end": "2026-12-02T20:10:00",
+                        "duration_sec": 600.0,
+                    },
+                )
+                Path(prof.jsonl_log_file).write_text(
+                    "".join(json.dumps(row) + "\n" for row in rows),
+                    encoding="utf-8",
+                )
+                slug = meta.slug
+            finally:
+                api._shutdown()
+
+            focused, focused_all = _read(base, slug, True)
+            launched, launched_all = _read(base, slug, False)
+
+        for payload in (focused, focused_all):
+            self.assertTrue(payload["ok"], payload)
+            habits = payload["habits"]
+            self.assertEqual(habits["heatmap_color"], "real_play")
+            self.assertEqual(habits["best_day"]["day"], "2026-12-02")
+            self.assertEqual(habits["best_day"]["real_play_sec"], 600.0)
+            away = _cell(habits, "2026-12-01")
+            play = _cell(habits, "2026-12-02")
+            self.assertEqual(away["level"], 0)
+            self.assertEqual(away["real_play_sec"], 0.0)
+            self.assertNotIn("launched_sec", away)
+            self.assertGreater(play["level"], 0)
+            self.assertEqual(play["real_play_sec"], 600.0)
+            self.assertEqual(payload["totals"]["real_play_sec"], 600.0)
+            self.assertEqual(payload["by_game"][0]["real_play_sec"], 600.0)
+
+        for payload in (launched, launched_all):
+            self.assertTrue(payload["ok"], payload)
+            habits = payload["habits"]
+            self.assertEqual(habits["heatmap_color"], "launched")
+            self.assertEqual(habits["best_day"]["day"], "2026-12-01")
+            self.assertEqual(habits["best_day"]["launched_sec"], 9000.0)
+            self.assertEqual(habits["best_day"]["real_play_sec"], 0.0)
+            away = _cell(habits, "2026-12-01")
+            self.assertGreater(away["level"], 0)
+            self.assertEqual(away["launched_sec"], 9000.0)
+            self.assertEqual(away["real_play_sec"], 0.0)
+            self.assertEqual(payload["by_game"][0]["real_play_sec"], 600.0)
+
 
     def test_mixins_analytics_and_strict_csp(self):
         """Backlog v2: LauncherApi собран из 4 доменных миксинов, load_jsonl_analytics декомпозирован, CSP без unsafe-inline."""

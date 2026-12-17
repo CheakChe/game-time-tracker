@@ -973,8 +973,10 @@ class PlatformGateTests(unittest.TestCase):
         from tracker.platform_gate import (
             IS_MACOS,
             IS_WINDOWS,
+            SUPPORTS_FOCUS_POLLING,
             SUPPORTS_LIVE_TRACKING,
             SUPPORTS_NATIVE_WINDOW,
+            activity_heatmap_color,
             import_windows_module,
             platform_capabilities,
         )
@@ -983,7 +985,10 @@ class PlatformGateTests(unittest.TestCase):
         if sys.platform == "win32":
             self.assertTrue(IS_WINDOWS)
             self.assertTrue(SUPPORTS_LIVE_TRACKING)
+            self.assertTrue(SUPPORTS_FOCUS_POLLING)
+            self.assertEqual(activity_heatmap_color(), "real_play")
             self.assertTrue(caps["live_tracking"])
+            self.assertTrue(caps["focus_polling"])
             self.assertTrue(caps["native_window"])
             self.assertEqual(caps["os"], "windows")
             return
@@ -999,10 +1004,16 @@ class PlatformGateTests(unittest.TestCase):
         self.assertFalse(caps["dpapi"])
         if sys.platform == "darwin":
             self.assertTrue(IS_MACOS)
+            self.assertTrue(SUPPORTS_FOCUS_POLLING)
+            self.assertEqual(activity_heatmap_color(), "real_play")
+            self.assertTrue(caps["focus_polling"])
             self.assertTrue(SUPPORTS_NATIVE_WINDOW)
             self.assertEqual(caps["os"], "macos")
         else:
             self.assertFalse(IS_MACOS)
+            self.assertFalse(SUPPORTS_FOCUS_POLLING)
+            self.assertEqual(activity_heatmap_color(), "launched")
+            self.assertFalse(caps["focus_polling"])
             self.assertFalse(SUPPORTS_NATIVE_WINDOW)
 
     def test_os_checks_come_from_platform_gate(self) -> None:

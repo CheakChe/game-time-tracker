@@ -17,7 +17,9 @@ __all__ = [
     "IS_MACOS",
     "IS_LINUX",
     "SUPPORTS_LIVE_TRACKING",
+    "SUPPORTS_FOCUS_POLLING",
     "SUPPORTS_LAUNCHED_TIME",
+    "activity_heatmap_color",
     "SUPPORTS_SYSTEM_TRAY",
     "SUPPORTS_AUTOSTART",
     "SUPPORTS_DXGI_CAPTURE",
@@ -39,6 +41,9 @@ IS_LINUX: bool = sys.platform.startswith("linux")
 # Живой трекинг (фокус, DXGI, OCR) завязан на Windows.
 # Время, пока процесс игры запущен, считается на любой ОС через список процессов.
 SUPPORTS_LIVE_TRACKING: bool = IS_WINDOWS
+# Опрос фокуса: Windows и macOS отличают чистую игру от «процесс запущен».
+# Linux фокус не опрашивает, поэтому календарь активности остаётся по времени запуска.
+SUPPORTS_FOCUS_POLLING: bool = IS_WINDOWS or IS_MACOS
 SUPPORTS_LAUNCHED_TIME: bool = True
 SUPPORTS_SYSTEM_TRAY: bool = IS_WINDOWS
 SUPPORTS_AUTOSTART: bool = IS_WINDOWS
@@ -67,6 +72,7 @@ def platform_capabilities() -> Dict[str, object]:
     return {
         "os": os_name,
         "live_tracking": SUPPORTS_LIVE_TRACKING,
+        "focus_polling": SUPPORTS_FOCUS_POLLING,
         "launched_tracking": SUPPORTS_LAUNCHED_TIME,
         "system_tray": SUPPORTS_SYSTEM_TRAY,
         "autostart": SUPPORTS_AUTOSTART,
@@ -78,6 +84,17 @@ def platform_capabilities() -> Dict[str, object]:
         "login_item": SUPPORTS_LOGIN_ITEM,
         "keychain": SUPPORTS_KEYCHAIN,
     }
+
+
+def activity_heatmap_color() -> str:
+    """Метрика календаря активности и рекорда дня.
+
+    Windows и macOS опрашивают фокус и пишут чистую игру в real_play_sec.
+    Без опроса фокуса календарь остаётся по времени, пока процесс был запущен.
+    """
+    if SUPPORTS_FOCUS_POLLING:
+        return "real_play"
+    return "launched"
 
 
 def import_windows_module(module_name: str) -> Optional[ModuleType]:

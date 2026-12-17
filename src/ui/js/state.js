@@ -79,6 +79,7 @@ const STATE = {
   platform: {
     os: "",
     live_tracking: true,
+    focus_polling: true,
     // SUPPORTS_LAUNCHED_TIME истинен на любой ОС; до bootstrap() то же значение.
     launched_tracking: true,
     system_tray: true,
