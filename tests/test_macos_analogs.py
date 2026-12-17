@@ -408,6 +408,8 @@ class MacosPresenceTests(unittest.TestCase):
                 return dmg_p
 
             with mock.patch.object(mod, "_host_is_macos", return_value=True), mock.patch.object(
+                mod.platform, "machine", return_value="x86_64"
+            ), mock.patch.object(
                 mod, "ROOT_DIR", root_tmp
             ), mock.patch.object(mod, "BUILD_DIR", build_dir), mock.patch.object(
                 mod, "DIST_DIR", dist_dir
