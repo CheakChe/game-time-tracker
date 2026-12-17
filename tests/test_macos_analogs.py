@@ -368,6 +368,62 @@ class MacosPresenceTests(unittest.TestCase):
                 mod._codesign_adhoc(Path("/tmp/GameTimeTracker.app"))
         self.assertIn("code object is not signed", str(raised.exception))
 
+    def test_build_macos_dmg_codesigns_before_self_check_and_supports_check_version_only(self) -> None:
+        """build_macos_dmg.py поддерживает --check-version-only и подписывает .app до --self-check."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "_test_build_macos_dmg_order",
+            Path(__file__).resolve().parent.parent / "packaging" / "build_macos_dmg.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # --check-version-only работает без macOS и без запуска PyInstaller
+        with mock.patch.object(mod, "_host_is_macos", return_value=False), mock.patch.object(
+            mod.subprocess, "run"
+        ) as run_mock:
+            rc = mod.main(["--check-version-only"])
+        self.assertEqual(rc, 0)
+        run_mock.assert_not_called()
+
+        # В полной сборке ad-hoc codesign вызывается раньше --self-check
+        events: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            root_tmp = Path(td)
+            dist_dir = root_tmp / "dist"
+            build_dir = root_tmp / "build"
+            app_dir = dist_dir / "GameTimeTracker.app"
+
+            def _fake_pyinstaller(cmd, **_kwargs):
+                events.append("pyinstaller")
+                app_dir.mkdir(parents=True, exist_ok=True)
+                return mock.Mock(returncode=0)
+
+            def _fake_create_dmg(app_p, dmg_p):
+                events.append("create_dmg")
+                dmg_p.parent.mkdir(parents=True, exist_ok=True)
+                dmg_p.write_bytes(b"dmg-bytes")
+                return dmg_p
+
+            with mock.patch.object(mod, "_host_is_macos", return_value=True), mock.patch.object(
+                mod, "ROOT_DIR", root_tmp
+            ), mock.patch.object(mod, "BUILD_DIR", build_dir), mock.patch.object(
+                mod, "DIST_DIR", dist_dir
+            ), mock.patch.object(
+                mod.subprocess, "run", side_effect=_fake_pyinstaller
+            ), mock.patch.object(
+                mod, "_codesign_adhoc", side_effect=lambda _p: events.append("codesign")
+            ), mock.patch.object(
+                mod, "_run_self_check", side_effect=lambda _p: events.append("self_check")
+            ), mock.patch.object(
+                mod, "create_dmg", side_effect=_fake_create_dmg
+            ):
+                rc = mod.main([])
+            self.assertEqual(rc, 0)
+            self.assertEqual(events, ["pyinstaller", "codesign", "self_check", "create_dmg"])
+
     def test_hid_manager_schedules_run_loop_before_devices_are_copied(self) -> None:
         """Без ScheduleWithRunLoop и прокрутки цикла CopyDevices пуст, и геймпад не входит в простой."""
         import inspect

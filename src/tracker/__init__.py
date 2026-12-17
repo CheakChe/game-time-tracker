@@ -88,6 +88,8 @@ from .io_utils import (
     file_stat_sig,
     has_symlink_in_path,
     iter_jsonl_records,
+    read_jsonl_records_strict,
+    write_jsonl_records_atomic,
     loads_json_bounded,
     read_json_file_bounded,
     read_bytes_bounded,
@@ -124,6 +126,13 @@ from .timeline_cache import (
     load_or_build_timeline_index,
     load_timeline_totals_cached,
     timeline_cache_path,
+)
+from .session_crud import (
+    ALLOWED_MERGE_GAP_STATES,
+    MAX_SESSION_EDIT_SEGMENTS,
+    delete_session,
+    merge_sessions,
+    update_session_segments,
 )
 from .timeline_crud import (
     _find_session_for_timestamp,
@@ -237,6 +246,8 @@ __all__ = [
     "write_jsonl_lines_atomic",
     "append_jsonl_record",
     "iter_jsonl_records",
+    "read_jsonl_records_strict",
+    "write_jsonl_records_atomic",
     "now_iso",
     "parse_iso_safe",
     "normalize_iso_timestamp",
@@ -245,6 +256,11 @@ __all__ = [
     "update_death_event",
     "delete_death_event",
     "compact_timeline_jsonl",
+    "ALLOWED_MERGE_GAP_STATES",
+    "MAX_SESSION_EDIT_SEGMENTS",
+    "delete_session",
+    "merge_sessions",
+    "update_session_segments",
     "TIMELINE_CACHE_FILENAME",
     "TIMELINE_CACHE_VERSION",
     "timeline_cache_path",

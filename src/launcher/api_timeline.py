@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -62,6 +61,11 @@ class TimelineApiMixin:
 
         pairs = [target_pair] if target_pair else _all_games()
         paths, inv_map, cut_map, cs_map = build_analytics_context(self._lib, pairs, only_existing=True)
+        game_key_by_path: Dict[Path, str] = {}
+        for m_pair, p_pair in pairs:
+            jl_p = Path(p_pair.jsonl_log_file) if p_pair.jsonl_log_file else (self._lib.game_dir(m_pair.slug) / "timeline.jsonl")
+            if jl_p.exists():
+                game_key_by_path[jl_p] = m_pair.slug
 
         detail = load_session_detail(
             paths,
@@ -71,7 +75,19 @@ class TimelineApiMixin:
             count_cutscenes_map=cut_map,
             custom_states_map=cs_map,
             process_names=target_pair[1].all_process_names() if target_pair else None,
+            game_key_by_path=game_key_by_path,
         )
+        if not detail and target_pair:
+            detail = load_session_detail(
+                paths,
+                session_id=sid,
+                process_filter=None,
+                count_inventory_map=inv_map,
+                count_cutscenes_map=cut_map,
+                custom_states_map=cs_map,
+                process_names=None,
+                game_key_by_path=game_key_by_path,
+            )
         if not detail:
             return api_err("Данные сессии не найдены в журнале.")
 
@@ -82,15 +98,20 @@ class TimelineApiMixin:
                     target_pair = (m, p)
                     break
 
+        is_live = False
         if target_pair:
             m, p = target_pair
             detail["game_title"] = m.title
             detail["slug"] = m.slug
             detail["custom_states"] = p.custom_states or []
+            tr = self._tracker_ctrl.get_tracker(m.slug)
+            if tr is not None and str(getattr(tr.jsonl_logger, "session_id", "") or "").strip() == sid:
+                is_live = True
         else:
             detail["game_title"] = detail.get("process") or "Игра"
             detail["slug"] = ""
             detail["custom_states"] = []
+        detail["is_active_live"] = is_live
 
         return api_ok(session=detail)
 
@@ -144,6 +165,7 @@ class TimelineApiMixin:
 
         m, p = target_pair
         paths, inv_map, cut_map, cs_map = build_analytics_context(self._lib, [(m, p)], only_existing=False)
+        game_key_by_path = {tp: m.slug for tp in paths}
         detail = load_annotation_detail(
             paths,
             annotation=target_ann,
@@ -152,6 +174,8 @@ class TimelineApiMixin:
             count_cutscenes_map=cut_map,
             custom_states_map=cs_map,
             process_names=p.all_process_names(),
+            game_key_by_path=game_key_by_path,
+            filter_by_process=False,
         )
         if not detail:
             return api_err("Не удалось построить сводку по метке.")
@@ -235,6 +259,7 @@ class TimelineApiMixin:
                 annotations=anns,
                 exclude_tests=bool(exclude_tests),
                 custom_states_map=cs_play_map,
+                game_key_by_path={tpath: slug},
                 heatmap_color=activity_heatmap_color(),
             )
             data["annotations"] = anns
@@ -587,34 +612,29 @@ class TimelineApiMixin:
         ts_val = str(at_iso or "").strip() or now_iso()
         sid = str(session_id or "").strip()
         try:
-            with self._lock:
-                if (maint_err := self._maintenance_err_locked()):
-                    return maint_err
-                tr = self._tracker_ctrl.get_tracker(slug)
-                io_ctx = tr.jsonl_logger.io_lock if tr is not None else contextlib.nullcontext()
-                with io_ctx:
-                    if tr is not None:
-                        tr.jsonl_logger.close_in_place_interval()
-                        if not sid:
-                            norm_check = _normalize_iso_timestamp(ts_val)
-                            if norm_check and norm_check >= str(tr.accumulator.started_at or ""):
-                                sid = tr.jsonl_logger.session_id
-                    rec = add_death_event(
-                        Path(prof.jsonl_log_file),
-                        prof.process_name,
-                        ts_val,
-                        matched=matched,
-                        session_id=sid,
-                        note=note,
+            with self._timeline_write_lock(slug) as (tr, lock_err):
+                if lock_err is not None:
+                    return lock_err
+                if tr is not None and not sid:
+                    norm_check = _normalize_iso_timestamp(ts_val)
+                    if norm_check and norm_check >= str(tr.accumulator.started_at or ""):
+                        sid = tr.jsonl_logger.session_id
+                rec = add_death_event(
+                    Path(prof.jsonl_log_file),
+                    prof.process_name,
+                    ts_val,
+                    matched=matched,
+                    session_id=sid,
+                    note=note,
+                )
+                if tr is not None and rec.get("session_id") == tr.jsonl_logger.session_id:
+                    tr.accumulator.record_death(
+                        at=rec["at"],
+                        matched=rec["matched"],
+                        event_id=rec["event_id"],
+                        note=str(rec.get("note") or ""),
+                        manual=True,
                     )
-                    if tr is not None and rec.get("session_id") == tr.jsonl_logger.session_id:
-                        tr.accumulator.record_death(
-                            at=rec["at"],
-                            matched=rec["matched"],
-                            event_id=rec["event_id"],
-                            note=str(rec.get("note") or ""),
-                            manual=True,
-                        )
         except ValueError as e:
             return api_err(str(e))
         except OSError as e:
@@ -641,30 +661,25 @@ class TimelineApiMixin:
         if not eid:
             return api_err("Не указан ID записи о смерти.")
         try:
-            with self._lock:
-                if (maint_err := self._maintenance_err_locked()):
-                    return maint_err
-                tr = self._tracker_ctrl.get_tracker(slug)
-                io_ctx = tr.jsonl_logger.io_lock if tr is not None else contextlib.nullcontext()
-                with io_ctx:
-                    if tr is not None:
-                        tr.jsonl_logger.close_in_place_interval()
-                    rec = update_death_event(
-                        Path(prof.jsonl_log_file),
+            with self._timeline_write_lock(slug) as (tr, lock_err):
+                if lock_err is not None:
+                    return lock_err
+                rec = update_death_event(
+                    Path(prof.jsonl_log_file),
+                    eid,
+                    at_iso=(str(at_iso or "").strip() or None),
+                    matched=str(matched or ""),
+                    note=str(note or ""),
+                )
+                if rec is None:
+                    return api_err("Запись о смерти не найдена.")
+                if tr is not None:
+                    tr.accumulator.update_death(
                         eid,
-                        at_iso=(str(at_iso or "").strip() or None),
-                        matched=str(matched or ""),
-                        note=str(note or ""),
+                        at=rec["at"],
+                        matched=rec["matched"],
+                        note=str(rec.get("note") or ""),
                     )
-                    if rec is None:
-                        return api_err("Запись о смерти не найдена.")
-                    if tr is not None:
-                        tr.accumulator.update_death(
-                            eid,
-                            at=rec["at"],
-                            matched=rec["matched"],
-                            note=str(rec.get("note") or ""),
-                        )
         except ValueError as e:
             return api_err(str(e))
         except OSError as e:
@@ -684,23 +699,18 @@ class TimelineApiMixin:
         if not eid:
             return api_err("Не указан ID записи о смерти.")
         try:
-            with self._lock:
-                if (maint_err := self._maintenance_err_locked()):
-                    return maint_err
-                tr = self._tracker_ctrl.get_tracker(slug)
-                io_ctx = tr.jsonl_logger.io_lock if tr is not None else contextlib.nullcontext()
-                with io_ctx:
-                    if tr is not None:
-                        tr.jsonl_logger.close_in_place_interval()
-                    rec = delete_death_event(Path(prof.jsonl_log_file), eid)
-                    if rec is None:
-                        return api_err("Запись о смерти не найдена.")
-                    if tr is not None:
-                        tr.accumulator.delete_death(
-                            eid,
-                            session_id=str(rec.get("session_id") or ""),
-                            active_session_id=tr.jsonl_logger.session_id,
-                        )
+            with self._timeline_write_lock(slug) as (tr, lock_err):
+                if lock_err is not None:
+                    return lock_err
+                rec = delete_death_event(Path(prof.jsonl_log_file), eid)
+                if rec is None:
+                    return api_err("Запись о смерти не найдена.")
+                if tr is not None:
+                    tr.accumulator.delete_death(
+                        eid,
+                        session_id=str(rec.get("session_id") or ""),
+                        active_session_id=tr.jsonl_logger.session_id,
+                    )
         except OSError as e:
             return api_err(f"Ошибка записи лога: {e}")
 

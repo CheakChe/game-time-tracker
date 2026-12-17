@@ -163,6 +163,7 @@ def load_timeline_totals_cached(
     count_cutscenes: bool = True,
     custom_states: Optional[List[Dict[str, Any]]] = None,
     exclude_session_ids: Optional[set[str]] = None,
+    filter_by_process: bool = True,
 ) -> Dict[str, Any]:
     """
     Быстро возвращает накопленные итоги (`launched_sec`, `real_play_sec`, `deaths`)
@@ -228,8 +229,8 @@ def load_timeline_totals_cached(
         return {"launched_sec": 0.0, "real_play_sec": 0.0, "deaths": 0}
 
     # Если в журнале есть записи процессов текущего профиля — суммируем все совпадающие процессы
-    matched_procs = [per_proc[k] for k in proc_filters if k in per_proc] if proc_filters else []
-    if proc_filters and len(per_proc) > 1 and matched_procs:
+    matched_procs = [per_proc[k] for k in proc_filters if k in per_proc] if (filter_by_process and proc_filters) else []
+    if filter_by_process and proc_filters and len(per_proc) > 1 and matched_procs:
         for chosen in matched_procs:
             total_launched += chosen["launched_sec"]
             total_real += chosen["real_play_sec"]

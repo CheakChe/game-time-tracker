@@ -63,10 +63,15 @@ import {
   openDeathModal,
   openSessionDetailModal,
   prefillChildLabelInSession,
+  refreshAfterTimelineChange,
   registerTimelineModalActions,
   startLiveAnnotationFromSession,
   stopLiveAnnotation,
 } from "./timeline_modals.js";
+import {
+  openSessionEditorModal,
+  registerSessionEditorActions,
+} from "./session_editor.js";
 import {
   onAchImgError,
   registerAchievementsActions,
@@ -529,10 +534,12 @@ function initApp() {
     updateTopChrome,
     toggleDevSection,
     refreshTimelineOnly,
+    refreshAfterTimelineChange,
     clearIntervalSelection,
     refreshGlobalAnalyticsOnly,
     checkNewIntegrationErrors,
     openSessionDetailModal,
+    openSessionEditorModal,
     openDeathModal,
     prefillChildLabelInSession,
     stopLiveAnnotation,
@@ -557,6 +564,7 @@ function initApp() {
   registerSessionActions(reg);
   registerTimelineActions(reg);
   registerTimelineModalActions(reg);
+  registerSessionEditorActions(reg);
   registerAchievementsActions(reg);
   registerAnalyticsActions(reg);
   registerSettingsActions(reg);

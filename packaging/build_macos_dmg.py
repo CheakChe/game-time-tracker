@@ -3,6 +3,7 @@
 
     python packaging/build_macos_dmg.py
     python packaging/build_macos_dmg.py --version v1.1.0
+    python packaging/build_macos_dmg.py --check-version-only --version v1.1.0
 
 На выходе:
     dist/GameTimeTracker-vX.Y.Z-macos-<arch>.dmg
@@ -108,7 +109,7 @@ def _codesign_adhoc(app_path: Path) -> None:
 
 
 def create_dmg(app_path: Path, dmg_path: Path) -> Path:
-    """Кладёт .app и ссылку на /Applications в сжатый UDZO-образ."""
+    """Кладёт .app и ссылку на /Applications в сжатый UDZO-образ (атомарная замена)."""
     if not app_path.is_dir():
         raise FileNotFoundError(f"Нет собранного приложения: {app_path}")
     dmg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,23 +124,29 @@ def create_dmg(app_path: Path, dmg_path: Path) -> Path:
     if applications_link.exists() or applications_link.is_symlink():
         applications_link.unlink()
     applications_link.symlink_to("/Applications")
-    if dmg_path.exists():
-        dmg_path.unlink()
-    subprocess.run(
-        [
-            "hdiutil",
-            "create",
-            "-volname",
-            "Game Time Tracker",
-            "-srcfolder",
-            str(staging),
-            "-ov",
-            "-format",
-            "UDZO",
-            str(dmg_path),
-        ],
-        check=True,
-    )
+    tmp_dmg = dmg_path.with_name(f"{dmg_path.stem}.tmp{dmg_path.suffix}")
+    if tmp_dmg.exists():
+        tmp_dmg.unlink()
+    try:
+        subprocess.run(
+            [
+                "hdiutil",
+                "create",
+                "-volname",
+                "Game Time Tracker",
+                "-srcfolder",
+                str(staging),
+                "-ov",
+                "-format",
+                "UDZO",
+                str(tmp_dmg),
+            ],
+            check=True,
+        )
+        os.replace(tmp_dmg, dmg_path)
+    finally:
+        if tmp_dmg.exists():
+            tmp_dmg.unlink()
     return dmg_path
 
 
@@ -186,15 +193,24 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(description="Сборка macOS DMG Game Time Tracker.")
     parser.add_argument("--version", default="", help="Ожидаемая версия или тег (например, v1.1.0).")
+    parser.add_argument(
+        "--check-version-only",
+        action="store_true",
+        help="Только проверить согласованность версий и выйти.",
+    )
     parser.add_argument("--skip-self-check", action="store_true", help="Не запускать GameTimeTracker.app --self-check.")
     args = parser.parse_args(argv)
+
+    release = _load_build_release()
+    version_str, _ver_tuple = release.verify_versions(args.version or None)
+    print(f"[build_macos_dmg] Версия проверена: {version_str}")
+    if args.check_version_only:
+        return 0
 
     if not _host_is_macos():
         print("[build_macos_dmg] DMG собирается только на macOS.", file=sys.stderr)
         return 2
 
-    release = _load_build_release()
-    version_str, _ver_tuple = release.verify_versions(args.version or None)
     arch = platform.machine() or "unknown"
     print(f"[build_macos_dmg] Версия {version_str}, архитектура {arch}")
 
@@ -221,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     if not app_path.is_dir():
         raise FileNotFoundError(f"PyInstaller не создал {app_path}")
 
+    _codesign_adhoc(app_path)
     if not args.skip_self_check:
         _run_self_check(app_path)
 

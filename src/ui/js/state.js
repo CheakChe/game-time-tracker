@@ -191,6 +191,7 @@ const APP_HOOKS = {
   refreshGlobalAnalyticsOnly: async () => {},
   checkNewIntegrationErrors: async () => {},
   openSessionDetailModal: async () => {},
+  openSessionEditorModal: () => {},
   openDeathModal: () => {},
   prefillChildLabelInSession: () => {},
   stopLiveAnnotation: async () => {},

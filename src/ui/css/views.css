@@ -1495,3 +1495,6 @@ h3 {
   border-radius: 99px;
   background: var(--accent-gradient);
 }
+
+.sess-merge-chk-wrap { flex-shrink: 0; }
+.sess-merge-chk { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }

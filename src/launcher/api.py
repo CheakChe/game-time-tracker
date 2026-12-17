@@ -5,6 +5,7 @@ JS-API мост `LauncherApi` для pywebview (слой launcher).
 - `LibraryApiMixin` (`launcher/api_library.py`)
 - `LibraryScanApiMixin` (`launcher/api_library_scan.py`)
 - `TimelineApiMixin` (`launcher/api_timeline.py`)
+- `SessionsApiMixin` (`launcher/api_sessions.py`)
 - `AchievementsApiMixin` (`launcher/api_achievements.py`)
 - `SystemApiMixin` (`launcher/api_system.py`)
 
@@ -26,7 +27,7 @@ import urllib.parse
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from launcher.api_achievements import AchievementsApiMixin
 from launcher.api_helpers import (
@@ -39,6 +40,7 @@ from launcher.api_helpers import (
 from launcher.api_library import LibraryApiMixin
 from launcher.api_library_scan import LibraryScanApiMixin
 from launcher.api_system import SystemApiMixin
+from launcher.api_sessions import SessionsApiMixin
 from launcher.api_timeline import TimelineApiMixin
 from launcher.config import (
     get_public_network_policy,
@@ -67,7 +69,7 @@ from tracker.timeline_crud import _parse_iso_safe
 __all__ = ["LauncherApi"]
 
 
-class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, AchievementsApiMixin, SystemApiMixin):
+class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, SessionsApiMixin, AchievementsApiMixin, SystemApiMixin):
     """JS ↔ Python мост для pywebview."""
 
     def __init__(self, base_dir: Path, asset_port: int, webview_mod: Any = None) -> None:
@@ -171,6 +173,34 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
         """Возвращает ошибку API, если сейчас выполняется операция обслуживания или бэкапа."""
         with self._lock:
             return self._maintenance_err_locked(**extra_err)
+
+    @contextlib.contextmanager
+    def _timeline_write_lock(
+        self,
+        slug: str,
+        *,
+        forbid_session_ids: Iterable[str] = (),
+    ):
+        """Захватывает `self._lock` -> `tr.jsonl_logger.io_lock` и закрывает открытый in-place интервал."""
+        forbidden = {str(s or "").strip() for s in forbid_session_ids if str(s or "").strip()}
+        with self._lock:
+            if (maint_err := self._maintenance_err_locked()):
+                yield None, maint_err
+                return
+            tr = self._tracker_ctrl.get_tracker(slug)
+            if tr is not None and forbidden:
+                live_sid = str(getattr(tr.jsonl_logger, "session_id", "") or "").strip()
+                if live_sid and live_sid in forbidden:
+                    yield None, api_err(
+                        "Нельзя изменять или удалять активную сессию во время работы игры.",
+                        code="session_active",
+                    )
+                    return
+            io_ctx = tr.jsonl_logger.io_lock if tr is not None else contextlib.nullcontext()
+            with io_ctx:
+                if tr is not None:
+                    tr.jsonl_logger.close_in_place_interval()
+                yield tr, None
 
     @property
     def _config_path(self) -> Path:
@@ -316,6 +346,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
             count_cutscenes=bool(prof.count_cutscenes_as_play),
             custom_states=prof.custom_states or [],
             exclude_session_ids=live_sids or None,
+            filter_by_process=False,
         )
 
     def _reload_history_totals(self, slug: Optional[str] = None) -> None:
@@ -396,9 +427,9 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
                     for cs in (prof.custom_states or [])
                     if cs.get("name")
                 }
-                inv_map = {pn: prof.count_inventory_as_play for pn in all_procs}
-                cut_map = {pn: prof.count_cutscenes_as_play for pn in all_procs}
-                cs_map = {pn: cs_entry for pn in all_procs}
+                inv_map = {slug: prof.count_inventory_as_play, **{pn: prof.count_inventory_as_play for pn in all_procs}}
+                cut_map = {slug: prof.count_cutscenes_as_play, **{pn: prof.count_cutscenes_as_play for pn in all_procs}}
+                cs_map = {slug: cs_entry, **{pn: cs_entry for pn in all_procs}}
                 det = load_annotation_detail(
                     [jl],
                     ann,
@@ -407,6 +438,8 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
                     count_cutscenes_map=cut_map,
                     custom_states_map=cs_map,
                     process_names=list(all_procs),
+                    game_key_by_path={jl: slug},
+                    filter_by_process=False,
                 )
                 if isinstance(det, dict):
                     return float(det.get("real_play_sec") or 0.0)

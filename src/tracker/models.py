@@ -348,7 +348,7 @@ class GameProfile:
     poll_interval_sec: float = 1.0
     ocr_interval_sec: float = 1.5
     debounce_ticks: int = 2
-    checkpoint_interval_sec: float = 60.0   # периодическая фиксация длинных интервалов в .jsonl
+    checkpoint_interval_sec: float = 15.0   # периодическая фиксация длинных интервалов в .jsonl
     max_cutscene_sec: float = 180.0         # максимум времени в CUTSCENE без ввода, далее -> AFK
     startup_grace_sec: float = 45.0         # фаза старта (логотипы -> LOADING) до первого MENU или таймаута
 

@@ -31,6 +31,7 @@ UI_JS_LAYER: Dict[str, int] = {
     "session.js": 3,
     "timeline.js": 3,
     "timeline_modals.js": 3,
+    "session_editor.js": 3,
     "achievements.js": 3,
     "analytics.js": 3,
     "settings.js": 3,
@@ -1373,6 +1374,19 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
                     violations.append(f"{rel}:{i + 1} {fn_name}(): {fn_len} строк (лимит {max_fn_lines})")
 
         self.assertEqual(violations, [], "Превышены пороги размера ES-модулей/функций UI:\n" + "\n".join(violations))
+
+
+    def test_session_editor_uses_unified_refresh_and_normalizes_legacy_focused(self):
+        se_src = (UI_JS_DIR / "session_editor.js").read_text(encoding="utf-8")
+        app_src = (UI_JS_DIR / "app.js").read_text(encoding="utf-8")
+        html_src = (UI_DIR / "index.html").read_text(encoding="utf-8")
+
+        self.assertIn("APP_HOOKS.refreshAfterTimelineChange(_ed.slug, res.totals || null)", se_src)
+        self.assertNotIn("APP_HOOKS.refreshTimelineOnly", se_src)
+        self.assertIn("refreshAfterTimelineChange", app_src)
+        self.assertIn('iv.state === "FOCUSED" ? "GAMEPLAY"', se_src)
+        self.assertNotIn('[{ startMs: minMs, endMs: maxMs, state: "GAMEPLAY" }]', se_src)
+        self.assertIn('id="sessionEditorModal" class="modal-backdrop modal-nested"', html_src)
 
 
 if __name__ == "__main__":

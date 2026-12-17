@@ -14,6 +14,7 @@ from tracker.io_utils import (
     has_symlink_in_path,
     invalidate_timeline_cache,
     iter_jsonl_records,
+    read_jsonl_records_strict,
     loads_json_bounded,
     read_bytes_bounded,
     read_json_file_bounded,
@@ -397,7 +398,7 @@ def merge_timeline_bytes(local_path: Path, incoming_bytes: bytes) -> int:
     def _sort_key(obj: Dict) -> str:
         return str(obj.get("start") or obj.get("at") or obj.get("ts") or obj.get("time") or obj.get("end") or "")
 
-    local_recs = list(iter_jsonl_records(local_path)) if local_path.is_file() else []
+    local_recs = read_jsonl_records_strict(local_path) if local_path.is_file() else []
     incoming_recs = _parse_incoming(incoming_bytes)
 
     seen: Dict[str, Dict] = {}

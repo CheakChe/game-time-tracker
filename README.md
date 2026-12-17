@@ -9,8 +9,7 @@
 Из корня репозитория, в окружении, где стоят зависимости проекта:
 
 ```bash
-python -m pip install "pyinstaller>=6.10,<7"
-python -m pip install .
+python -m pip install -r requirements-build-macos.txt
 python packaging/build_macos_dmg.py --version v1.1.0
 ```
 

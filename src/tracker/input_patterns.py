@@ -533,18 +533,29 @@ async def sleep_with_toggle_poll(
     *,
     step_sec: float = 0.055,
     min_early_wake_sec: float = 0.15,
+    stop_evt: object = None,
 ) -> bool:
     """
     Спит `duration_sec`, при наличии `toggle_tokens` аккуратно допрашивая их каждые ~55 мс
     через `probe.sample_toggle_keys(...)` (только когда игра в фокусе, без глобальных хуков).
+    Если передан `stop_evt` (threading.Event), немедленно прерывает сон при его установке.
     Возвращает True, если было зафиксировано короткое нажатие toggle-клавиши и сон прерван раньше.
     """
     dur = max(0.0, float(duration_sec))
     if dur <= 0.0:
         return False
+    is_stopped = getattr(stop_evt, "is_set", None) if stop_evt is not None else None
     sampler = getattr(probe, "sample_toggle_keys", None) if probe is not None else None
     if not toggle_tokens or not callable(sampler):
-        await asyncio.sleep(dur)
+        if not callable(is_stopped):
+            await asyncio.sleep(dur)
+            return False
+        deadline = time.monotonic() + dur
+        while not is_stopped():
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            await asyncio.sleep(min(0.1, rem))
         return False
 
     start = time.monotonic()
@@ -552,11 +563,15 @@ async def sleep_with_toggle_poll(
     chunk = max(0.02, float(step_sec))
     latched_any = False
     while True:
+        if callable(is_stopped) and is_stopped():
+            return latched_any
         now = time.monotonic()
         rem = deadline - now
         if rem <= 0.0:
             return latched_any
         await asyncio.sleep(min(chunk, rem))
+        if callable(is_stopped) and is_stopped():
+            return latched_any
         if sampler(toggle_tokens):
             latched_any = True
         if latched_any and (time.monotonic() - start) >= min_early_wake_sec:

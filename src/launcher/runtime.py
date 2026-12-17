@@ -88,7 +88,7 @@ __all__ = [
 # Одно имя и для Win32 RegisterWindowMessage, и для уведомления между процессами macOS.
 SHOW_WINDOW_SIGNAL: str = "GameTimeTracker_ShowWindow"
 
-APP_VERSION: str = "1.1.0"
+APP_VERSION: str = "1.2.0"
 IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
 
 
@@ -734,6 +734,30 @@ def _activate_locked_macos_instance(lock_path: Path) -> None:
     _activate_macos_application(pid)
 
 
+def _acquire_windows_dir_lock(title: str) -> bool:
+    """Резервная файловая блокировка каталога APP_DIR на Windows, если CreateMutexW недоступен."""
+    global _SINGLE_INSTANCE_HANDLE
+    try:
+        import msvcrt
+        lock_path = APP_DIR / ".launcher.lock"
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            fh.close()
+            focus_existing_launcher_window(title)
+            return False
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()))
+        fh.flush()
+        _SINGLE_INSTANCE_HANDLE = fh
+        return True
+    except (ImportError, OSError) as exc:
+        boot_log(f"Windows APP_DIR fallback lock failed (continuing): {exc}")
+        return True
+
+
 def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
     """Гарантирует максимум 1 запущенный экземпляр лаунчера. Возвращает False, если копия уже работает."""
     global _SINGLE_INSTANCE_HANDLE
@@ -754,8 +778,8 @@ def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
             _SINGLE_INSTANCE_HANDLE = handle
             return True
         except (OSError, AttributeError) as e:
-            boot_log(f"Single-instance mutex check failed (continuing): {e}")
-            return True
+            boot_log(f"Single-instance mutex check failed, falling back to APP_DIR lock: {e}")
+            return _acquire_windows_dir_lock(title)
     else:
         try:
             import fcntl

@@ -190,7 +190,7 @@ function renderSettingsSubtab(container, g) {
         <div class="u-d-flex u-items-center u-gap-10px">
           <div class="card-title u-m-0">Ключевые слова состояния:</div>
           <select class="u-bg-bg-input u-c-text u-bd-1px-solid-border u-br-7px u-p-5px-10px" id="kwStateSel" data-change="settings-kw-state">
-            ${states.map((s) => `<option value="${s}" ${STATE.kwState === s ? "selected" : ""}>${s}</option>`).join("")}
+            ${states.map((s) => `<option value="${esc(s)}" ${STATE.kwState === s ? "selected" : ""}>${esc(s)}</option>`).join("")}
           </select>
         </div>
         <button class="btn btn-primary" data-action="settings-save">Сохранить слова</button>

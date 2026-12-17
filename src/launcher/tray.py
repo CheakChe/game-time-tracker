@@ -40,6 +40,8 @@ CMD_QUIT: int = 1003
 _WM_NULL = 0x0000
 _WM_DESTROY = 0x0002
 _WM_CLOSE = 0x0010
+_WM_QUERYENDSESSION = 0x0011
+_WM_ENDSESSION = 0x0016
 _WM_COMMAND = 0x0111
 _WM_USER = 0x0400
 _WM_TRAYICON = _WM_USER + 20
@@ -217,6 +219,7 @@ class TrayController:
         on_show: Optional[Callable[[], None]] = None,
         on_toggle_tracking: Optional[Callable[[], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
+        on_system_shutdown: Optional[Callable[[], None]] = None,
         is_tracking_running: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._tooltip = str(tooltip or "Game Time Tracker")[:127]
@@ -224,6 +227,7 @@ class TrayController:
         self._on_show = on_show
         self._on_toggle_tracking = on_toggle_tracking
         self._on_quit = on_quit
+        self._on_system_shutdown = on_system_shutdown
         self._is_tracking_running = is_tracking_running
 
         self._lock = threading.Lock()
@@ -242,6 +246,16 @@ class TrayController:
     def is_active(self) -> bool:
         with self._lock:
             return self._active
+
+    def handle_system_shutdown(self) -> None:
+        """Безопасно сохраняет активные сессии при завершении работы или выходе из ОС."""
+        cb = self._on_system_shutdown or self._on_quit
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception as exc:
+            boot_log(f"[TRAY] Ошибка обработчика завершения работы ОС: {exc}")
 
     def dispatch_command(self, cmd_id: int) -> bool:
         """Выполняет действие пункта меню трея; безопасно логирует исключения колбэка."""
@@ -386,6 +400,12 @@ class TrayController:
             if msg == _WM_COMMAND:
                 if self.dispatch_command(int(wparam) & 0xFFFF):
                     return 0
+            if msg == _WM_QUERYENDSESSION:
+                return 1
+            if msg == _WM_ENDSESSION:
+                if wparam:
+                    self.handle_system_shutdown()
+                return 0
             if msg == _WM_CLOSE:
                 user32.DestroyWindow(hwnd_val)
                 return 0

@@ -726,10 +726,13 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             games.mkdir()
             payload = b"\x89PNG\r\n\x1a\nBUNDLEICON"
             (resources / "app_icon.png").write_bytes(payload)
-            (frameworks / "app_icon.png").symlink_to("../Resources/app_icon.png")
             outside = root / "secret.png"
             outside.write_bytes(b"\x89PNG\r\n\x1a\nSECRET")
-            (data_dir / "app_icon.png").symlink_to(outside)
+            try:
+                (frameworks / "app_icon.png").symlink_to("../Resources/app_icon.png")
+                (data_dir / "app_icon.png").symlink_to(outside)
+            except (OSError, NotImplementedError):
+                self.skipTest("Симлинки недоступны в текущем окружении")
 
             srv, port = start_local_asset_server(data_dir, games, bundle_dir=frameworks)
             try:
@@ -3798,6 +3801,57 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                     self.assertEqual(api.pick_auto_backup_dir().get("code"), "unsafe_path")
             finally:
                 api._shutdown()
+    def test_ci_and_release_workflows_are_symmetric_across_os(self):
+        """CI и релизный пайплайн используют симметричные OS-имена джоб, параллельный verify, пины зависимостей и единый SHA256SUMS.txt."""
+        release_yml = (BASE_DIR / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        ci_yml = (BASE_DIR / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        req_macos = (BASE_DIR / "requirements-build-macos.txt").read_text(encoding="utf-8")
+
+        for token in (
+            "verify-windows:",
+            "name: Verify (Windows)",
+            "verify-macos:",
+            "name: Verify (macOS)",
+            "build-windows:",
+            "name: Build (Windows)",
+            "build-macos:",
+            "name: Build (macOS)",
+            "needs: [verify-windows, verify-macos]",
+            "needs: [build-windows, build-macos]",
+            "requirements-build.txt",
+            "requirements-build-macos.txt",
+            "cat release-assets-windows/SHA256SUMS.txt release-assets-macos/SHA256SUMS-macos.txt > release-assets/SHA256SUMS.txt",
+        ):
+            self.assertIn(token, release_yml)
+
+        # verify-macos не должен ждать verify-windows: проверки ОС идут параллельно
+        verify_macos_block = release_yml.split("  verify-macos:", 1)[1].split("  build-windows:", 1)[0]
+        self.assertNotIn("needs:", verify_macos_block)
+
+        for token in (
+            "build-check-windows:",
+            "name: Build check (Windows)",
+            "build-check-macos:",
+            "name: Build check (macOS)",
+            "requirements-build-macos.txt",
+            r"requirements-build(-macos)?\.txt$",
+        ):
+            self.assertIn(token, ci_yml)
+
+        for pkg in (
+            "pywebview==",
+            "psutil==",
+            "numpy==",
+            "pillow==",
+            "pyinstaller==",
+            "pyobjc-core==",
+            "pyobjc-framework-Cocoa==",
+            "pyobjc-framework-WebKit==",
+            "pyobjc-framework-Security==",
+            "pyobjc-framework-Quartz==",
+        ):
+            self.assertIn(pkg, req_macos)
+
 
 if __name__ == "__main__":
     unittest.main()

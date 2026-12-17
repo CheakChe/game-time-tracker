@@ -35,8 +35,10 @@ __all__ = [
     "atomic_write_text",
     "atomic_write_json",
     "write_jsonl_lines_atomic",
+    "write_jsonl_records_atomic",
     "append_jsonl_record",
     "iter_jsonl_records",
+    "read_jsonl_records_strict",
 ]
 
 LOG_MAX_BYTES: int = 1_048_576  # 1 МиБ — единый порог ротации логов приложения
@@ -451,3 +453,29 @@ def iter_jsonl_records(path: Path) -> Iterator[Dict]:
                     yield rec
     except OSError:
         return
+
+
+def read_jsonl_records_strict(path: Path) -> List[Dict]:
+    """Читает все dict-записи из JSONL-файла, пробрасывая OSError вместо молчаливого возврата пустого списка."""
+    if not path.exists():
+        return []
+    out: List[Dict] = []
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = loads_json_bounded(s, max_bytes=TIMELINE_LINE_MAX_BYTES, max_depth=16)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+    return out
+
+
+def write_jsonl_records_atomic(path: Path, records: Sequence[Dict]) -> None:
+    """Атомарно перезаписывает JSONL-файл списком dict-записей и инвалидирует timeline_cache.json."""
+    lines = [json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in records]
+    write_jsonl_lines_atomic(path, lines)
+    invalidate_timeline_cache(path)

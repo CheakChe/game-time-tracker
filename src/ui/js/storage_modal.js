@@ -221,6 +221,12 @@ async function refreshAppSettingsModal() {
       hintEl.textContent = "При сворачивании открыть окно или выйти можно через иконку приложения.";
     }
   }
+  const rtHintEl = document.getElementById("appSettingsRuntimeHint");
+  if (rtHintEl) {
+    const modeLabel = res.is_frozen ? "Сборка" : "Исходники (DEV)";
+    const dirTxt = res.app_dir ? ` · Папка данных: ${res.app_dir}` : "";
+    rtHintEl.textContent = `Режим запуска: ${modeLabel}${dirTxt}`;
+  }
 }
 
 async function openAppSettingsModal() {

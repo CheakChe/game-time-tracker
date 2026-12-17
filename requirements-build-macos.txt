@@ -1,0 +1,23 @@
+# Зафиксированные зависимости для воспроизводимой macOS-сборки DMG-релиза.
+# Версии кроссплатформенных пакетов синхронизированы с requirements-build.txt.
+
+# GUI (pywebview + WKWebView / PyObjC)
+pywebview==6.2.1
+bottle==0.13.5
+proxy_tools==0.1.0
+typing_extensions==4.15.0
+pyobjc-core==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-WebKit==13.1
+pyobjc-framework-Security==13.1
+pyobjc-framework-Quartz==13.1
+
+# Трекинг процессов и обработка изображений (без OpenCV/DXGI/WinRT)
+psutil==7.2.2
+numpy==2.4.6
+pillow==12.1.1
+
+# Инструментарий сборки PyInstaller
+pyinstaller==6.21.0
+pyinstaller-hooks-contrib==2026.6
+altgraph==0.17.5

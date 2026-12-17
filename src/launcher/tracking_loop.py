@@ -344,6 +344,7 @@ class _WindowsLivePlatform:
             self._probe,
             max(0.1, min(1.0, sleep_sec)),
             tuple(tokens),
+            stop_evt=self._host._stop_event,
         )
 
 

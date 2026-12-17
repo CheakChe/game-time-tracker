@@ -23,6 +23,7 @@ import {
   renderSessionStripHtml,
   setHidden,
   showToast,
+  withBusyButton,
 } from "./ui_primitives.js";
 
 let _sessDetTargetSlug = "";
@@ -30,6 +31,7 @@ let _sessDetIntervals = [];
 let _sessDetCustomStates = [];
 let _sessDetDeathEvents = [];
 let _sessDetContext = null;
+let _sessDetRawPayload = null;
 let _deathEditCtx = { slug: "", eventId: "", sessionId: "" };
 
 /* ---------- Annotations CRUD ---------- */
@@ -456,6 +458,7 @@ function _renderSessionDetailPayload(s, isAnnotation = false) {
     const cs = s.custom_states || [];
     _sessDetTargetSlug = s.slug || "";
     _sessDetDeathEvents = s.death_events || [];
+    _sessDetRawPayload = isAnnotation ? null : s;
     _sessDetContext = {
       isAnnotation: !!isAnnotation,
       sessionId: s.session_id || "",
@@ -474,6 +477,9 @@ function _renderSessionDetailPayload(s, isAnnotation = false) {
       if (rangeEl) rangeEl.textContent = `${s.day || ""} · ${stTime}${enTime ? "–" + enTime : ""}`;
     }
     setHidden(openBtn, !(s.slug && (STATE.nav === "analytics" || STATE.selectedSlug !== s.slug)));
+    const canMutate = !isAnnotation && !!s.slug && !!s.session_id && !s.is_active_live;
+    setHidden(document.getElementById("sessDetDeleteBtn"), !canMutate);
+    setHidden(document.getElementById("sessDetEditBtn"), !canMutate);
 
     const byState = s.breakdown_sec || {};
     const totBreakdown = Math.max(1, Object.values(byState).reduce((a, b) => a + b, 0));
@@ -601,6 +607,8 @@ async function openAnnotationDetailModal(slug = "", annId = "", processName = ""
   if (titleEl) titleEl.textContent = "Детали метки";
   if (rangeEl) rangeEl.textContent = "";
   setHidden(openBtn, true);
+  setHidden(document.getElementById("sessDetDeleteBtn"), true);
+  setHidden(document.getElementById("sessDetEditBtn"), true);
   if (body) body.innerHTML = renderLoadingState("Загрузка деталей метки...", { compact: true });
   openModal("sessionDetailModal");
 
@@ -624,6 +632,8 @@ async function openSessionDetailModal(sessionId, processName = "", slug = "") {
   if (titleEl) titleEl.textContent = "Детали сессии";
   if (rangeEl) rangeEl.textContent = "";
   setHidden(openBtn, true);
+  setHidden(document.getElementById("sessDetDeleteBtn"), true);
+  setHidden(document.getElementById("sessDetEditBtn"), true);
   if (body) body.innerHTML = renderLoadingState("Загрузка деталей сессии...", { compact: true });
   openModal("sessionDetailModal");
 
@@ -636,6 +646,99 @@ async function openSessionDetailModal(sessionId, processName = "", slug = "") {
   _renderSessionDetailPayload(res.session, false);
 }
 
+
+async function deleteCurrentDetailSession(btnEl) {
+  const ctx = _sessDetContext;
+  if (!ctx || ctx.isAnnotation || !ctx.slug || !ctx.sessionId) return;
+  const ok = await appConfirm({
+    title: "Удаление сессии",
+    message: "Удалить выбранную сессию из журнала игры?",
+    detail: "Все интервалы и события этой сессии будут удалены. Пользовательские метки периодов останутся без изменений.",
+    confirmText: "Удалить",
+    danger: true,
+  });
+  if (!ok) return;
+  await withBusyButton(btnEl, "Удаление…", async () => {
+    const res = await callApi("delete_session", [ctx.slug, ctx.sessionId], {
+      onError: showToast,
+      fallbackError: "Не удалось удалить сессию",
+    });
+    if (!res.ok) return;
+    closeModal("sessionDetailModal");
+    showToast(res.message || "Сессия удалена");
+    await refreshAfterDeathChange(ctx.slug, res.totals || null);
+  });
+}
+
+function _setSessionsMergeMode(scope, active) {
+  const listEl = document.getElementById(`sessionsFeedList_${scope}`);
+  const barEl = document.getElementById(`sessionsMergeBar_${scope}`);
+  const toggleBtn = document.getElementById(`sessionsMergeToggle_${scope}`);
+  if (!listEl || !barEl) return;
+  setHidden(barEl, !active);
+  if (toggleBtn) toggleBtn.textContent = active ? "Скрыть выбор" : "Объединить";
+  listEl.querySelectorAll(".sess-merge-chk-wrap").forEach((el) => setHidden(el, !active));
+  if (!active) {
+    listEl.querySelectorAll(".sess-merge-chk").forEach((cb) => {
+      cb.checked = false;
+    });
+  } else {
+    const extraEl = document.getElementById(`moreSessions_${scope}`);
+    if (extraEl && extraEl.classList.contains("is-hidden")) {
+      setHidden(extraEl, false);
+    }
+  }
+  updateSessionsMergeCount(scope);
+}
+
+function toggleSessionsMergeMode(scope) {
+  const barEl = document.getElementById(`sessionsMergeBar_${scope}`);
+  if (!barEl) return;
+  _setSessionsMergeMode(scope, barEl.classList.contains("is-hidden"));
+}
+
+function updateSessionsMergeCount(scope) {
+  const listEl = document.getElementById(`sessionsFeedList_${scope}`);
+  const cntEl = document.getElementById(`sessionsMergeCount_${scope}`);
+  if (!listEl || !cntEl) return;
+  const checked = [...listEl.querySelectorAll(".sess-merge-chk:checked")];
+  cntEl.textContent = checked.length
+    ? `Выбрано сессий: ${checked.length}`
+    : "Выберите 2+ сессии для объединения";
+}
+
+async function confirmSessionsMerge(scope, slug, btnEl) {
+  const listEl = document.getElementById(`sessionsFeedList_${scope}`);
+  if (!listEl || !slug) return;
+  const ids = [...listEl.querySelectorAll(".sess-merge-chk:checked")]
+    .map((cb) => cb.value)
+    .filter(Boolean);
+  if (ids.length < 2) {
+    showToast("Выберите минимум 2 сессии для объединения");
+    return;
+  }
+  const gapSel = document.getElementById(`sessionsMergeGap_${scope}`);
+  const gapState = gapSel ? String(gapSel.value || "") : "";
+  const ok = await appConfirm({
+    title: "Объединение сессий",
+    message: `Объединить выбранные сессии (${ids.length} шт.) в одну?`,
+    detail: gapState
+      ? `Паузы между сессиями будут заполнены состоянием «${getStateLabel(gapState)}».`
+      : "Паузы между сессиями останутся пустыми, реальное время игры не изменится.",
+    confirmText: "Объединить",
+  });
+  if (!ok) return;
+  await withBusyButton(btnEl, "Объединение…", async () => {
+    const res = await callApi("merge_sessions", [slug, ids, gapState || null], {
+      onError: showToast,
+      fallbackError: "Не удалось объединить сессии",
+    });
+    if (!res.ok) return;
+    _setSessionsMergeMode(scope, false);
+    showToast(res.message || "Сессии объединены");
+    await refreshAfterDeathChange(slug, res.totals || null);
+  });
+}
 
 function registerTimelineModalActions(reg) {
   reg.onClick("sessions-toggle-all", (el) => toggleShowAllSessions(el.dataset.scope, el));
@@ -666,6 +769,13 @@ function registerTimelineModalActions(reg) {
 
   reg.onClick("sess-detail-open", (el) => openSessionDetailModal(el.dataset.sessionId, el.dataset.process || "", el.dataset.slug || ""));
   reg.onClick("sess-detail-open-game", () => openGameFromSessionModal());
+  reg.onClick("sess-detail-delete", (el) => deleteCurrentDetailSession(el));
+  reg.onClick("sess-detail-edit", () => { if (_sessDetRawPayload) APP_HOOKS.openSessionEditorModal(_sessDetRawPayload); });
+  reg.onClick("sessions-merge-toggle", (el) => toggleSessionsMergeMode(el.dataset.scope || "game"));
+  reg.onClick("sessions-merge-cancel", (el) => _setSessionsMergeMode(el.dataset.scope || "game", false));
+  reg.onClick("sessions-merge-stop", () => {});
+  reg.onChange("sessions-merge-check", (el) => updateSessionsMergeCount(el.dataset.scope || "game"));
+  reg.onClick("sessions-merge-confirm", (el) => confirmSessionsMerge(el.dataset.scope || "game", el.dataset.slug || "", el));
   reg.onInput("sess-det-filter", () => renderSessionDetailIntervals());
   reg.onChange("sess-det-filter", () => renderSessionDetailIntervals());
   reg.onClick("sess-det-reset", () => resetSessionDetailFilter());
@@ -675,6 +785,7 @@ export {
   openDeathModal,
   openSessionDetailModal,
   prefillChildLabelInSession,
+  refreshAfterDeathChange as refreshAfterTimelineChange,
   registerTimelineModalActions,
   startLiveAnnotationFromSession,
   stopLiveAnnotation,

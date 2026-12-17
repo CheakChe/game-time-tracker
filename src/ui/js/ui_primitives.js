@@ -577,10 +577,13 @@ function renderSessionStripHtml(s, showProc = false, customStatesList = null, cl
   const clickAttr = canClick
     ? ` class="sess-row clickable" title="Нажмите для детального просмотра сессии" data-action="sess-detail-open" data-session-id="${esc(s.session_id)}" data-process="${esc(s.process || "")}" data-slug="${esc(clickOpts.slug || "")}"`
     : ` class="sess-row"`;
+  const mergeChk = (clickOpts && clickOpts.selectableMerge && s.session_id)
+    ? `<label class="is-hidden sess-merge-chk-wrap u-d-inline-flex u-items-center u-cur-pointer" data-action="sessions-merge-stop" data-stop-prop="1"><input type="checkbox" class="sess-merge-chk" data-change="sessions-merge-check" data-scope="${esc(clickOpts.scope || "game")}" value="${esc(s.session_id)}" /></label> `
+    : "";
   return `
     <div${clickAttr}>
       <div class="sess-head">
-        <span><b>${esc(s.day || "")}</b> ${esc(stTime)}${enTime ? "–" + esc(enTime) : ""}${showProc ? ` · ${esc(gameTitleForProcess(s.process))}` : ""}</span>
+        <span class="u-d-inline-flex u-items-center u-gap-6px">${mergeChk}<span><b>${esc(s.day || "")}</b> ${esc(stTime)}${enTime ? "–" + esc(enTime) : ""}${showProc ? ` · ${esc(gameTitleForProcess(s.process))}` : ""}</span></span>
         <span>Чистая: <b class="u-c-green">${fmtDur(s.real_play_sec)}</b> / ${fmtDur(s.launched_sec)} (${eff}%)${s.deaths ? ` · <span class="u-c-red">Смерти: ${s.deaths}</span>` : ""}${canClick ? ` <span class="u-c-accent u-fs-11px u-ml-4px">↗</span>` : ""}</span>
       </div>
       <div class="sess-strip">${segs}${pins}</div>
@@ -643,22 +646,45 @@ function renderSessionsFeedCard({
   const safeScope = esc(scope);
   const total = list.length;
   const hasMore = total > initialLimit;
+  const canMerge = scope === "game" && !!slug && total >= 2;
+  const stripOpts = { slug, scope, selectableMerge: canMerge };
   const visibleHtml = list
     .slice(0, initialLimit)
-    .map((s) => renderSessionStripHtml(s, showProcess, customStates, { slug }))
+    .map((s) => renderSessionStripHtml(s, showProcess, customStates, stripOpts))
     .join("");
   const extraHtml = hasMore
     ? `<div id="moreSessions_${safeScope}" class="is-hidden">${list
         .slice(initialLimit)
-        .map((s) => renderSessionStripHtml(s, showProcess, customStates, { slug }))
+        .map((s) => renderSessionStripHtml(s, showProcess, customStates, stripOpts))
         .join("")}</div>`
+    : "";
+  const mergeBtnHtml = canMerge
+    ? `<button type="button" id="sessionsMergeToggle_${safeScope}" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="sessions-merge-toggle" data-scope="${safeScope}" data-slug="${esc(slug)}">Объединить</button>`
+    : "";
+  const mergeBarHtml = canMerge
+    ? `<div id="sessionsMergeBar_${safeScope}" class="is-hidden u-d-flex u-items-center u-justify-space-between u-gap-8px u-flex-wrap u-p-6px-10px u-mb-10px u-br-7px u-bg-bg-input u-bd-1px-solid-border">
+        <span id="sessionsMergeCount_${safeScope}" class="u-fs-12px u-c-text-dim">Выберите 2+ сессии для объединения</span>
+        <div class="u-d-flex u-items-center u-gap-6px u-flex-wrap">
+          <select id="sessionsMergeGap_${safeScope}" class="u-bg-bg u-c-text u-bd-1px-solid-border u-br-7px u-p-6px-10px u-fs-11d5px u-ff-inherit">
+            <option value="">Не заполнять паузу</option>
+            <option value="UNFOCUSED">Пауза как «Не в фокусе»</option>
+            <option value="AFK">Пауза как «AFK»</option>
+          </select>
+          <button type="button" id="sessionsMergeConfirm_${safeScope}" class="btn btn-primary u-h-26px u-p-0-10px u-fs-11d5px" data-action="sessions-merge-confirm" data-scope="${safeScope}" data-slug="${esc(slug)}">Объединить</button>
+          <button type="button" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="sessions-merge-cancel" data-scope="${safeScope}">Отмена</button>
+        </div>
+      </div>`
     : "";
   return `
     <div class="card u-mb-16px">
       <div class="u-d-flex u-justify-space-between u-items-center u-gap-8px u-mb-10px u-flex-wrap">
         <div class="card-title u-m-0">Ленты сессий <span class="u-fs-11d5px u-c-text-muted u-fw-500">(нажмите на сессию для деталей)</span></div>
-        ${hasMore ? `<button type="button" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="sessions-toggle-all" data-scope="${safeScope}" data-total="${total}">Показать все (${total})</button>` : ""}
+        <div class="u-d-flex u-items-center u-gap-6px">
+          ${mergeBtnHtml}
+          ${hasMore ? `<button type="button" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="sessions-toggle-all" data-scope="${safeScope}" data-total="${total}">Показать все (${total})</button>` : ""}
+        </div>
       </div>
+      ${mergeBarHtml}
       <div id="sessionsFeedList_${safeScope}" class="sessions-feed-list">
         ${visibleHtml}
         ${extraHtml}

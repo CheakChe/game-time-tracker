@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -30,4 +32,14 @@ def _use_resolved_tempdir_when_symlink() -> None:
     tempfile.tempdir = None
 
 
+def _isolate_boot_log_path() -> None:
+    """Перенаправляет BOOT_LOG_PATH во временный каталог на время прогона тестов."""
+    import launcher.runtime as l_rt
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="gtt_test_logs_"))
+    atexit.register(shutil.rmtree, tmp_dir, True)
+    l_rt.BOOT_LOG_PATH = tmp_dir / "launcher_boot.log"
+
+
 _use_resolved_tempdir_when_symlink()
+_isolate_boot_log_path()

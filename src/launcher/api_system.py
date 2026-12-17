@@ -33,7 +33,7 @@ from launcher.config import (
     save_network_policy,
     save_ui_prefs,
 )
-from launcher.runtime import boot_log, open_path_in_os
+from launcher.runtime import IS_FROZEN, boot_log, open_path_in_os
 from launcher.status_controller import tracking_action_label
 from library.auto_backup import run_auto_backup, should_run_auto_backup
 from library.models import format_size_bytes
@@ -529,6 +529,8 @@ class SystemApiMixin:
             autostart_registered=bool(auto_status.get("enabled", False)),
             autostart_path_matches=bool(auto_status.get("path_matches", False)),
             tray_supported=bool(SUPPORTS_SYSTEM_TRAY or SUPPORTS_MENU_BAR),
+            app_dir=str(self._base_dir),
+            is_frozen=bool(IS_FROZEN),
         )
 
     def set_app_settings(self, settings: Dict[str, Any]) -> Dict[str, Any]:

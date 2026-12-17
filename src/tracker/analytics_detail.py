@@ -31,6 +31,7 @@ def load_session_detail(
     count_cutscenes_map: Optional[Dict[str, bool]] = None,
     custom_states_map: Optional[Dict[str, Dict[str, bool]]] = None,
     process_names: Optional[List[str]] = None,
+    game_key_by_path: Optional[Dict[Path, str]] = None,
 ) -> Optional[Dict]:
     """
     Возвращает детальную сводку по одной конкретной игровой сессии:
@@ -54,6 +55,7 @@ def load_session_detail(
         session_id_filter=target_sid,
         process_filter_low="" if proc_filters_low is not None else proc_filter_low,
         process_filters_low=proc_filters_low,
+        game_key_by_path=game_key_by_path,
     )
     if not smoothed:
         return None
@@ -76,6 +78,7 @@ def load_session_detail(
         if proc and not proc_name:
             proc_name = proc
         proc_low = proc.lower()
+        gkey_low = str(rec.get("_game_key") or "").lower()
 
         if rtype == "interval":
             st = str(rec.get("state") or "UNKNOWN")
@@ -94,7 +97,7 @@ def load_session_detail(
                 launched_sec += dur
             if st not in (GameState.NOT_RUNNING.value, GameState.UNFOCUSED.value):
                 focused_sec += dur
-            if _is_real_state(st, proc_low, inv_map, cut_map, cs_map):
+            if _is_real_state(st, proc_low, inv_map, cut_map, cs_map, game_key_low=gkey_low):
                 real_play_sec += dur
             if st == GameState.GAMEPLAY.value and dur > longest_gp_sec:
                 longest_gp_sec = dur
@@ -180,6 +183,9 @@ def load_annotation_detail(
     count_cutscenes_map: Optional[Dict[str, bool]] = None,
     custom_states_map: Optional[Dict[str, Dict[str, bool]]] = None,
     process_names: Optional[List[str]] = None,
+    game_key_by_path: Optional[Dict[Path, str]] = None,
+    *,
+    filter_by_process: bool = True,
 ) -> Optional[Dict]:
     """
     Возвращает детальную сводку по одной метке периода (включая многосегментные и активные метки):
@@ -214,11 +220,13 @@ def load_annotation_detail(
     windows.sort(key=lambda w: w[0])
 
     proc_filters_low: Optional[set[str]] = None
-    if process_names:
-        norm_set = {str(p or "").strip().lower() for p in process_names if str(p or "").strip()}
-        if norm_set:
-            proc_filters_low = norm_set
-    proc_filter_low = str(process_filter or annotation.get("process") or "").strip().lower()
+    proc_filter_low = ""
+    if filter_by_process:
+        if process_names:
+            norm_set = {str(p or "").strip().lower() for p in process_names if str(p or "").strip()}
+            if norm_set:
+                proc_filters_low = norm_set
+        proc_filter_low = str(process_filter or annotation.get("process") or "").strip().lower()
     inv_map, cut_map, cs_map = _normalize_state_maps(
         count_inventory_map, count_cutscenes_map, custom_states_map
     )
@@ -227,6 +235,7 @@ def load_annotation_detail(
         jsonl_paths,
         process_filter_low="" if proc_filters_low is not None else proc_filter_low,
         process_filters_low=proc_filters_low,
+        game_key_by_path=game_key_by_path,
     )
 
     proc_name = str(annotation.get("process") or "")
@@ -245,6 +254,7 @@ def load_annotation_detail(
         if proc and not proc_name:
             proc_name = proc
         proc_low = proc.lower()
+        gkey_low = str(rec.get("_game_key") or "").lower()
 
         if rtype == "interval":
             st = str(rec.get("state") or "UNKNOWN")
@@ -271,7 +281,7 @@ def load_annotation_detail(
                     launched_sec += ov_sec
                 if st not in (GameState.NOT_RUNNING.value, GameState.UNFOCUSED.value):
                     focused_sec += ov_sec
-                if _is_real_state(st, proc_low, inv_map, cut_map, cs_map):
+                if _is_real_state(st, proc_low, inv_map, cut_map, cs_map, game_key_low=gkey_low):
                     real_play_sec += ov_sec
                 if st == GameState.GAMEPLAY.value and ov_sec > longest_gp_sec:
                     longest_gp_sec = ov_sec

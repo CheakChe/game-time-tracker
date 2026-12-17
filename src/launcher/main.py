@@ -264,6 +264,7 @@ def _build_tray_controller(
         on_show=on_show,
         on_toggle_tracking=on_toggle,
         on_quit=on_quit,
+        on_system_shutdown=cleanup_once,
         is_tracking_running=is_running,
     )
 

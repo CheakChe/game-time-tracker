@@ -643,6 +643,10 @@
           <span class="u-fs-12px u-c-text-dim u-ws-nowrap" id="sessDetRange"></span>
         </div>
         <div class="u-d-flex u-items-center u-gap-8px u-shrink-0">
+          <button type="button" id="sessDetEditBtn" class="is-hidden btn u-h-28px u-p-0-10px u-fs-12px"
+            data-action="sess-detail-edit">Редактировать дорожку</button>
+          <button type="button" id="sessDetDeleteBtn" class="is-hidden btn btn-danger u-h-28px u-p-0-10px u-fs-12px"
+            data-action="sess-detail-delete">Удалить сессию</button>
           <button type="button" id="sessDetOpenGameBtn" class="is-hidden btn u-h-28px u-p-0-10px u-fs-12px"
             data-action="sess-detail-open-game">Открыть игру</button>
           <button type="button" class="btn u-h-28px u-p-0-10px" data-action="modal-close" data-modal="sessionDetailModal" aria-label="Закрыть"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
@@ -650,6 +654,75 @@
       </div>
       <div id="sessDetBody" class="modal-body u-maxh-76vh u-ovy-auto u-d-flex u-flex-column u-gap-14px">
         <div class="u-fs-13px u-c-text-dim u-p-12px-0">Загрузка деталей сессии...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Visual Session Track Editor -->
+  <div id="sessionEditorModal" class="modal-backdrop modal-nested">
+    <div class="modal u-maxw-820px u-w-94vw" role="dialog" aria-modal="true" aria-labelledby="sessEditTitle">
+      <div class="modal-head">
+        <span class="u-fs-15px u-fw-700 u-c-text-strong u-ov-hidden u-to-ellipsis u-ws-nowrap" id="sessEditTitle">Редактор дорожки сессии</span>
+        <button type="button" class="btn u-h-28px u-p-0-10px" data-action="modal-close" data-modal="sessionEditorModal" aria-label="Закрыть"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="modal-body u-d-flex u-flex-column u-gap-12px">
+        <div class="se-toolbar u-d-flex u-justify-space-between u-items-center u-gap-8px u-flex-wrap">
+          <div class="u-d-flex u-items-center u-gap-6px">
+            <button type="button" class="btn u-h-26px u-p-0-10px u-fs-12px" data-action="se-zoom-out" title="Отдалить">−</button>
+            <span id="seZoomLabel" class="u-fs-12px u-c-text-dim u-ws-nowrap">100%</span>
+            <button type="button" class="btn u-h-26px u-p-0-10px u-fs-12px" data-action="se-zoom-in" title="Приблизить">+</button>
+            <button type="button" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="se-zoom-reset">100%</button>
+            <span class="u-fs-11px u-c-text-muted">Ctrl + колесо для зума</span>
+          </div>
+          <div class="u-d-flex u-items-center u-gap-6px">
+            <button type="button" id="seUndoBtn" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="se-undo">Отменить (Ctrl+Z)</button>
+          </div>
+        </div>
+
+        <div id="seViewport" class="se-viewport">
+          <div id="seTrackWrap" class="se-track-wrap">
+            <div id="seRuler" class="se-ruler"></div>
+            <div id="seLane" class="se-lane"></div>
+          </div>
+        </div>
+
+        <div id="seSegInspector" class="is-hidden se-inspector u-d-flex u-flex-column u-gap-10px u-p-12px-14px u-br-10px u-bg-bg-input u-bd-1px-solid-border">
+          <div class="u-d-flex u-justify-space-between u-items-center u-gap-8px u-flex-wrap">
+            <div class="u-d-flex u-items-center u-gap-8px u-flex-wrap">
+              <span class="u-fs-12d5px u-fw-700 u-c-text-strong">Выбранный блок</span>
+              <select id="seSegStateSel" class="u-bg-bg u-c-text u-bd-1px-solid-border u-br-7px u-p-6px-10px u-fs-12px u-ff-inherit" data-change="se-seg-state"></select>
+              <span id="seSegDurLabel" class="u-fs-12px u-c-text-dim"></span>
+            </div>
+            <div class="u-d-flex u-items-center u-gap-6px">
+              <button type="button" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="se-split">Разрезать</button>
+              <button type="button" class="btn btn-danger u-h-26px u-p-0-10px u-fs-11d5px" data-action="se-delete-seg">Удалить блок</button>
+            </div>
+          </div>
+          <div class="u-d-flex u-items-center u-gap-8px u-flex-wrap">
+            <input id="seSegStartInp" type="text" class="u-bg-bg u-c-text u-bd-1px-solid-border u-br-7px u-p-6px-10px u-fs-12px u-ff-consolas-monospace" placeholder="YYYY-MM-DDTHH:MM:SS" />
+            <span class="u-c-text-muted">—</span>
+            <input id="seSegEndInp" type="text" class="u-bg-bg u-c-text u-bd-1px-solid-border u-br-7px u-p-6px-10px u-fs-12px u-ff-consolas-monospace" placeholder="YYYY-MM-DDTHH:MM:SS" />
+            <button type="button" class="btn u-h-26px u-p-0-10px u-fs-11d5px" data-action="se-seg-apply-time">Применить время</button>
+          </div>
+        </div>
+
+        <div id="seGapInspector" class="is-hidden se-inspector u-d-flex u-justify-space-between u-items-center u-gap-8px u-flex-wrap u-p-12px-14px u-br-10px u-bg-bg-input u-bd-1px-solid-border">
+          <span id="seGapRangeLabel" class="u-fs-12px u-c-text-dim"></span>
+          <div class="u-d-flex u-items-center u-gap-6px u-flex-wrap">
+            <select id="seGapStateSel" class="u-bg-bg u-c-text u-bd-1px-solid-border u-br-7px u-p-6px-10px u-fs-12px u-ff-inherit"></select>
+            <button type="button" class="btn btn-primary u-h-26px u-p-0-10px u-fs-11d5px" data-action="se-insert-gap">Вставить состояние</button>
+          </div>
+        </div>
+
+        <div id="seEmptyInspector" class="u-fs-12px u-c-text-muted u-lh-1d45">
+          Нажмите на блок, чтобы изменить состояние, разрезать, удалить или потянуть его края. Нажмите на пустое место дорожки (Не в фокусе), чтобы вставить туда новое состояние.
+        </div>
+
+        <div id="seSummary" class="u-fs-12px u-c-text-dim"></div>
+      </div>
+      <div class="modal-foot u-justify-flex-end u-gap-8px">
+        <button type="button" class="btn" data-action="modal-close" data-modal="sessionEditorModal">Отмена</button>
+        <button type="button" class="btn btn-primary" data-action="se-save">Сохранить дорожку</button>
       </div>
     </div>
   </div>
@@ -779,8 +852,8 @@
           <label>Режим проверки</label>
           <select id="ocrSandboxMode" class="u-bg-bg-input u-c-text u-bd-1px-solid-border u-br-7px u-p-7px-10px">
             <option value="text">Проверка текста (вставить текст OCR вручную)</option>
-            <option value="image">Скриншот с диска (WinRT OCR + классификатор)</option>
-            <option value="window">Текущее активное окно (DXGI + WinRT OCR)</option>
+            <option value="image">Скриншот с диска (OCR + классификатор)</option>
+            <option value="window">Текущее активное окно (захват экрана + OCR)</option>
           </select>
         </div>
         <div class="field">
@@ -887,6 +960,7 @@
             <span>Автозапуск при входе в систему</span>
           </label>
           <div id="appSettingsAutostartHint" class="u-fs-12px u-c-text-dim u-lh-1d45"></div>
+          <div id="appSettingsRuntimeHint" class="u-fs-11d5px u-c-text-muted u-lh-1d45"></div>
         </div>
         <div class="u-d-flex u-flex-column u-gap-10px u-p-12px-14px u-br-10px u-bg-bg-input u-bd-1px-solid-border">
           <div class="u-fs-13d5px u-fw-700 u-c-text-strong">Перенос настроек приложения (JSON)</div>

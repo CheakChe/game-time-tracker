@@ -288,5 +288,587 @@ class TestSlugSafety(unittest.TestCase):
             self.assertFalse((base / "escape").exists())
 
 
+
+
+class TestSessionReliabilityAndCrud(unittest.TestCase):
+    def _sample_records(self):
+        return [
+            {
+                "type": "event", "event_id": "e1", "session_id": "s1",
+                "process": "oldgame.exe", "event": "game_launched", "at": "2026-12-10T10:00:00",
+            },
+            {
+                "type": "interval", "interval_id": "i1", "session_id": "s1",
+                "process": "oldgame.exe", "state": "GAMEPLAY",
+                "start": "2026-12-10T10:00:00", "end": "2026-12-10T10:10:00", "duration_sec": 600.0,
+            },
+            {
+                "type": "event", "event_id": "d1", "session_id": "s1",
+                "process": "oldgame.exe", "event": "death", "at": "2026-12-10T10:05:00", "matched": "YOU DIED",
+            },
+            {
+                "type": "event", "event_id": "e2", "session_id": "s1",
+                "process": "oldgame.exe", "event": "game_exited", "at": "2026-12-10T10:10:00",
+            },
+            {
+                "type": "event", "event_id": "e3", "session_id": "s2",
+                "process": "newgame.exe", "event": "game_launched", "at": "2026-12-10T10:15:00",
+            },
+            {
+                "type": "interval", "interval_id": "i2", "session_id": "s2",
+                "process": "newgame.exe", "state": "GAMEPLAY",
+                "start": "2026-12-10T10:15:00", "end": "2026-12-10T10:25:00", "duration_sec": 600.0,
+            },
+            {
+                "type": "event", "event_id": "e4", "session_id": "s2",
+                "process": "newgame.exe", "event": "game_exited", "at": "2026-12-10T10:25:00",
+            },
+        ]
+
+    def test_merge_timeline_bytes_aborts_on_local_read_oserror(self):
+        from unittest import mock
+        from library import backup_merge as bm
+
+        with tempfile.TemporaryDirectory() as td:
+            local_path = Path(td) / "timeline.jsonl"
+            original = json.dumps(self._sample_records()[1]) + "\n"
+            local_path.write_text(original, encoding="utf-8")
+            incoming = (json.dumps(self._sample_records()[5]) + "\n").encode("utf-8")
+
+            with mock.patch.object(bm, "read_jsonl_records_strict", side_effect=OSError("locked")):
+                with self.assertRaises(OSError):
+                    bm.merge_timeline_bytes(local_path, incoming)
+
+            self.assertEqual(local_path.read_text(encoding="utf-8"), original)
+
+    def test_session_crud_delete_merge_and_update_segments(self):
+        from tracker.analytics import load_jsonl_analytics
+        from tracker.session_crud import delete_session, merge_sessions, update_session_segments
+
+        with tempfile.TemporaryDirectory() as td:
+            jl = Path(td) / "timeline.jsonl"
+            jl.write_text("\n".join(json.dumps(r) for r in self._sample_records()) + "\n", encoding="utf-8")
+
+            # Merge with gap bridge
+            m_res = merge_sessions(jl, ["s2", "s1"], bridge_gap_state="UNFOCUSED")
+            self.assertTrue(m_res["ok"], m_res)
+            self.assertEqual(m_res["session_id"], "s1")
+            self.assertEqual(m_res["bridge_intervals_added"], 1)
+
+            an = load_jsonl_analytics([jl])
+            self.assertEqual(len(an["sessions"]["list"]), 1)
+            self.assertAlmostEqual(an["totals"]["real_play_sec"], 1200.0, places=1)
+            self.assertAlmostEqual(an["totals"]["launched_sec"], 1500.0, places=1)
+            self.assertEqual(an["deaths_analytics"]["total"], 1)
+
+            # Update segments: adjacent same-state merge + death preservation
+            u_res = update_session_segments(
+                jl,
+                "s1",
+                [
+                    {"start": "2026-12-10T10:00:00", "end": "2026-12-10T10:05:00", "state": "GAMEPLAY"},
+                    {"start": "2026-12-10T10:05:00", "end": "2026-12-10T10:10:00", "state": "GAMEPLAY"},
+                    {"start": "2026-12-10T10:10:00", "end": "2026-12-10T10:15:00", "state": "AFK"},
+                ],
+            )
+            self.assertTrue(u_res["ok"], u_res)
+            self.assertEqual(u_res["intervals_count"], 2)
+
+            # Overlapping segments rejected
+            bad_u = update_session_segments(
+                jl,
+                "s1",
+                [
+                    {"start": "2026-12-10T10:00:00", "end": "2026-12-10T10:06:00", "state": "GAMEPLAY"},
+                    {"start": "2026-12-10T10:05:00", "end": "2026-12-10T10:10:00", "state": "AFK"},
+                ],
+            )
+            self.assertFalse(bad_u["ok"])
+
+            # Delete session
+            d_res = delete_session(jl, "s1")
+            self.assertTrue(d_res["ok"], d_res)
+            self.assertFalse(delete_session(jl, "s1")["ok"])
+            an_after = load_jsonl_analytics([jl])
+            self.assertEqual(len(an_after["sessions"]["list"]), 0)
+
+    def test_launcher_api_session_crud_active_lock_and_renamed_process(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from launcher.api import LauncherApi
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            api = LauncherApi(base, asset_port=0)
+            meta, prof = api._lib.add_game(title="My Game", process_name="newgame.exe")
+            jl = Path(prof.jsonl_log_file)
+            jl.write_text("\n".join(json.dumps(r) for r in self._sample_records()) + "\n", encoding="utf-8")
+
+            # Историческая сессия под старым process_name (oldgame.exe) учитывается и открывается
+            api._reload_history_totals(meta.slug)
+            self.assertAlmostEqual(api._history_totals[meta.slug]["real_play_sec"], 1200.0, places=1)
+            det = api.get_session_detail("s1", slug=meta.slug)
+            self.assertTrue(det["ok"], det)
+            self.assertEqual(det["session"]["session_id"], "s1")
+            self.assertFalse(det["session"]["is_active_live"])
+
+            # Активная live-сессия защищена от удаления/объединения/редактирования
+            fake_tr = SimpleNamespace(
+                jsonl_logger=SimpleNamespace(
+                    session_id="s2",
+                    io_lock=__import__("threading").RLock(),
+                    close_in_place_interval=lambda: None,
+                )
+            )
+            with mock.patch.object(api._tracker_ctrl, "get_tracker", return_value=fake_tr):
+                blocked = api.delete_session(meta.slug, "s2")
+                self.assertFalse(blocked["ok"])
+                self.assertEqual(blocked.get("code"), "session_active")
+                blocked_merge = api.merge_sessions(meta.slug, ["s1", "s2"])
+                self.assertFalse(blocked_merge["ok"])
+                self.assertEqual(blocked_merge.get("code"), "session_active")
+
+            # После завершения трекинга merge + delete работают и обновляют итоги
+            m_res = api.merge_sessions(meta.slug, ["s1", "s2"])
+            self.assertTrue(m_res["ok"], m_res)
+            self.assertAlmostEqual(m_res["totals"]["real_play_sec"], 1200.0, places=1)
+
+            d_res = api.delete_session(meta.slug, m_res["session_id"])
+            self.assertTrue(d_res["ok"], d_res)
+            self.assertAlmostEqual(d_res["totals"]["real_play_sec"], 0.0, places=1)
+
+            # get_app_settings возвращает app_dir и is_frozen
+            app_st = api.get_app_settings()
+            self.assertTrue(app_st["ok"])
+            self.assertEqual(app_st["app_dir"], str(base))
+            self.assertIn("is_frozen", app_st)
+
+    def test_tray_shutdown_and_sleep_poll_stop_event(self):
+        import asyncio
+        import threading
+        from launcher.tray import TrayController
+        from tracker.input_patterns import sleep_with_toggle_poll
+        from tracker.models import GameProfile
+
+        self.assertEqual(GameProfile(process_name="game.exe").checkpoint_interval_sec, 15.0)
+
+        called = []
+        tray = TrayController(on_system_shutdown=lambda: called.append("flush"))
+        tray.handle_system_shutdown()
+        self.assertEqual(called, ["flush"])
+
+        evt = threading.Event()
+        evt.set()
+        t0 = __import__("time").monotonic()
+        asyncio.run(sleep_with_toggle_poll(None, 5.0, (), stop_evt=evt))
+        self.assertLess(__import__("time").monotonic() - t0, 0.5)
+
+
+    def test_session_editor_segments_with_unfocused_gaps_custom_states_and_collision(self):
+        from tracker.analytics import load_jsonl_analytics
+        from tracker.session_crud import update_session_segments
+
+        with tempfile.TemporaryDirectory() as td:
+            jl = Path(td) / "timeline.jsonl"
+            jl.write_text("\n".join(json.dumps(r) for r in self._sample_records()) + "\n", encoding="utf-8")
+
+            # Замена сегментов s1 с внутренним UNFOCUSED-промежутком и кастомным состоянием
+            res = update_session_segments(
+                jl,
+                "s1",
+                [
+                    {"start": "2026-12-10T10:01:00", "end": "2026-12-10T10:04:00", "state": "GAMEPLAY"},
+                    {"start": "2026-12-10T10:04:00", "end": "2026-12-10T10:06:00", "state": "UNFOCUSED"},
+                    {"start": "2026-12-10T10:06:00", "end": "2026-12-10T10:09:00", "state": "BOSS"},
+                ],
+                allowed_custom_states=["BOSS"],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["start"], "2026-12-10T10:01:00")
+            self.assertEqual(res["end"], "2026-12-10T10:09:00")
+            self.assertEqual(res["intervals_count"], 3)
+
+            # Пересечение s1 с соседней сессией s2 (10:15..10:25) должно отклоняться
+            coll = update_session_segments(
+                jl,
+                "s1",
+                [{"start": "2026-12-10T10:00:00", "end": "2026-12-10T10:20:00", "state": "GAMEPLAY"}],
+            )
+            self.assertFalse(coll["ok"])
+
+            an = load_jsonl_analytics([jl], custom_states_map={"oldgame.exe": {"BOSS": True}})
+            self.assertEqual(len(an["sessions"]["list"]), 2)
+            # s1: 3m GAMEPLAY + 2m UNFOCUSED + 3m BOSS = 8m launched (480s), 6m real play (360s)
+            # s2: 10m GAMEPLAY = 600s
+            self.assertAlmostEqual(an["totals"]["real_play_sec"], 960.0, places=1)
+            self.assertAlmostEqual(an["totals"]["launched_sec"], 1080.0, places=1)
+
+
+    def test_merge_sessions_rejects_non_adjacent_overlap_and_editor_rejects_focused(self):
+        from tracker.session_crud import merge_sessions, update_session_segments
+
+        with tempfile.TemporaryDirectory() as td:
+            jl = Path(td) / "timeline.jsonl"
+            recs = [
+                {"type": "interval", "session_id": "s1", "process": "game.exe", "state": "GAMEPLAY", "start": "2026-12-10T10:00:00", "end": "2026-12-10T11:00:00", "duration_sec": 3600.0},
+                {"type": "interval", "session_id": "s2", "process": "game.exe", "state": "GAMEPLAY", "start": "2026-12-10T12:00:00", "end": "2026-12-10T13:00:00", "duration_sec": 3600.0},
+                {"type": "interval", "session_id": "s3", "process": "game.exe", "state": "GAMEPLAY", "start": "2026-12-10T14:00:00", "end": "2026-12-10T15:00:00", "duration_sec": 3600.0},
+            ]
+            jl.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            before = jl.read_text(encoding="utf-8")
+
+            # Объединение s1 и s3 через невыбранную s2 должно отклоняться (и с bridge_gap_state, и без него)
+            res_bridge = merge_sessions(jl, ["s1", "s3"], bridge_gap_state="GAMEPLAY")
+            self.assertFalse(res_bridge["ok"])
+            self.assertIn("s2", res_bridge["error"])
+
+            res_no_bridge = merge_sessions(jl, ["s1", "s3"], bridge_gap_state=None)
+            self.assertFalse(res_no_bridge["ok"])
+            self.assertIn("s2", res_no_bridge["error"])
+            self.assertEqual(jl.read_text(encoding="utf-8"), before)
+
+            # Новые интервалы с устаревшим состоянием FOCUSED не допускаются
+            res_focused = update_session_segments(
+                jl,
+                "s1",
+                [{"start": "2026-12-10T10:00:00", "end": "2026-12-10T11:00:00", "state": "FOCUSED"}],
+            )
+            self.assertFalse(res_focused["ok"])
+
+    def test_update_session_segments_preserves_historical_custom_state_and_case_insensitive(self):
+        from tracker.io_utils import read_jsonl_records_strict
+        from tracker.session_crud import update_session_segments
+
+        with tempfile.TemporaryDirectory() as td:
+            jl = Path(td) / "timeline.jsonl"
+            recs = [
+                {"type": "interval", "session_id": "s1", "process": "game.exe", "state": "FOCUSED", "start": "2026-12-10T10:00:00", "end": "2026-12-10T10:05:00", "duration_sec": 300.0},
+                {"type": "interval", "session_id": "s1", "process": "game.exe", "state": "OLD_RAID", "start": "2026-12-10T10:05:00", "end": "2026-12-10T10:15:00", "duration_sec": 600.0},
+            ]
+            jl.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+            # Исторический OLD_RAID не в текущем профиле, но сохраняется; boss нормализуется к BOSS
+            res = update_session_segments(
+                jl,
+                "s1",
+                [
+                    {"start": "2026-12-10T10:00:00", "end": "2026-12-10T10:05:00", "state": "boss"},
+                    {"start": "2026-12-10T10:05:00", "end": "2026-12-10T10:15:00", "state": "old_raid"},
+                ],
+                allowed_custom_states=["BOSS"],
+            )
+            self.assertTrue(res["ok"], res)
+            saved_ivs = [r for r in read_jsonl_records_strict(jl) if r.get("type") == "interval"]
+            self.assertEqual([r["state"] for r in saved_ivs], ["BOSS", "OLD_RAID"])
+
+            # Даже если FOCUSED был в истории сессии, повторно писать FOCUSED запрещено
+            res_focused = update_session_segments(
+                jl,
+                "s1",
+                [{"start": "2026-12-10T10:00:00", "end": "2026-12-10T10:15:00", "state": "FOCUSED"}],
+                allowed_custom_states=["BOSS"],
+            )
+            self.assertFalse(res_focused["ok"])
+
+    def test_session_editor_preserves_edge_unfocused_and_guards_input_undo(self):
+        editor_src = (Path(__file__).resolve().parent.parent / "src" / "ui" / "js" / "session_editor.js").read_text(encoding="utf-8")
+        # _buildSavePayload обязан сохранять крайние UNFOCUSED-интервалы (viewStart..segs[0] и last..viewEnd)
+        self.assertIn("segs[0].startMs - viewStart >= _MIN_SEG_MS", editor_src)
+        self.assertIn("viewEnd - last.endMs >= _MIN_SEG_MS", editor_src)
+        # _allStateOptions подмешивает исторические состояния из _ed.segments
+        self.assertIn("for (const seg of (_ed.segments || []))", editor_src)
+        # Ctrl+Z не перехватывается при фокусе в input/textarea/select
+        self.assertIn('closest("input, textarea, select")', editor_src)
+
+    def test_session_editor_undo_bounds_custom_play_and_split_preserve(self):
+        """Регрессия: Undo откатывает viewStartMs/viewEndMs, сводка учитывает custom_states, а split не склеивается при правке границы."""
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node не установлен в окружении")
+
+        import re
+
+        ui_js_dir = Path(__file__).resolve().parent.parent / "src" / "ui" / "js"
+        for js_file in sorted(ui_js_dir.glob("*.js")):
+            txt = js_file.read_text(encoding="utf-8")
+            self.assertIsNone(
+                re.search(r"withBusyButton\s*\([^,]+,\s*(?:async\s*)?\(", txt),
+                msg=f"{js_file.name}: withBusyButton требует 3 аргумента (btnOrId, busyText, asyncFn)",
+            )
+        with tempfile.TemporaryDirectory() as td:
+            js_copy = Path(td) / "js"
+            shutil.copytree(ui_js_dir, js_copy)
+            (Path(td) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+            runner = Path(td) / "run_editor_test.mjs"
+            runner.write_text(
+                """import assert from "node:assert/strict";
+
+const els = new Map();
+function makeEl(id = "") {
+  const classes = new Set();
+  return {
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    disabled: false,
+    dataset: {},
+    style: { setProperty() {}, removeProperty() {} },
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+      toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+    },
+    focus() {},
+    closest() { return null; },
+    hasAttribute() { return false; },
+    setAttribute() {},
+    removeAttribute() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+}
+for (const id of [
+  "sessionEditorModal", "sessEditTitle", "seTrackWrap", "seLane", "seRuler",
+  "seSummary", "seUndoBtn", "seZoomLabel", "seSegInspector", "seGapInspector",
+  "seEmptyInspector", "seSegStateSel", "seSegStartInp", "seSegEndInp",
+  "seSegDurLabel", "seGapRangeLabel", "seGapStateSel", "toast",
+]) {
+  els.set(id, makeEl(id));
+}
+
+globalThis.HTMLElement = class HTMLElement {};
+const savedPayloads = [];
+globalThis.window = {
+  addEventListener() {},
+  pywebview: {
+    api: {
+      async update_session_segments(slug, sid, payload) {
+        savedPayloads.push(payload);
+        return { ok: true, message: "OK", totals: {} };
+      },
+    },
+  },
+};
+globalThis.document = {
+  activeElement: null,
+  body: makeEl("body"),
+  getElementById(id) { return els.get(id) || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+
+const { APP_HOOKS } = await import("./js/state.js");
+APP_HOOKS.refreshAfterTimelineChange = async () => {};
+const { openSessionEditorModal, registerSessionEditorActions } = await import("./js/session_editor.js");
+
+const actions = new Map();
+registerSessionEditorActions({
+  onClick(name, fn) { actions.set(`click:${name}`, fn); },
+  onChange(name, fn) { actions.set(`change:${name}`, fn); },
+});
+
+// 1. Undo после расширения границ через _applySegTimes обязан откатить viewStartMs/viewEndMs
+//    и не создавать фантомный UNFOCUSED-интервал при сохранении.
+openSessionEditorModal({
+  slug: "demo",
+  session_id: "s1",
+  process: "demo.exe",
+  game_title: "Demo",
+  is_active_live: false,
+  custom_states: [
+    { name: "BOSS_FIGHT", count_as_play: true },
+    { name: "LOBBY_WAIT", count_as_play: false },
+  ],
+  intervals: [
+    { type: "interval", state: "GAMEPLAY", start: "2026-04-01T10:00:00", end: "2026-04-01T10:10:00" },
+    { type: "interval", state: "BOSS_FIGHT", start: "2026-04-01T10:10:00", end: "2026-04-01T10:15:00" },
+    { type: "interval", state: "LOBBY_WAIT", start: "2026-04-01T10:15:00", end: "2026-04-01T10:20:00" },
+  ],
+});
+
+// 2. Сводка «Геймплей» включает custom_state с count_as_play=true (10м + 5м = 15м), но не count_as_play=false.
+assert.ok(els.get("seSummary").textContent.includes("Геймплей: 15м"), els.get("seSummary").textContent);
+
+// Расширяем первый сегмент на 5 минут раньше -> затем делаем Undo
+els.get("seSegStartInp").value = "2026-04-01T09:55:00";
+els.get("seSegEndInp").value = "2026-04-01T10:10:00";
+actions.get("click:se-seg-apply-time")();
+assert.ok(els.get("seSummary").textContent.includes("09:55:00"), els.get("seSummary").textContent);
+
+actions.get("click:se-undo")();
+assert.ok(els.get("seSummary").textContent.includes("10:00:00–10:20:00"), els.get("seSummary").textContent);
+
+await actions.get("click:se-save")(makeEl("saveBtn"));
+assert.equal(savedPayloads.length, 1);
+assert.equal(savedPayloads[0][0].state, "GAMEPLAY");
+assert.equal(savedPayloads[0][0].start, "2026-04-01T10:00:00");
+assert.ok(!savedPayloads[0].some((x) => x.state === "UNFOCUSED"));
+
+// 3. Разрезание блока + сдвиг границы через _applySegTimes не склеивает две половины до сохранения,
+//    а _buildSavePayload при сохранении аккуратно схлопывает смежные одинаковые состояния.
+openSessionEditorModal({
+  slug: "demo",
+  session_id: "s2",
+  process: "demo.exe",
+  game_title: "Demo",
+  is_active_live: false,
+  custom_states: [],
+  intervals: [
+    { type: "interval", state: "GAMEPLAY", start: "2026-04-01T12:00:00", end: "2026-04-01T12:10:00" },
+  ],
+});
+actions.get("click:se-split")();
+assert.ok(els.get("seSummary").textContent.includes("Блоков: 2"), els.get("seSummary").textContent);
+
+els.get("seSegStartInp").value = "2026-04-01T12:00:00";
+els.get("seSegEndInp").value = "2026-04-01T12:04:00";
+actions.get("click:se-seg-apply-time")();
+assert.ok(els.get("seSummary").textContent.includes("Блоков: 2"), els.get("seSummary").textContent);
+""",
+                encoding="utf-8",
+            )
+            proc = subprocess.run([node_bin, str(runner)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+    def test_boot_log_isolated_during_test_runs(self):
+        import launcher.runtime as l_rt
+
+        repo_boot_log = (Path(__file__).resolve().parent.parent / "logs" / "launcher_boot.log").resolve()
+        self.assertNotEqual(l_rt.BOOT_LOG_PATH.resolve(), repo_boot_log)
+
+    def test_timeline_write_lock_unified_across_sessions_and_timeline_mixins(self):
+        import threading
+        from types import SimpleNamespace
+        from launcher.api import LauncherApi
+
+        root = Path(__file__).resolve().parent.parent
+        sess_src = (root / "src" / "launcher" / "api_sessions.py").read_text(encoding="utf-8")
+        tl_src = (root / "src" / "launcher" / "api_timeline.py").read_text(encoding="utf-8")
+        self.assertIn("_timeline_write_lock(", sess_src)
+        self.assertIn("_timeline_write_lock(", tl_src)
+        self.assertNotIn("close_in_place_interval(", sess_src)
+        self.assertNotIn("close_in_place_interval(", tl_src)
+
+        closed_calls = []
+
+        class _FakeLogger:
+            def __init__(self, sid: str) -> None:
+                self.session_id = sid
+                self.io_lock = threading.Lock()
+
+            def close_in_place_interval(self) -> None:
+                closed_calls.append(self.session_id)
+
+        fake_tr = SimpleNamespace(jsonl_logger=_FakeLogger("live_s1"))
+        with tempfile.TemporaryDirectory() as td:
+            api = LauncherApi(Path(td), 0)
+            api._tracker_ctrl = SimpleNamespace(get_tracker=lambda slug: fake_tr if slug == "demo" else None)
+
+            # 1. Активная сессия блокируется с code="session_active"
+            with api._timeline_write_lock("demo", forbid_session_ids=("live_s1",)) as (tr, err):
+                self.assertIsNone(tr)
+                self.assertIsNotNone(err)
+                self.assertEqual(err.get("code"), "session_active")
+            self.assertEqual(closed_calls, [])
+
+            # 2. В режиме обслуживания запись блокируется с code="maintenance_active"
+            api._maintenance_active = True
+            try:
+                with api._timeline_write_lock("demo") as (tr, err):
+                    self.assertIsNone(tr)
+                    self.assertIsNotNone(err)
+                    self.assertEqual(err.get("code"), "maintenance_active")
+            finally:
+                api._maintenance_active = False
+
+            # 3. Штатный захват закрывает открытый in-place интервал и возвращает трекер
+            with api._timeline_write_lock("demo", forbid_session_ids=("other_s2",)) as (tr, err):
+                self.assertIsNone(err)
+                self.assertIs(tr, fake_tr)
+            self.assertEqual(closed_calls, ["live_s1"])
+
+
+    def test_renamed_process_preserves_custom_states_and_annotation_detail(self):
+        """Регрессия: после смены process_name аналитика, детали сессии/метки и активная метка одинаково учитывают game_key и custom_states."""
+        from launcher.api import LauncherApi
+        from tracker.io_utils import write_jsonl_records_atomic
+
+        with tempfile.TemporaryDirectory() as td:
+            api = LauncherApi(Path(td), 0)
+            meta, prof = api._lib.add_game(title="Renamed Game", process_name="OldGame.exe")
+            slug = meta.slug
+            prof.process_name = "NewGame.exe"
+            prof.process_names = []
+            prof.count_inventory_as_play = False
+            prof.custom_states = [{"name": "Босс", "count_as_play": True, "color": "#a855f7"}]
+            api._lib.save_game(meta, prof)
+
+            jl = Path(prof.jsonl_log_file)
+            write_jsonl_records_atomic(jl, [
+                {"type": "event", "event_id": "e1", "session_id": "s_old", "process": "OldGame.exe", "event": "game_launched", "at": "2026-04-01T10:00:00"},
+                {"type": "interval", "interval_id": "i1", "session_id": "s_old", "process": "OldGame.exe", "state": "GAMEPLAY", "start": "2026-04-01T10:00:00", "end": "2026-04-01T10:02:00", "duration_sec": 120.0},
+                {"type": "interval", "interval_id": "i2", "session_id": "s_old", "process": "OldGame.exe", "state": "INVENTORY", "start": "2026-04-01T10:02:00", "end": "2026-04-01T10:03:00", "duration_sec": 60.0},
+                {"type": "interval", "interval_id": "i3", "session_id": "s_old", "process": "OldGame.exe", "state": "Босс", "start": "2026-04-01T10:03:00", "end": "2026-04-01T10:04:30", "duration_sec": 90.0},
+                {"type": "event", "event_id": "e2", "session_id": "s_old", "process": "OldGame.exe", "event": "game_exited", "at": "2026-04-01T10:04:30"},
+            ])
+            api._lib.save_annotations(slug, [
+                {
+                    "id": "ann_closed",
+                    "label": "Глава 1",
+                    "process": "OldGame.exe",
+                    "start": "2026-04-01T10:00:00",
+                    "end": "2026-04-01T10:05:00",
+                    "segments": [{"start": "2026-04-01T10:00:00", "end": "2026-04-01T10:05:00"}],
+                    "active": False,
+                    "is_test": False,
+                },
+                {
+                    "id": "ann_active",
+                    "label": "Активный забег",
+                    "process": "NewGame.exe",
+                    "start": "2026-04-01T10:00:00",
+                    "end": "",
+                    "segments": [{"start": "2026-04-01T10:00:00", "end": ""}],
+                    "active": True,
+                    "is_test": False,
+                },
+            ])
+            api._invalidate_game_caches(slug)
+            api._reload_history_totals(slug)
+
+            # 1. Одноигровая аналитика учитывает Босс (+90) и исключает INVENTORY (count_inventory_as_play=False) -> 210.0
+            an = api.get_analytics(slug=slug)
+            self.assertTrue(an.get("ok"), an)
+            self.assertAlmostEqual(float(an["totals"]["real_play_sec"]), 210.0, places=1)
+
+            # 2. Детали сессии через фолбэк дают те же 210.0
+            sdet = api.get_session_detail("s_old", slug=slug)
+            self.assertTrue(sdet.get("ok"), sdet)
+            self.assertAlmostEqual(float(sdet["session"]["real_play_sec"]), 210.0, places=1)
+
+            # 3. Детали закрытой метки не отбрасывают интервалы OldGame.exe и дают те же 210.0
+            adet = api.get_annotation_detail(slug=slug, ann_id="ann_closed")
+            self.assertTrue(adet.get("ok"), adet)
+            self.assertAlmostEqual(float(adet["session"]["real_play_sec"]), 210.0, places=1)
+
+            # 4. Активная метка в get_live_state() также считает базовые 210.0
+            live = api.get_live_state()
+            self.assertTrue(live.get("ok"), live)
+            active_labels = [a for a in (live.get("active_labels") or []) if a.get("id") == "ann_active"]
+            self.assertEqual(len(active_labels), 1)
+            self.assertAlmostEqual(float(active_labels[0]["elapsed_sec"]), 210.0, places=1)
+
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "src" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("DXGI + WinRT OCR", html)
+        self.assertNotIn("WinRT OCR + классификатор", html)
+        settings_js = (root / "src" / "ui" / "js" / "settings.js").read_text(encoding="utf-8")
+        self.assertIn('<option value="${esc(s)}"', settings_js)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

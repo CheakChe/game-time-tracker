@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           base_ref="origin/${{ github.base_ref }}"
-          if git diff --name-only "${base_ref}...HEAD" | grep -Eq '^(packaging/|requirements-build\.txt$)'; then
+          if git diff --name-only "${base_ref}...HEAD" | grep -Eq '^(packaging/|requirements-build(-macos)?\.txt$|pyproject\.toml$)'; then
             echo "packaging=true" >> "$GITHUB_OUTPUT"
           else
             echo "packaging=false" >> "$GITHUB_OUTPUT"
@@ -109,8 +109,8 @@ jobs:
             echo "| Unit / Regression / Architecture tests | \`${{ steps.tests.outcome }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  build-check:
-    name: Windows portable build check (--self-check)
+  build-check-windows:
+    name: Build check (Windows)
     runs-on: windows-latest
     needs: [test, changes]
     if: >-
@@ -146,7 +146,50 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### Windows Portable Build Check"
+            echo "### Build Check (Windows)"
+            echo ""
+            echo "- Trigger: packaging changes (\`${{ needs.changes.outputs.packaging }}\`) or label \`build-check\`"
+            echo "- Outcome: \`${{ steps.build.outcome }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-check-macos:
+    name: Build check (macOS)
+    runs-on: macos-15-intel
+    needs: [test, changes]
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      (needs.changes.outputs.packaging == 'true' || contains(github.event.pull_request.labels.*.name, 'build-check'))
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements-build-macos.txt"
+
+      - name: Install pinned build & runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build-macos.txt
+
+      - name: Build macOS DMG and run --self-check
+        id: build
+        run: python packaging/build_macos_dmg.py
+
+      - name: Publish build check summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Build Check (macOS)"
             echo ""
             echo "- Trigger: packaging changes (\`${{ needs.changes.outputs.packaging }}\`) or label \`build-check\`"
             echo "- Outcome: \`${{ steps.build.outcome }}\`"
