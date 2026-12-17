@@ -154,8 +154,8 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertTrue(is_gamepad_active_sample(*pressed, 7849, 30))
         self.assertEqual(_xinput_sample_from_controls(((1, 0x39, 0, 0, 8),))[0], 1)
 
-    def test_hid_device_value_is_released_after_read(self) -> None:
-        """IOHIDDeviceGetValue отдаёт значение вызывающему, и его отпускает CFRelease."""
+    def test_hid_device_value_is_borrowed_and_not_released(self) -> None:
+        """IOHIDDeviceGetValue отдаёт borrowed-ссылку: CFRelease на ней не вызывается."""
         import ctypes
 
         import tracker.macos_probe as presence
@@ -185,13 +185,20 @@ class MacosPresenceTests(unittest.TestCase):
         api = (iokit, cf, 1, ctypes)
         controls = presence._device_controls(api, 3)
         self.assertEqual(controls, [(9, 1, 1, 0, 1)])
-        self.assertEqual(released, [value_ref, elements])
+        self.assertEqual(released, [elements])
         iokit.IOHIDValueGetIntegerValue.assert_called_once_with(value_ref)
 
         released.clear()
-        iokit.IOHIDDeviceGetValue.side_effect = lambda *_args: -1
+        iokit.IOHIDValueGetIntegerValue.reset_mock()
+
+        def _get_value_failed(_device, _element, out_ptr):
+            out_ptr._obj.value = value_ref
+            return -1
+
+        iokit.IOHIDDeviceGetValue.side_effect = _get_value_failed
         self.assertEqual(presence._device_controls(api, 3), [])
         self.assertEqual(released, [elements])
+        iokit.IOHIDValueGetIntegerValue.assert_not_called()
 
     def test_hid_manager_schedules_run_loop_before_devices_are_copied(self) -> None:
         """Без ScheduleWithRunLoop и прокрутки цикла CopyDevices пуст, и геймпад не входит в простой."""

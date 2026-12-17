@@ -550,16 +550,11 @@ def _device_controls(api: Tuple[object, object, int, object], device: int) -> Li
                 continue
             out = ctypes.c_void_p()
             status = iokit.IOHIDDeviceGetValue(device, element, ctypes.byref(out))
-            # GetValue отдаёт значение вызывающему: после чтения числа его отпускает CFRelease.
+            # Get-правило: IOHIDValueRef принадлежит IOKit. CFRelease на ней роняет процесс.
             value_ref = out.value
-            if not value_ref:
+            if status != 0 or not value_ref:
                 continue
-            try:
-                if status != 0:
-                    continue
-                reading = int(iokit.IOHIDValueGetIntegerValue(value_ref))
-            finally:
-                cf.CFRelease(value_ref)
+            reading = int(iokit.IOHIDValueGetIntegerValue(value_ref))
             found.append((
                 int(iokit.IOHIDElementGetUsagePage(element)),
                 int(iokit.IOHIDElementGetUsage(element)),
