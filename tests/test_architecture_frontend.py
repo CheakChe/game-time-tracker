@@ -1257,5 +1257,34 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         self.assertIn("res.copied", set_js)
 
 
+    def test_scroll_performance_invariants_in_game_card(self):
+        """Оптимизации скролла: без backdrop-filter на .pill, без will-change: scroll-position, точечный patchOverviewLiveTotals и целевой withPreservedScroll."""
+        comp_css = (UI_DIR / "css" / "components.css").read_text(encoding="utf-8")
+        base_css = (UI_DIR / "css" / "base.css").read_text(encoding="utf-8")
+        views_css = (UI_DIR / "css" / "views.css").read_text(encoding="utf-8")
+        prim_js = (UI_JS_DIR / "ui_primitives.js").read_text(encoding="utf-8")
+        sess_js = (UI_JS_DIR / "session.js").read_text(encoding="utf-8")
+        app_js = (UI_JS_DIR / "app.js").read_text(encoding="utf-8")
+
+        self.assertNotIn("backdrop-filter:", comp_css)
+        self.assertNotIn("will-change: scroll-position", base_css)
+        self.assertNotIn("will-change: scroll-position", views_css)
+        self.assertNotIn('querySelectorAll("div")', prim_js)
+        self.assertIn("_INNER_SCROLL_SELECTOR", prim_js)
+        self.assertIn("patchOverviewLiveTotals", sess_js)
+        self.assertIn("patchOverviewLiveTotals(body, g)", app_js)
+
+
+    def test_scan_modal_lifecycle_handles_busy_codes_and_resets_confirm_button(self):
+        """Регрессия зависания #scanModal: раздельные таймеры, сброс #scanConfirmBtn, обработка scan_in_progress и renderErrorBanner."""
+        lm_js = (UI_JS_DIR / "library_modals.js").read_text(encoding="utf-8")
+        self.assertIn("_scanModalPollTimer", lm_js)
+        self.assertIn("_importBgPollTimer", lm_js)
+        self.assertNotIn("_scanPollTimer", lm_js)
+        self.assertIn('st.code === "scan_in_progress"', lm_js)
+        self.assertIn("_showScanModalError", lm_js)
+        self.assertIn("renderErrorBanner(", lm_js)
+        self.assertIn('modal.classList.contains("open")', lm_js)
+
 if __name__ == "__main__":
     unittest.main()

@@ -50,7 +50,7 @@ class TestBackupAndRestore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             mgr = glib.GameLibraryManager(base)
-            rec = {"type": "interval", "start": "2026-01-01T10:00:00", "end": "2026-01-01T10:10:00", "state": "PLAYING", "proc": "game.exe"}
+            rec = {"type": "interval", "start": "2026-01-01T10:00:00", "end": "2026-01-01T10:10:00", "state": "GAMEPLAY", "proc": "game.exe"}
             self._make_sample_game(mgr, "alpha", "Alpha", [rec])
 
             bkp = base / "backup.zip"
@@ -1928,6 +1928,85 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 merged["app"],
                 {"close_to_tray": True, "start_minimized_to_tray": False, "autostart": False},
             )
+
+    def test_merge_games_transfers_history_and_removes_source(self):
+        """GameLibraryManager.merge_games атомарно переносит timeline/метки/опции и удаляет исходную игру."""
+        with tempfile.TemporaryDirectory() as td:
+            mgr = glib.GameLibraryManager(Path(td))
+            src_meta, _ = mgr.add_game(
+                title="Hades II Demo",
+                process_name="Hades2Demo.exe",
+                store="steam",
+                app_id="2001",
+                store_playtime_sec=3600.0,
+            )
+            dst_meta, _ = mgr.add_game(
+                title="Hades II",
+                process_name="Hades2.exe",
+                store="steam",
+                app_id="2002",
+                store_playtime_sec=7200.0,
+            )
+            src_meta.last_played = "2026-05-02T12:00:00"
+            mgr.save_game(src_meta, mgr.get_game(src_meta.slug)[1])
+            dst_meta.last_played = "2026-05-01T10:00:00"
+            mgr.save_game(dst_meta, mgr.get_game(dst_meta.slug)[1])
+
+            src_dir = mgr.game_dir(src_meta.slug)
+            dst_dir = mgr.game_dir(dst_meta.slug)
+
+            rec1 = {"type": "interval", "start": "2026-05-02T10:00:00", "end": "2026-05-02T10:30:00", "state": "GAMEPLAY", "proc": "Hades2Demo.exe"}
+            rec2 = {"type": "interval", "start": "2026-05-01T09:00:00", "end": "2026-05-01T10:00:00", "state": "GAMEPLAY", "proc": "Hades2.exe"}
+            (src_dir / "timeline.jsonl").write_text(json.dumps(rec1) + "\n", encoding="utf-8")
+            (dst_dir / "timeline.jsonl").write_text(json.dumps(rec2) + "\n", encoding="utf-8")
+
+            mgr.save_annotations(src_meta.slug, [
+                {"id": "ann_demo", "process": "Hades2Demo.exe", "label": "Босс 1", "start": "2026-05-02T10:05:00", "end": "2026-05-02T10:15:00", "segments": [{"start": "2026-05-02T10:05:00", "end": "2026-05-02T10:15:00"}], "active": False, "is_test": False}
+            ])
+            (src_dir / "achievements.json").write_text(
+                json.dumps({"items": [{"id": "a_demo", "name": "Demo Ach", "unlocked": True}]}),
+                encoding="utf-8",
+            )
+            (dst_dir / "achievements.json").write_text(
+                json.dumps({"items": [{"id": "a_full", "name": "Full Ach", "unlocked": False}]}),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(ValueError):
+                mgr.merge_games(src_meta.slug, src_meta.slug)
+
+            res = mgr.merge_games(
+                src_meta.slug,
+                dst_meta.slug,
+                merge_achievements=True,
+                add_store_playtime=True,
+                create_demo_annotation=True,
+                annotation_label="Hades II Demo",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["timeline_records_added"], 1)
+            self.assertTrue(res["demo_annotation_created"])
+            self.assertEqual(res["achievements_added"], 1)
+            self.assertEqual(res["store_playtime_added_sec"], 3600.0)
+
+            # Исходный каталог удалён, кэш сброшен
+            self.assertFalse(src_dir.exists())
+            self.assertIsNone(mgr.get_game(src_meta.slug))
+
+            # Целевая игра содержит обе записи timeline, обе метки, ачивки и обновлённые метаданные
+            dst_lines = [json.loads(ln) for ln in (dst_dir / "timeline.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(dst_lines), 2)
+            dst_anns = mgr.load_annotations(dst_meta.slug)
+            ann_labels = {a["label"] for a in dst_anns}
+            self.assertIn("Босс 1", ann_labels)
+            self.assertIn("Hades II Demo", ann_labels)
+
+            dst_ach = json.loads((dst_dir / "achievements.json").read_text(encoding="utf-8"))
+            self.assertEqual({x["id"] for x in dst_ach["items"]}, {"a_full", "a_demo"})
+
+            updated_dst, _ = mgr.get_game(dst_meta.slug)
+            self.assertEqual(updated_dst.last_played, "2026-05-02T12:00:00")
+            self.assertEqual(updated_dst.store_playtime_sec, 10800.0)
 
 class TestBackupConfigParseRefusal(unittest.TestCase):
     """Неразобранный app_config.json из архива не записывается поверх локального ключа."""

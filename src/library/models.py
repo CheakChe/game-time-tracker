@@ -25,6 +25,10 @@ __all__ = [
     "sync_play_status_and_completed",
     "normalize_tags",
     "ALLOWED_LAUNCH_URI_SCHEMES",
+    "STORE_LAUNCH_URI_SCHEMES",
+    "stores_conflict",
+    "is_launch_uri_compatible_with_store",
+    "strip_demo_suffix",
     "slugify",
     "validate_slug",
     "format_size_bytes",
@@ -75,6 +79,17 @@ ALLOWED_LAUNCH_URI_SCHEMES = frozenset({
     "rockstar",
     "minecraft",
 })
+
+STORE_LAUNCH_URI_SCHEMES: Dict[str, frozenset[str]] = {
+    "steam": frozenset({"steam"}),
+    "epic": frozenset({"com.epicgames.launcher"}),
+    "gog": frozenset({"goggalaxy"}),
+    "ubisoft": frozenset({"uplay", "ubisoft"}),
+    "ea": frozenset({"origin", "origin2", "ea", "eadm"}),
+    "xbox": frozenset({"xbox", "ms-xbox"}),
+    "itch": frozenset({"itch"}),
+    "emulator": frozenset(),
+}
 
 
 
@@ -131,6 +146,26 @@ def normalize_tags(raw_tags: Any) -> List[str]:
     return out
 
 
+_DEMO_SUFFIX_RE = re.compile(
+    r"(?:[\s:\-–—]+(?:demo|playtest|free\s+trial|trial\s+version|prologue)"
+    r"|\s*[\(\[](?:demo|playtest|free\s+trial|trial\s+version|prologue)[\)\]])\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_demo_suffix(title: str) -> str:
+    """Убирает суффикс demo/playtest/trial/prologue в конце названия (для подсказки цели при слиянии)."""
+    cur = str(title or "").strip()
+    if not cur:
+        return ""
+    for _ in range(3):
+        nxt = _DEMO_SUFFIX_RE.sub("", cur).strip(" :-–—")
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def slugify(name: str) -> str:
     """Преобразует название игры в безопасное имя папки."""
     s = (name or "").strip().lower()
@@ -178,6 +213,29 @@ def is_safe_launch_uri(uri: str) -> bool:
     parsed = urllib.parse.urlsplit(s)
     scheme = (parsed.scheme or "").strip().lower()
     return scheme in ALLOWED_LAUNCH_URI_SCHEMES
+
+
+def stores_conflict(existing_store: str, incoming_store: str) -> bool:
+    """Возвращает True, если обе записи принадлежат разным реальным магазинам (manual совместим с любым)."""
+    ex = str(existing_store or "").strip().lower()
+    inc = str(incoming_store or "").strip().lower()
+    if not ex or ex == "manual" or not inc or inc == "manual":
+        return False
+    return ex != inc
+
+
+def is_launch_uri_compatible_with_store(uri: str, store: str) -> bool:
+    """Проверяет, что схема launch_uri соответствует магазину игры (не допускает steam:// у GOG и т.п.)."""
+    s = str(uri or "").strip()
+    if not s:
+        return True
+    if not is_safe_launch_uri(s):
+        return False
+    st = str(store or "").strip().lower()
+    if not st or st == "manual" or st not in STORE_LAUNCH_URI_SCHEMES:
+        return True
+    scheme = (urllib.parse.urlsplit(s).scheme or "").strip().lower()
+    return scheme in STORE_LAUNCH_URI_SCHEMES[st]
 
 
 # Известные бинарные расширения. .sh сюда не входит: на POSIX это скрипт оболочки.

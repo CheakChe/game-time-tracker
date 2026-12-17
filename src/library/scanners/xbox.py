@@ -87,6 +87,28 @@ def parse_xbox_microsoft_game_config(config_path: Path) -> Optional[ScannedGame]
     )
 
 
+def _iter_local_fixed_drives() -> List[str]:
+    """Возвращает буквы только локальных фиксированных дисков (DRIVE_FIXED), исключая сетевые и оптические."""
+    if not IS_WINDOWS:
+        return []
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        mask = int(kernel32.GetLogicalDrives())
+        drives: List[str] = []
+        for idx, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            if not (mask & (1 << idx)):
+                continue
+            if letter in ("A", "B"):
+                continue
+            # DRIVE_FIXED = 3 (пропускаем DRIVE_REMOTE / DRIVE_CDROM, которые могут блокировать is_dir)
+            if int(kernel32.GetDriveTypeW(f"{letter}:\\")) == 3:
+                drives.append(letter)
+        return drives
+    except (ImportError, OSError, AttributeError, ValueError):
+        return ["C"]
+
+
 def _discover_xbox_roots(roots_override: Optional[List[Path]] = None) -> List[Path]:
     if roots_override is not None:
         return [p for p in roots_override if p.is_dir()]
@@ -100,7 +122,7 @@ def _discover_xbox_roots(roots_override: Optional[List[Path]] = None) -> List[Pa
             roots.append(p)
 
     if IS_WINDOWS:
-        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        for letter in _iter_local_fixed_drives():
             _add(Path(f"{letter}:\\XboxGames"))
         try:
             import winreg

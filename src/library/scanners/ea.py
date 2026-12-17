@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -126,21 +127,57 @@ def _discover_ea_dirs(roots_override: Optional[List[Path]] = None) -> List[Path]
     return dirs
 
 
+def _collect_ea_manifests(
+    root: Path,
+    *,
+    max_depth: int = 4,
+    max_seconds: float = 3.0,
+) -> tuple[List[Path], List[Path]]:
+    """Ограниченный по глубине и времени обход каталога EA/Origin (без следования по симлинкам)."""
+    mfst_files: List[Path] = []
+    xml_files: List[Path] = []
+    deadline = time.monotonic() + max_seconds
+    stack: List[tuple[Path, int]] = [(root, 0)]
+    steps = 0
+    while stack:
+        cur, depth = stack.pop()
+        steps += 1
+        if (steps & 31) == 0 and time.monotonic() > deadline:
+            break
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            low = entry.name.lower()
+                            if low.endswith(".mfst"):
+                                mfst_files.append(Path(entry.path))
+                            elif low == "installerdata.xml":
+                                xml_files.append(Path(entry.path))
+                        elif depth < max_depth and entry.is_dir(follow_symlinks=False):
+                            stack.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return mfst_files, xml_files
+
+
 def scan_ea_games(roots_override: Optional[List[Path]] = None) -> List[ScannedGame]:
     """Сканирует установленные игры EA App / Origin."""
     results: Dict[str, ScannedGame] = {}
     for root in _discover_ea_dirs(roots_override):
-        try:
-            for mfst in root.rglob("*.mfst"):
-                game = parse_ea_manifest_file(mfst)
-                if game is not None:
-                    results[game.app_id.lower()] = game
-            for xml_p in root.rglob("installerdata.xml"):
-                game = parse_ea_installerdata_xml(xml_p)
-                if game is not None and game.app_id.lower() not in results:
-                    results[game.app_id.lower()] = game
-        except OSError:
-            continue
+        mfst_files, xml_files = _collect_ea_manifests(root)
+        for mfst in mfst_files:
+            game = parse_ea_manifest_file(mfst)
+            if game is not None:
+                results[game.app_id.lower()] = game
+        for xml_p in xml_files:
+            game = parse_ea_installerdata_xml(xml_p)
+            if game is not None and game.app_id.lower() not in results:
+                results[game.app_id.lower()] = game
     games = sorted(results.values(), key=lambda g: g.title.lower())
     INTEGRATION_HEALTH.record_ok("ea_local", f"scan ({len(games)})")
     return games

@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import shutil
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from tracker.io_utils import (
     atomic_write_bytes,
+    atomic_write_json,
     has_symlink_in_path,
     invalidate_timeline_cache,
     iter_jsonl_records,
     loads_json_bounded,
     read_bytes_bounded,
+    read_json_file_bounded,
 )
 from tracker.models import PROFILE_JSON_MAX_BYTES, PROFILE_JSON_MAX_DEPTH, sanitize_profile_dict
 
@@ -42,6 +46,7 @@ __all__ = [
     "merge_timeline_bytes",
     "merge_annotations_bytes",
     "merge_achievements_bytes",
+    "merge_game_directories",
     "_sanitize_imported_meta_bytes",
     "_sanitize_imported_profile_bytes",
     "_sanitize_imported_achievements_bytes",
@@ -716,3 +721,166 @@ def _sanitize_imported_annotations_bytes(
     return raw
 
 
+def _extract_timeline_bounds(timeline_path: Path) -> Tuple[str, str]:
+    """Возвращает (min_start, max_end) по записям timeline.jsonl в ISO-формате."""
+    min_start = ""
+    max_end = ""
+    for rec in iter_jsonl_records(timeline_path):
+        st = str(rec.get("start") or rec.get("at") or rec.get("ts") or rec.get("time") or "").strip()
+        en = str(rec.get("end") or rec.get("at") or rec.get("ts") or rec.get("time") or st).strip()
+        if st and (not min_start or st < min_start):
+            min_start = st
+        if en and (not max_end or en > max_end):
+            max_end = en
+    return min_start, max_end
+
+
+def merge_game_directories(
+    source_dir: Path,
+    target_dir: Path,
+    *,
+    merge_achievements: bool = False,
+    add_store_playtime: bool = False,
+    create_demo_annotation: bool = False,
+    annotation_label: str = "",
+) -> Dict[str, Any]:
+    """
+    Атомарно переносит историю (timeline.jsonl, annotations.json и опционально achievements.json /
+    store_playtime_sec) из каталога `source_dir` в `target_dir`, после чего удаляет `source_dir`.
+    """
+    src = Path(source_dir)
+    dst = Path(target_dir)
+    if not src.is_dir() or not dst.is_dir():
+        raise ValueError("Каталог исходной или целевой игры не найден.")
+    if has_symlink_in_path(src) or has_symlink_in_path(dst):
+        raise ValueError("Символические ссылки в каталогах игр запрещены.")
+    if src.resolve() == dst.resolve():
+        raise ValueError("Нельзя объединить игру саму с собой.")
+
+    src_meta_path = src / "meta.json"
+    dst_meta_path = dst / "meta.json"
+    src_meta = (
+        read_json_file_bounded(src_meta_path, max_bytes=4 * 1024 * 1024, max_depth=24)
+        if src_meta_path.is_file() and not src_meta_path.is_symlink()
+        else {}
+    )
+    dst_meta = (
+        read_json_file_bounded(dst_meta_path, max_bytes=4 * 1024 * 1024, max_depth=24)
+        if dst_meta_path.is_file() and not dst_meta_path.is_symlink()
+        else {}
+    )
+    if not isinstance(src_meta, dict):
+        src_meta = {}
+    if not isinstance(dst_meta, dict):
+        dst_meta = {}
+
+    dst_proc = str(dst_meta.get("process_name") or "").strip()
+
+    timeline_added = 0
+    min_start = ""
+    max_end = ""
+    src_tl = src / "timeline.jsonl"
+    if src_tl.is_file() and not src_tl.is_symlink():
+        if create_demo_annotation:
+            min_start, max_end = _extract_timeline_bounds(src_tl)
+        src_tl_bytes = read_bytes_bounded(src_tl, max_bytes=BACKUP_MAX_ENTRY_BYTES)
+        if dst_proc:
+            rebound_lines: List[str] = []
+            for raw_line in src_tl_bytes.decode("utf-8", errors="replace").splitlines():
+                s = raw_line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = loads_json_bounded(s, max_bytes=4 * 1024 * 1024, max_depth=16)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if isinstance(rec, dict):
+                    if "proc" in rec:
+                        rec["proc"] = dst_proc
+                    if "process" in rec or "proc" not in rec:
+                        rec["process"] = dst_proc
+                    rebound_lines.append(json.dumps(rec, ensure_ascii=False))
+            src_tl_bytes = ("\n".join(rebound_lines) + ("\n" if rebound_lines else "")).encode("utf-8")
+        timeline_added = merge_timeline_bytes(dst / "timeline.jsonl", src_tl_bytes)
+
+    annotations_added = 0
+    src_ann = src / "annotations.json"
+    if src_ann.is_file() and not src_ann.is_symlink():
+        src_ann_bytes = read_bytes_bounded(src_ann, max_bytes=BACKUP_MAX_ENTRY_BYTES)
+        if dst_proc:
+            try:
+                parsed_anns = loads_json_bounded(src_ann_bytes.decode("utf-8", errors="replace"), max_bytes=BACKUP_MAX_ENTRY_BYTES, max_depth=24)
+            except (json.JSONDecodeError, ValueError):
+                parsed_anns = None
+            if isinstance(parsed_anns, list):
+                rebound_anns = []
+                for item in parsed_anns:
+                    if isinstance(item, dict):
+                        upd = dict(item)
+                        upd["process"] = dst_proc
+                        rebound_anns.append(upd)
+                src_ann_bytes = json.dumps(rebound_anns, ensure_ascii=False).encode("utf-8")
+        annotations_added += merge_annotations_bytes(dst / "annotations.json", src_ann_bytes)
+
+    demo_ann_created = False
+    if create_demo_annotation and min_start and max_end and max_end > min_start:
+        lbl = str(annotation_label or src_meta.get("title") or "Demo").strip()[:80] or "Demo"
+        ann_item = {
+            "id": uuid.uuid4().hex[:10],
+            "process": str(dst_meta.get("process_name") or ""),
+            "label": lbl,
+            "parent_id": None,
+            "active": False,
+            "start": min_start,
+            "end": max_end,
+            "segments": [{"start": min_start, "end": max_end}],
+            "is_test": False,
+        }
+        ann_bytes = json.dumps([ann_item], ensure_ascii=False).encode("utf-8")
+        if merge_annotations_bytes(dst / "annotations.json", ann_bytes) > 0:
+            annotations_added += 1
+            demo_ann_created = True
+
+    achievements_added = 0
+    if merge_achievements:
+        src_ach = src / "achievements.json"
+        if src_ach.is_file() and not src_ach.is_symlink():
+            src_ach_bytes = read_bytes_bounded(src_ach, max_bytes=BACKUP_MAX_ENTRY_BYTES)
+            achievements_added = merge_achievements_bytes(dst / "achievements.json", src_ach_bytes)
+
+    meta_changed = False
+    src_lp = str(src_meta.get("last_played") or "").strip()
+    dst_lp = str(dst_meta.get("last_played") or "").strip()
+    if src_lp and src_lp > dst_lp:
+        dst_meta["last_played"] = src_lp
+        meta_changed = True
+
+    added_sp = 0.0
+    if add_store_playtime:
+        try:
+            src_sp = max(0.0, float(src_meta.get("store_playtime_sec") or 0.0))
+        except (TypeError, ValueError):
+            src_sp = 0.0
+        if src_sp > 0.0:
+            try:
+                cur_sp = max(0.0, float(dst_meta.get("store_playtime_sec") or 0.0))
+            except (TypeError, ValueError):
+                cur_sp = 0.0
+            dst_meta["store_playtime_sec"] = cur_sp + src_sp
+            added_sp = src_sp
+            meta_changed = True
+
+    if meta_changed and dst_meta:
+        atomic_write_json(dst_meta_path, dst_meta)
+
+    invalidate_timeline_cache(dst / "timeline.jsonl")
+    shutil.rmtree(src)
+
+    return {
+        "ok": True,
+        "timeline_records_added": timeline_added,
+        "annotations_added": annotations_added,
+        "achievements_added": achievements_added,
+        "demo_annotation_created": demo_ann_created,
+        "store_playtime_added_sec": added_sp,
+    }

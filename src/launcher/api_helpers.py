@@ -25,7 +25,9 @@ from launcher.runtime import boot_log, send_win32_wm_close
 from library.models import (
     GameMeta,
     ScannedGame,
+    is_launch_uri_compatible_with_store,
     is_safe_launch_uri,
+    stores_conflict,
     is_safe_local_dir_path,
     is_safe_local_executable_path,
     normalize_tags,
@@ -347,10 +349,16 @@ def build_analytics_context(
 
 def annotate_scanned_games(lib: GameLibraryManager, scanned: Sequence[ScannedGame]) -> List[Dict[str, Any]]:
     """Сопоставляет найденные игры с библиотекой и выставляет флаги already_added / needs_relink."""
+    existing_games = lib.list_games() if hasattr(lib, "list_games") else None
     out: List[Dict[str, Any]] = []
     for g in scanned:
         d = g.to_dict()
-        matched = lib.find_matching_game(g.store, g.app_id, g.process_name, g.title, g.install_dir)
+        if existing_games is not None:
+            matched = lib.find_matching_game(
+                g.store, g.app_id, g.process_name, g.title, g.install_dir, games=existing_games
+            )
+        else:
+            matched = lib.find_matching_game(g.store, g.app_id, g.process_name, g.title, g.install_dir)
         if matched:
             m_meta, _ = matched
             d["already_added"] = True
@@ -359,7 +367,14 @@ def annotate_scanned_games(lib: GameLibraryManager, scanned: Sequence[ScannedGam
             reasons: List[str] = []
             if m_meta.store != g.store:
                 reasons.append("привязка магазина")
-            if not m_meta.launch_uri and bool(g.launch_uri) and is_safe_launch_uri(g.launch_uri):
+            if m_meta.launch_uri and not is_launch_uri_compatible_with_store(m_meta.launch_uri, g.store):
+                reasons.append("исправление URI запуска")
+            elif (
+                not m_meta.launch_uri
+                and bool(g.launch_uri)
+                and is_safe_launch_uri(g.launch_uri)
+                and is_launch_uri_compatible_with_store(g.launch_uri, g.store)
+            ):
                 reasons.append("URI запуска")
             if not m_meta.install_dir and bool(g.install_dir) and is_safe_local_dir_path(g.install_dir):
                 reasons.append("папка установки")
@@ -412,10 +427,15 @@ def apply_scanned_games(
         if on_item_start is not None:
             on_item_start(idx, total, title_lbl)
 
+        incoming_store = str(item.get("store") or "manual").strip() or "manual"
         ex_slug = str(item.get("existing_slug") or "").strip()
+        if ex_slug:
+            existing_pair = lib.get_game(ex_slug)
+            if not existing_pair or stores_conflict(existing_pair[0].store, incoming_store):
+                ex_slug = ""
         if not ex_slug:
             matched = lib.find_matching_game(
-                str(item.get("store") or ""),
+                incoming_store,
                 str(item.get("app_id") or ""),
                 str(item.get("process_name") or ""),
                 str(item.get("title") or ""),
@@ -437,7 +457,11 @@ def apply_scanned_games(
             raw_exe = str(item.get("executable_path") or "").strip()
             safe_exe = raw_exe if raw_exe and is_safe_local_executable_path(raw_exe) else ""
             raw_uri = str(item.get("launch_uri") or "").strip()
-            safe_uri = raw_uri if raw_uri and is_safe_launch_uri(raw_uri) else ""
+            safe_uri = (
+                raw_uri
+                if (raw_uri and is_safe_launch_uri(raw_uri) and is_launch_uri_compatible_with_store(raw_uri, incoming_store))
+                else ""
+            )
             meta, prof = lib.add_game(
                 title=item.get("title", ""),
                 process_name=item.get("process_name", "Game.exe"),
@@ -477,6 +501,12 @@ def merge_local_scan_into_meta(
     launched_sec: float = 0.0,
 ) -> bool:
     """Обновляет локальные поля `GameMeta` из найденного манифеста сканера с валидацией путей."""
+    if stores_conflict(meta.store, matched_sg.store):
+        return False
+    if matched_sg.store and meta.store == "manual":
+        meta.store = matched_sg.store
+    if matched_sg.app_id and not meta.app_id:
+        meta.app_id = matched_sg.app_id
     if matched_sg.version:
         meta.version = _pick_newer_version(
             meta.version, matched_sg.version, prefer_candidate_if_incomparable=True
@@ -489,12 +519,14 @@ def merge_local_scan_into_meta(
         meta.install_dir = matched_sg.install_dir
     if matched_sg.executable_path and is_safe_local_executable_path(matched_sg.executable_path):
         meta.executable_path = matched_sg.executable_path
-    if matched_sg.launch_uri and is_safe_launch_uri(matched_sg.launch_uri):
+    if (
+        matched_sg.launch_uri
+        and is_safe_launch_uri(matched_sg.launch_uri)
+        and is_launch_uri_compatible_with_store(matched_sg.launch_uri, meta.store)
+    ):
         meta.launch_uri = matched_sg.launch_uri
-    if matched_sg.store and meta.store == "manual":
-        meta.store = matched_sg.store
-    if matched_sg.app_id and not meta.app_id:
-        meta.app_id = matched_sg.app_id
+    elif meta.launch_uri and not is_launch_uri_compatible_with_store(meta.launch_uri, meta.store):
+        meta.launch_uri = ""
     if matched_sg.store_playtime_sec > 0:
         cur_eff = effective_store_playtime_sec(meta, launched_sec)
         if matched_sg.store_playtime_sec >= cur_eff:

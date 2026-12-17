@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -15,8 +16,48 @@ from .models import GameMeta, is_safe_launch_uri, is_safe_local_dir_path, is_saf
 from .scanners.fs_probe import is_macos_app_bundle
 
 __all__ = [
+    "format_launch_os_error",
+    "launch_exe_elevated",
     "start_game_process",
 ]
+
+
+def format_launch_os_error(exc: OSError) -> str:
+    """Преобразует системные ошибки запуска (включая WinError 740/1223/5) в понятное русское сообщение."""
+    winerr = getattr(exc, "winerror", None)
+    if winerr == 740:
+        return (
+            "Для запуска игры требуются права администратора. "
+            "Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
+        )
+    if winerr == 1223:
+        return "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."
+    if winerr == 5 or isinstance(exc, PermissionError):
+        return "Нет доступа к файлу игры. Проверьте права доступа или запустите Game Time Tracker от имени администратора."
+    if winerr == 2 or isinstance(exc, FileNotFoundError):
+        return "Исполняемый файл или обработчик запуска не найден."
+    detail = str(getattr(exc, "strerror", "") or exc).strip()
+    detail = re.sub(r"^\[(?:WinError|Errno)\s+\d+\]\s*", "", detail).strip()
+    return f"Не удалось запустить игру: {detail}" if detail else "Не удалось запустить игру."
+
+
+def launch_exe_elevated(exe_path: str, args: List[str], cwd: str) -> Tuple[bool, str]:
+    """Запускает локальный .exe через Windows UAC (ShellExecuteW 'runas') при WinError 740."""
+    try:
+        import ctypes
+        params_str = subprocess.list2cmdline(args) if args else ""
+        ret = int(ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_path, params_str, cwd, 1))
+        if ret > 32:
+            return True, ""
+        last_err = int(ctypes.windll.kernel32.GetLastError()) if hasattr(ctypes.windll, "kernel32") else 0
+        if ret == 5 or last_err == 1223:
+            return False, "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."
+        return False, (
+            "Для запуска игры требуются права администратора. "
+            "Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
+        )
+    except OSError as exc:
+        return False, format_launch_os_error(exc)
 
 
 def start_game_process(meta: GameMeta) -> Tuple[bool, str]:
@@ -61,7 +102,15 @@ def start_game_process(meta: GameMeta) -> Tuple[bool, str]:
                 else ""
             )
             cwd = safe_idir or str(Path(meta.executable_path).parent)
-            subprocess.Popen(cmd, cwd=cwd)
+            try:
+                subprocess.Popen(cmd, cwd=cwd)
+            except OSError as popen_err:
+                if IS_WINDOWS and getattr(popen_err, "winerror", None) == 740:
+                    ok_el, msg_el = launch_exe_elevated(str(exe_p), parsed_args, cwd)
+                    if not ok_el:
+                        return False, msg_el
+                    return True, f"Запускаю «{meta.title}» (от имени администратора)..."
+                raise
         elif IS_MACOS and is_macos_app_bundle(exe_p):
             # resolve(): путь с «/», затем --args, затем shlex (posix=False).
             # -g/-n после --args open не забирает себе.

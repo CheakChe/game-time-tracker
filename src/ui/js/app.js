@@ -45,6 +45,7 @@ import {
 import {
   registerSessionActions,
   renderCurrentSessionView,
+  patchOverviewLiveTotals,
   renderOverviewSubtab,
   syncPlayStopButton,
 } from "./session.js";
@@ -426,7 +427,9 @@ async function syncLiveState(force = false) {
         if (!userBusyScrolling && !hasTextSel) {
           if (STATE.subtab === "overview" && (stateChanged || totalsChanged)) {
             const body = document.getElementById("subtabBody");
-            if (body) await withPreservedScroll(() => renderOverviewSubtab(body, g));
+            if (body && !patchOverviewLiveTotals(body, g)) {
+              await withPreservedScroll(() => renderOverviewSubtab(body, g));
+            }
           }
           if (
             STATE.subtab === "timeline"

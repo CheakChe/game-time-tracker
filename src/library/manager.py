@@ -44,15 +44,21 @@ from .backup import (
     sha256_bytes as _backup_sha256_bytes,
     validate_backup_arcname as _backup_validate_arcname,
 )
-from .backup_merge import META_JSON_MAX_BYTES, META_JSON_MAX_DEPTH
+from .backup_merge import (
+    META_JSON_MAX_BYTES,
+    META_JSON_MAX_DEPTH,
+    merge_game_directories as _backup_merge_game_directories,
+)
 from .custom_media import CUSTOM_COVER_MAX_BYTES, CustomMediaMixin
-from .game_launch import start_game_process
+from .game_launch import format_launch_os_error, start_game_process
 from .models import (
     GameMeta,
+    is_launch_uri_compatible_with_store,
     is_safe_launch_uri,
     is_safe_local_dir_path,
     is_safe_local_executable_path,
     slugify,
+    stores_conflict,
     validate_slug,
 )
 from .network import INTEGRATION_HEALTH
@@ -268,13 +274,16 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
         process_name: str,
         title: str,
         install_dir: str = "",
+        *,
+        games: Optional[List[Tuple[GameMeta, GameProfile]]] = None,
     ) -> Optional[Tuple[GameMeta, GameProfile]]:
         """Ищет уже добавленную игру по (store, app_id), install_dir, имени процесса (с учётом UE Win64-Shipping) или нормализованному названию."""
         proc_low = (process_name or "").strip().lower()
         proc_key = self._clean_proc_key(proc_low)
         title_key = normalize_title_key(title)
         dir_key = str(Path(install_dir)).lower().rstrip("\\/") if install_dir else ""
-        games = self.list_games()
+        if games is None:
+            games = self.list_games()
         store_low = str(store or "").strip().lower()
         app_id_low = str(app_id or "").strip().lower()
         if app_id_low:
@@ -292,7 +301,7 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
             return None
         if dir_key:
             for meta, prof in games:
-                if meta.store.lower() == "emulator":
+                if meta.store.lower() == "emulator" or stores_conflict(meta.store, store_low):
                     continue
                 if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
                     continue
@@ -300,7 +309,7 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
                     return meta, prof
         if proc_low and proc_low != "game.exe":
             for meta, prof in games:
-                if meta.store.lower() == "emulator":
+                if meta.store.lower() == "emulator" or stores_conflict(meta.store, store_low):
                     continue
                 if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
                     continue
@@ -309,6 +318,10 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
         keys_to_match = {k for k in (title_key, proc_key) if k and len(k) >= 4}
         if keys_to_match:
             for meta, prof in games:
+                if stores_conflict(meta.store, store_low):
+                    continue
+                if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
+                    continue
                 existing_keys = {
                     normalize_title_key(meta.title),
                     normalize_title_key(meta.slug),
@@ -331,10 +344,13 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
         if not pair:
             return None
         meta, prof = pair
+        incoming_store = str(item.get("store") or "").strip()
+        if incoming_store and stores_conflict(meta.store, incoming_store):
+            return None
         if item.get("title"):
             meta.title = str(item["title"]).strip()
-        if item.get("store"):
-            meta.store = str(item["store"]).strip()
+        if incoming_store:
+            meta.store = incoming_store
         if item.get("app_id"):
             meta.app_id = str(item["app_id"]).strip()
         raw_idir = str(item.get("install_dir") or "").strip()
@@ -344,8 +360,10 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
         if raw_exe and is_safe_local_executable_path(raw_exe):
             meta.executable_path = raw_exe
         raw_uri = str(item.get("launch_uri") or "").strip()
-        if raw_uri and is_safe_launch_uri(raw_uri):
+        if raw_uri and is_safe_launch_uri(raw_uri) and is_launch_uri_compatible_with_store(raw_uri, meta.store):
             meta.launch_uri = raw_uri
+        elif meta.launch_uri and not is_launch_uri_compatible_with_store(meta.launch_uri, meta.store):
+            meta.launch_uri = ""
         if int(item.get("size_bytes") or 0) > 0:
             meta.size_bytes = int(item["size_bytes"])
         if item.get("version"):
@@ -471,7 +489,9 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
             meta.last_played = datetime.now().isoformat(timespec="seconds")
             self.save_game(meta, prof)
             return True, message
-        except (OSError, ValueError) as e:
+        except OSError as e:
+            return False, format_launch_os_error(e)
+        except ValueError as e:
             return False, f"Ошибка запуска: {e}"
 
     # --- Ручное резервное копирование (.zip) — реализация в library/backup.py ---
@@ -569,3 +589,33 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
             compact_timelines=compact_timelines,
             exclude_session_ids=exclude_session_ids,
         )
+
+    def merge_games(
+        self,
+        source_slug: str,
+        target_slug: str,
+        *,
+        merge_achievements: bool = False,
+        add_store_playtime: bool = False,
+        create_demo_annotation: bool = False,
+        annotation_label: str = "",
+    ) -> Dict[str, Any]:
+        """Объединяет данные игры `source_slug` в `target_slug` и удаляет `source_slug`."""
+        src_safe = self._validate_slug(source_slug)
+        dst_safe = self._validate_slug(target_slug)
+        if src_safe == dst_safe:
+            raise ValueError("Нельзя объединить игру саму с собой.")
+        src_dir = self.game_dir(src_safe)
+        dst_dir = self.game_dir(dst_safe)
+        try:
+            return _backup_merge_game_directories(
+                src_dir,
+                dst_dir,
+                merge_achievements=bool(merge_achievements),
+                add_store_playtime=bool(add_store_playtime),
+                create_demo_annotation=bool(create_demo_annotation),
+                annotation_label=annotation_label,
+            )
+        finally:
+            self._invalidate_game_cache(src_safe)
+            self._invalidate_game_cache(dst_safe)

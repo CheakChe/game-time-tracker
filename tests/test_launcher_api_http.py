@@ -3500,5 +3500,144 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             )
 
 
+    def test_launcher_api_merge_games_validation_tracking_guard_and_success(self):
+        """LauncherApi.merge_games валидирует slug, блокируется при трекинге и корректно переносит историю."""
+        from launcher.api import LauncherApi
+
+        with tempfile.TemporaryDirectory() as td:
+            api = LauncherApi(Path(td), asset_port=0)
+            try:
+                src_meta, _ = api._lib.add_game(title="Demo Game", process_name="demo.exe", store="steam", app_id="10")
+                dst_meta, _ = api._lib.add_game(title="Full Game", process_name="full.exe", store="steam", app_id="11")
+
+                # Невалидный slug
+                bad_src = api.merge_games("../evil", dst_meta.slug)
+                self.assertFalse(bad_src["ok"])
+                self.assertEqual(bad_src.get("code"), "invalid_slug")
+                bad_dst = api.merge_games(src_meta.slug, "../evil")
+                self.assertFalse(bad_dst["ok"])
+                self.assertEqual(bad_dst.get("code"), "invalid_slug")
+
+                # Слияние самой с собой
+                same = api.merge_games(src_meta.slug, src_meta.slug)
+                self.assertFalse(same["ok"])
+                self.assertEqual(same.get("code"), "same_slug")
+
+                # Блокировка при активном трекинге
+                api._tracker_ctrl.running = True
+                try:
+                    busy = api.merge_games(src_meta.slug, dst_meta.slug)
+                    self.assertFalse(busy["ok"])
+                finally:
+                    api._tracker_ctrl.running = False
+
+                # Записываем сессии с разными именами процессов в source и target и объединяем
+                src_tl = api._lib.game_dir(src_meta.slug) / "timeline.jsonl"
+                src_tl.write_text(
+                    json.dumps({"type": "interval", "session_id": "s_demo", "start": "2026-06-01T10:00:00", "end": "2026-06-01T10:10:00", "duration_sec": 600.0, "state": "GAMEPLAY", "process": "demo.exe"}) + "\n",
+                    encoding="utf-8",
+                )
+                dst_tl = api._lib.game_dir(dst_meta.slug) / "timeline.jsonl"
+                dst_tl.write_text(
+                    json.dumps({"type": "interval", "session_id": "s_full", "start": "2026-06-02T10:00:00", "end": "2026-06-02T10:05:00", "duration_sec": 300.0, "state": "GAMEPLAY", "process": "full.exe"}) + "\n",
+                    encoding="utf-8",
+                )
+                api._reload_history_totals()
+                res = api.merge_games(src_meta.slug, dst_meta.slug, {"create_demo_annotation": True})
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["timeline_records_added"], 1)
+                self.assertTrue(res["demo_annotation_created"])
+                self.assertIsNone(api._lib.get_game(src_meta.slug))
+                self.assertEqual(api._combined_totals(dst_meta.slug)["real_play_sec"], 900.0)
+            finally:
+                api._shutdown()
+
+
+    def test_scan_busy_error_codes_and_single_list_games_in_annotate(self):
+        """Регрессия зависания сканирования: машинные коды занятости scan_in_progress/import_in_progress и однократный list_games в annotate_scanned_games."""
+        from launcher.api_helpers import annotate_scanned_games
+        from library.models import ScannedGame
+
+        with tempfile.TemporaryDirectory() as td:
+            api = glaunch.LauncherApi(Path(td), 0)
+            try:
+                api._lib.add_game("First Game", "first.exe", store="steam", app_id="101")
+                api._lib.add_game("Second Game", "second.exe", store="steam", app_id="102")
+
+                # 1. Активное сканирование -> code="scan_in_progress", phase="scanning"
+                api._set_scan_progress(active=True, phase="scanning", current=1, total=5, percent=20, message="Scanning...")
+                dup_scan = api.start_scan_installed_games()
+                self.assertFalse(dup_scan["ok"])
+                self.assertEqual(dup_scan.get("code"), "scan_in_progress")
+                self.assertEqual(dup_scan.get("phase"), "scanning")
+
+                imp_while_scan = api.start_add_scanned_games([{"title": "X"}])
+                self.assertFalse(imp_while_scan["ok"])
+                self.assertEqual(imp_while_scan.get("code"), "scan_in_progress")
+
+                # 2. Активный импорт -> code="import_in_progress", phase="importing"
+                api._set_scan_progress(active=True, phase="importing", current=1, total=3, percent=33, message="Importing...")
+                scan_while_imp = api.start_scan_installed_games()
+                self.assertFalse(scan_while_imp["ok"])
+                self.assertEqual(scan_while_imp.get("code"), "import_in_progress")
+                self.assertEqual(scan_while_imp.get("phase"), "importing")
+
+                dup_imp = api.start_add_scanned_games([{"title": "X"}])
+                self.assertFalse(dup_imp["ok"])
+                self.assertEqual(dup_imp.get("code"), "maintenance_active")
+
+                # 3. annotate_scanned_games вызывает lib.list_games() ровно один раз для N игр
+                scanned = [
+                    ScannedGame(title="First Game", store="steam", app_id="101", install_dir="", executable_path="", process_name="first.exe", launch_uri="steam://rungameid/101"),
+                    ScannedGame(title="Second Game", store="steam", app_id="102", install_dir="", executable_path="", process_name="second.exe", launch_uri="steam://rungameid/102"),
+                    ScannedGame(title="New Game", store="steam", app_id="103", install_dir="", executable_path="", process_name="new.exe", launch_uri="steam://rungameid/103"),
+                ]
+                with mock.patch.object(api._lib, "list_games", wraps=api._lib.list_games) as spy_list:
+                    annotated = annotate_scanned_games(api._lib, scanned)
+                self.assertEqual(spy_list.call_count, 1)
+                self.assertEqual(len(annotated), 3)
+                self.assertTrue(annotated[0]["already_added"])
+                self.assertTrue(annotated[1]["already_added"])
+                self.assertFalse(annotated[2]["already_added"])
+            finally:
+                api._shutdown()
+
+    def test_hidden_games_excluded_from_live_sessions_and_active_labels(self):
+        """Регрессия: скрытые позиции не попадают в live_sessions/active_labels и фильтруются в session.js."""
+        from unittest import mock
+        from launcher.api import LauncherApi
+
+        with tempfile.TemporaryDirectory() as td:
+            api = LauncherApi(Path(td), asset_port=0)
+            try:
+                vis_meta, _ = api._lib.add_game(title="Visible Game", process_name="visible.exe")
+                hid_meta, _ = api._lib.add_game(title="Hidden Utility", process_name="obs64.exe")
+                self.assertTrue(api.set_game_hidden(hid_meta.slug, True)["ok"])
+
+                # Обе игры имеют активную метку и обе запущены
+                api._lib.save_annotations(vis_meta.slug, [{"id": "ann_vis", "label": "Boss run", "active": True, "start": "2026-12-17T10:00:00"}])
+                api._lib.save_annotations(hid_meta.slug, [{"id": "ann_hid", "label": "Recording", "active": True, "start": "2026-12-17T10:00:00"}])
+
+                with mock.patch.object(api._tracker_ctrl, "get_running_procs_fast", return_value={"visible.exe", "obs64.exe"}):
+                    live = api.get_live_state()
+
+                self.assertTrue(live["ok"])
+                session_slugs = {s["slug"] for s in live["live_sessions"]}
+                label_slugs = {a["slug"] for a in live["active_labels"]}
+                self.assertIn(vis_meta.slug, session_slugs)
+                self.assertNotIn(hid_meta.slug, session_slugs)
+                self.assertIn(vis_meta.slug, label_slugs)
+                self.assertNotIn(hid_meta.slug, label_slugs)
+                # При этом карточка скрытой игры при явном открытии всё ещё знает running/states
+                self.assertTrue(live["running"].get(hid_meta.slug))
+                self.assertIn(hid_meta.slug, live["states"])
+            finally:
+                api._shutdown()
+
+        # Defense-in-depth на фронтенде: renderCurrentSessionView фильтрует скрытые игры
+        sess_js = (BASE_DIR / "src" / "ui" / "js" / "session.js").read_text(encoding="utf-8")
+        self.assertIn("hiddenSlugs", sess_js)
+        self.assertIn("visibleGames", sess_js)
+
 if __name__ == "__main__":
     unittest.main()
