@@ -8,6 +8,7 @@ import { callApi, hasApiMethod, isApiReady } from "./api.js";
 import { esc, fmtDur, isSafeUiUrl, storeLabel } from "./utils.js";
 import { APP_HOOKS, NET_SOURCE_META, STATE, gameBySlug } from "./state.js";
 import {
+  appConfirm,
   closeModal,
   hideBgJob,
   openModal,
@@ -42,7 +43,11 @@ function _putModalSearchCache(map, key, value) {
   }
 }
 
-let _scanPollTimer = null;
+let _scanModalPollTimer = null;
+let _scanModalPollSeq = 0;
+let _scanModalOpening = false;
+let _importBgPollTimer = null;
+let _importBgPollSeq = 0;
 let _manCandidates = [];
 let _manSelectedCandIdx = -1;
 let _refCandidates = [];
@@ -137,52 +142,139 @@ function renderScannedList(games) {
   updateScanSelectionSummary();
 }
 
-async function openScanModal() {
-  openModal("scanModal");
+function _stopScanModalPolling() {
+  _scanModalPollSeq += 1;
+  if (_scanModalPollTimer !== null) {
+    clearTimeout(_scanModalPollTimer);
+    _scanModalPollTimer = null;
+  }
+}
+
+function _stopImportBgPolling() {
+  _importBgPollSeq += 1;
+  if (_importBgPollTimer !== null) {
+    clearTimeout(_importBgPollTimer);
+    _importBgPollTimer = null;
+  }
+}
+
+function _showScanModalError(msg, progBox) {
+  setHidden(progBox, true);
   const stEl = document.getElementById("scanStatus");
   const listEl = document.getElementById("scanList");
-  if (stEl) stEl.textContent = "Сканирую Steam, Epic Games и GOG...";
-  if (listEl) listEl.innerHTML = "";
-  const progBox = document.getElementById("scanProgBox");
-  if (progBox) {
-    setHidden(progBox, false);
-    document.getElementById("scanProgDetail").textContent = "Подготовка сканера...";
-    document.getElementById("scanProgPct").textContent = "5%";
-    setElStyle("scanProgFill", "width", "5%");
+  const btn = document.getElementById("scanConfirmBtn");
+  const text = msg || "Ошибка сканирования";
+  if (stEl) stEl.textContent = text;
+  if (listEl) listEl.innerHTML = renderErrorBanner(text);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Выберите игры";
   }
+}
 
-  if (hasApiMethod("start_scan_installed_games")) {
-    const st = await callApi("start_scan_installed_games", [], {
-      onError: showToast,
-      fallbackError: "Сканирование уже идёт",
-    });
-    if (!st.ok) return;
-    clearInterval(_scanPollTimer);
-    _scanPollTimer = setInterval(async () => {
-      try {
-        const p = await callApi("get_scan_progress", [], { silent: true });
-        if (!p) return;
-        document.getElementById("scanStatus").textContent = p.message || "Сканирование...";
-        document.getElementById("scanProgDetail").textContent = p.detail || "";
-        document.getElementById("scanProgPct").textContent = `${p.percent || 0}%`;
-        setElStyle("scanProgFill", "width", `${Math.max(4, p.percent || 0)}%`);
-        if (!p.active) {
-          clearInterval(_scanPollTimer);
-          _scanPollTimer = null;
-          if (p.phase === "scan_done" && p.result) {
-            renderScannedList(p.result.games || []);
-            await APP_HOOKS.checkNewIntegrationErrors("Сканирование ПК");
-          } else if (p.phase === "error") {
-            setHidden(progBox, true);
-            document.getElementById("scanStatus").textContent = p.message || "Ошибка сканирования";
-          }
+function _startScanModalPolling(progBox) {
+  _stopScanModalPolling();
+  const seq = _scanModalPollSeq;
+  let consecutiveErrs = 0;
+
+  const tick = async () => {
+    if (seq !== _scanModalPollSeq) return;
+    const modal = document.getElementById("scanModal");
+    if (!modal || !modal.classList.contains("open")) {
+      _stopScanModalPolling();
+      return;
+    }
+    const p = await callApi("get_scan_progress", [], { silent: true });
+    if (seq !== _scanModalPollSeq) return;
+    if (!p || !p.ok) {
+      consecutiveErrs += 1;
+      if (consecutiveErrs >= 5) {
+        _stopScanModalPolling();
+        _showScanModalError((p && p.error) || "Потеряна связь со сканером. Попробуйте повторить.", progBox);
+        return;
+      }
+      _scanModalPollTimer = setTimeout(tick, 350);
+      return;
+    }
+    consecutiveErrs = 0;
+    if (p.phase === "importing" || p.phase === "import_done") {
+      _stopScanModalPolling();
+      _showScanModalError("Дождитесь завершения импорта игр из сканера.", progBox);
+      return;
+    }
+    const stEl = document.getElementById("scanStatus");
+    const detEl = document.getElementById("scanProgDetail");
+    const pctEl = document.getElementById("scanProgPct");
+    if (stEl) stEl.textContent = p.message || "Сканирование...";
+    if (detEl) detEl.textContent = p.detail || "";
+    if (pctEl) pctEl.textContent = `${p.percent || 0}%`;
+    setElStyle("scanProgFill", "width", `${Math.max(4, p.percent || 0)}%`);
+    if (!p.active) {
+      _stopScanModalPolling();
+      if (p.phase === "scan_done" && p.result) {
+        renderScannedList(p.result.games || []);
+        await APP_HOOKS.checkNewIntegrationErrors("Сканирование ПК");
+      } else {
+        _showScanModalError(p.message || "Сканирование не завершено. Попробуйте повторить.", progBox);
+      }
+      return;
+    }
+    _scanModalPollTimer = setTimeout(tick, 220);
+  };
+  _scanModalPollTimer = setTimeout(tick, 220);
+}
+
+async function openScanModal() {
+  if (_scanModalOpening) return;
+  _scanModalOpening = true;
+  try {
+    _stopScanModalPolling();
+    STATE.scanned = [];
+    openModal("scanModal");
+    const stEl = document.getElementById("scanStatus");
+    const listEl = document.getElementById("scanList");
+    const btn = document.getElementById("scanConfirmBtn");
+    if (stEl) stEl.textContent = "Сканирую Steam, Epic Games и GOG...";
+    if (listEl) listEl.innerHTML = "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Сканирование...";
+    }
+    const progBox = document.getElementById("scanProgBox");
+    if (progBox) {
+      setHidden(progBox, false);
+      document.getElementById("scanProgDetail").textContent = "Подготовка сканера...";
+      document.getElementById("scanProgPct").textContent = "5%";
+      setElStyle("scanProgFill", "width", "5%");
+    }
+
+    if (hasApiMethod("start_scan_installed_games")) {
+      const st = await callApi("start_scan_installed_games", [], {
+        silent: true,
+        fallbackError: "Не удалось запустить сканирование",
+      });
+      if (!st.ok) {
+        if (st.code === "scan_in_progress") {
+          _startScanModalPolling(progBox);
+          return;
         }
-      } catch (_) { /* ignore polling hiccup */ }
-    }, 220);
-  } else {
-    const res = await callApi("scan_installed_games");
-    renderScannedList((res && res.games) || []);
-    await APP_HOOKS.checkNewIntegrationErrors("Сканирование ПК");
+        const errMsg = st.error || "Сканирование или импорт уже выполняется.";
+        _showScanModalError(errMsg, progBox);
+        showToast(errMsg);
+        return;
+      }
+      _startScanModalPolling(progBox);
+    } else {
+      const res = await callApi("scan_installed_games", [], { onError: showToast });
+      if (res && res.ok) {
+        renderScannedList(res.games || []);
+        await APP_HOOKS.checkNewIntegrationErrors("Сканирование ПК");
+      } else {
+        _showScanModalError((res && res.error) || "Ошибка сканирования", progBox);
+      }
+    }
+  } finally {
+    _scanModalOpening = false;
   }
 }
 
@@ -202,6 +294,7 @@ async function confirmAddScanned() {
   const chosen = indices.map((i) => STATE.scanned[i]);
   if (!chosen.length) { closeModal("scanModal"); return; }
   const fetchCovers = !!document.getElementById("scanFetchCovers")?.checked;
+  _stopScanModalPolling();
   closeModal("scanModal");
 
   if (hasApiMethod("start_add_scanned_games")) {
@@ -214,21 +307,36 @@ async function confirmAddScanned() {
       hideBgJob();
       return;
     }
-    clearInterval(_scanPollTimer);
-    _scanPollTimer = setInterval(async () => {
-      try {
-        const p = await callApi("get_scan_progress", [], { silent: true });
-        if (!p) return;
-        showBgJob(p.message || "Обработка...", p.detail || "", p.percent || 0, false);
-        if (!p.active) {
-          clearInterval(_scanPollTimer);
-          _scanPollTimer = null;
-          setTimeout(hideBgJob, 900);
-          showToast(p.message || "Готово");
-          await APP_HOOKS.bootstrap();
+    _stopImportBgPolling();
+    const seq = _importBgPollSeq;
+    let consecutiveErrs = 0;
+    const tickImport = async () => {
+      if (seq !== _importBgPollSeq) return;
+      const p = await callApi("get_scan_progress", [], { silent: true });
+      if (seq !== _importBgPollSeq) return;
+      if (!p || !p.ok) {
+        consecutiveErrs += 1;
+        if (consecutiveErrs >= 6) {
+          _stopImportBgPolling();
+          hideBgJob();
+          showToast((p && p.error) || "Потеряна связь с фоновым импортом");
+          return;
         }
-      } catch (_) { /* ignore polling hiccup */ }
-    }, 250);
+        _importBgPollTimer = setTimeout(tickImport, 400);
+        return;
+      }
+      consecutiveErrs = 0;
+      showBgJob(p.message || "Обработка...", p.detail || "", p.percent || 0, false);
+      if (!p.active) {
+        _stopImportBgPolling();
+        setTimeout(hideBgJob, 900);
+        showToast(p.message || "Готово");
+        await APP_HOOKS.bootstrap();
+        return;
+      }
+      _importBgPollTimer = setTimeout(tickImport, 250);
+    };
+    _importBgPollTimer = setTimeout(tickImport, 250);
   } else {
     showBgJob(`Добавляю ${chosen.length} игр...`, "Загружаю обложки и описания...", 50, true);
     const res = await callApi("add_scanned_games", [chosen, fetchCovers], { onError: showToast });
@@ -787,6 +895,111 @@ async function resetGameMedia(btnEl = null) {
   _renderGameMediaCurrent();
 }
 
+
+let _mergeSourceSlug = "";
+const _DEMO_SUFFIX_RE = /(?:[\s:\-–—]+(?:demo|playtest|free\s+trial|trial\s+version|prologue)|\s*[\(\[](?:demo|playtest|free\s+trial|trial\s+version|prologue)[\)\]])\s*$/i;
+
+function _stripDemoSuffix(title) {
+  let cur = String(title || "").trim();
+  for (let i = 0; i < 3 && cur; i += 1) {
+    const nxt = cur.replace(_DEMO_SUFFIX_RE, "").replace(/[\s:\-–—]+$/g, "").trim();
+    if (!nxt || nxt === cur) break;
+    cur = nxt;
+  }
+  return cur;
+}
+
+function _normTitleKey(title) {
+  return String(title || "").toLowerCase().replace(/[^a-zа-яё0-9]+/gi, "");
+}
+
+function openMergeGameModal(slug) {
+  const src = gameBySlug(slug || STATE.selectedSlug);
+  if (!src || !src.meta) return;
+  const others = (STATE.games || []).filter((g) => g && g.meta && g.meta.slug !== src.meta.slug);
+  if (!others.length) {
+    showToast("В библиотеке нет другой игры для объединения.");
+    return;
+  }
+  _mergeSourceSlug = src.meta.slug;
+  const sumEl = document.getElementById("mergeSourceSummary");
+  if (sumEl) {
+    const t = src.totals || {};
+    const parts = [storeLabel(src.meta.store)];
+    if ((t.real_play_sec || 0) > 0) parts.push(`трекер: ${fmtDur(t.real_play_sec)}`);
+    if ((t.deaths || 0) > 0) parts.push(`смертей: ${t.deaths}`);
+    const stSec = t.store_playtime_sec || src.meta.store_playtime_sec || 0;
+    if (stSec > 0) parts.push(`магазин: ${fmtDur(stSec)}`);
+    sumEl.innerHTML = `<div class="u-c-text-dim u-fs-11d5px">Исходная игра (будет удалена после переноса)</div>
+      <div class="u-fw-600 u-c-text-strong">${esc(src.meta.title)}</div>
+      <div class="u-c-text-dim u-fs-11d5px">${esc(parts.join(" · "))}</div>`;
+  }
+
+  const baseTitle = _stripDemoSuffix(src.meta.title);
+  const baseKey = _normTitleKey(baseTitle);
+  const isLikelyDemo = baseKey && baseKey !== _normTitleKey(src.meta.title);
+
+  const ranked = others.map((g) => {
+    const gKey = _normTitleKey(g.meta.title);
+    const exactMatch = !!(isLikelyDemo && gKey === baseKey);
+    const softMatch = !!(isLikelyDemo && !exactMatch && baseKey.length >= 4 && gKey && (gKey.includes(baseKey) || baseKey.includes(gKey)));
+    return { g, score: exactMatch ? 2 : (softMatch ? 1 : 0) };
+  });
+  ranked.sort((a, b) => (b.score - a.score) || String(a.g.meta.title || "").localeCompare(String(b.g.meta.title || ""), "ru", { sensitivity: "base" }));
+
+  const sel = document.getElementById("mergeTargetSelect");
+  if (sel) {
+    sel.innerHTML = ranked.map(({ g, score }) => {
+      const hint = score === 2 ? " (вероятная полная версия)" : "";
+      return `<option value="${esc(g.meta.slug)}">${esc(g.meta.title)} — ${esc(storeLabel(g.meta.store))}${hint}</option>`;
+    }).join("");
+    if (ranked.length) sel.value = ranked[0].g.meta.slug;
+  }
+
+  const achChk = document.getElementById("mergeIncludeAch");
+  const spChk = document.getElementById("mergeAddStoreTime");
+  const annChk = document.getElementById("mergeCreateAnn");
+  const annLbl = document.getElementById("mergeCreateAnnLabel");
+  if (achChk) achChk.checked = false;
+  if (spChk) spChk.checked = false;
+  if (annChk) annChk.checked = false;
+  if (annLbl) annLbl.textContent = `Пометить перенесённый период меткой «${src.meta.title}»`;
+  openModal("mergeGameModal");
+}
+
+async function confirmMergeGame(btnEl) {
+  const src = gameBySlug(_mergeSourceSlug);
+  const sel = document.getElementById("mergeTargetSelect");
+  const targetSlug = sel ? String(sel.value || "").trim() : "";
+  const dst = gameBySlug(targetSlug);
+  if (!src || !dst || src.meta.slug === dst.meta.slug) {
+    showToast("Выберите целевую игру.");
+    return;
+  }
+  const ok = await appConfirm({
+    title: "Объединить игры?",
+    message: `Вся история сессий и метки из «${src.meta.title}» будут перенесены в «${dst.meta.title}», после чего карточка «${src.meta.title}» будет удалена. Действие необратимо.`,
+    okText: "Объединить",
+    danger: true,
+  });
+  if (!ok) return;
+
+  const opts = {
+    merge_achievements: !!document.getElementById("mergeIncludeAch")?.checked,
+    add_store_playtime: !!document.getElementById("mergeAddStoreTime")?.checked,
+    create_demo_annotation: !!document.getElementById("mergeCreateAnn")?.checked,
+    annotation_label: src.meta.title,
+  };
+  const res = await withBusyButton(btnEl, "Перенос...", () =>
+    callApi("merge_games", [src.meta.slug, dst.meta.slug, opts], { onError: showToast }),
+  );
+  if (!res.ok) return;
+  closeModal("mergeGameModal");
+  showToast(res.message || "Игры объединены");
+  await APP_HOOKS.bootstrap();
+  APP_HOOKS.selectGame(dst.meta.slug);
+}
+
 function registerLibraryModalActions(reg) {
   reg.onClick("scan-open", () => openScanModal());
   reg.onClick("scan-select", (el) => setScanSelection(el.dataset.mode));
@@ -838,6 +1051,9 @@ function registerLibraryModalActions(reg) {
   reg.onClick("game-media-pick-file", (el) => pickGameMediaFile(el));
   reg.onClick("game-media-apply", (el) => applyGameMediaCandidate(el.dataset.idx, el));
   reg.onClick("game-media-reset", (el) => resetGameMedia(el));
+
+  reg.onClick("game-merge-open", (el) => openMergeGameModal(el.dataset.slug || ""));
+  reg.onClick("merge-game-confirm", (el) => confirmMergeGame(el));
 }
 
 export {

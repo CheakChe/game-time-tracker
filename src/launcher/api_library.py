@@ -6,7 +6,7 @@ import copy
 import json
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from launcher.api_helpers import (
     build_llm_profile_prompt,
@@ -20,6 +20,7 @@ from launcher.api_helpers import (
     merge_local_scan_into_meta,
     open_file_dialog,
     require_valid_slug,
+    validate_api_slug,
     save_file_dialog,
     validate_dialog_path,
 )
@@ -705,6 +706,76 @@ class LibraryApiMixin:
         self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
         return api_from_result(ok, "Игра удалена." if ok else "Не удалось удалить игру.")
+
+    @require_valid_slug("source_slug")
+    def merge_games(
+        self,
+        source_slug: str,
+        target_slug: str,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        safe_target, err = validate_api_slug(target_slug)
+        if err is not None:
+            return err
+        assert safe_target is not None
+        if source_slug == safe_target:
+            return api_err("Нельзя объединить игру саму с собой.", code="same_slug")
+        src_pair = self._lib.get_game(source_slug)
+        dst_pair = self._lib.get_game(safe_target)
+        if not src_pair or not dst_pair:
+            return api_err("Исходная или целевая игра не найдена.", code="not_found")
+
+        opts = options if isinstance(options, dict) else {}
+        merge_ach = bool(opts.get("merge_achievements", False))
+        add_store_pt = bool(opts.get("add_store_playtime", False))
+        create_ann = bool(opts.get("create_demo_annotation", False))
+        ann_label = str(opts.get("annotation_label") or src_pair[0].title or "Demo").strip()[:80]
+
+        def _pop_trackers() -> Tuple[Any, Any]:
+            return self._trackers.pop(source_slug, None), self._trackers.pop(safe_target, None)
+
+        with self._maintenance_guard(
+            reject_if_tracking=True,
+            tracking_msg="Остановите трекинг перед объединением игр.",
+            busy_msg="Нельзя объединять игры во время операции обслуживания или бэкапа.",
+            on_acquire=_pop_trackers,
+        ) as (acquired, guard_err, popped):
+            if not acquired:
+                return guard_err
+            self._games_dirty = True
+            for sl, tr in zip((source_slug, safe_target), popped or (None, None)):
+                if tr is not None:
+                    try:
+                        tr.finalize()
+                    except Exception as e:
+                        boot_log(f"[MERGE_GAMES] finalize error for {sl}: {e}")
+            try:
+                res = self._lib.merge_games(
+                    source_slug,
+                    safe_target,
+                    merge_achievements=merge_ach,
+                    add_store_playtime=add_store_pt,
+                    create_demo_annotation=create_ann,
+                    annotation_label=ann_label,
+                )
+            except (ValueError, OSError) as e:
+                return api_err(f"Не удалось объединить игры: {e}", code="merge_failed")
+
+        self._games_dirty = True
+        self._invalidate_game_caches(source_slug)
+        self._invalidate_game_caches(safe_target)
+        self._reload_history_totals(source_slug)
+        self._reload_history_totals(safe_target)
+        return api_ok(
+            source_slug=source_slug,
+            target_slug=safe_target,
+            timeline_records_added=int(res.get("timeline_records_added", 0)),
+            annotations_added=int(res.get("annotations_added", 0)),
+            achievements_added=int(res.get("achievements_added", 0)),
+            demo_annotation_created=bool(res.get("demo_annotation_created", False)),
+            store_playtime_added_sec=float(res.get("store_playtime_added_sec", 0.0)),
+            message=f"История «{src_pair[0].title}» перенесена в «{dst_pair[0].title}».",
+        )
 
     @require_valid_slug()
     def launch_game(self, slug: str) -> Dict[str, Any]:

@@ -797,5 +797,210 @@ class TestScannersAndMetadata(unittest.TestCase):
             lib_net.set_network_policy(**prev)
 
 
+    def test_find_matching_game_skips_different_app_ids_and_strip_demo_suffix(self):
+        """Разные app_id одного магазина не склеиваются по общему _clean_proc_key, а strip_demo_suffix точен."""
+        from library.models import strip_demo_suffix
+
+        self.assertEqual(strip_demo_suffix("Hades II Demo"), "Hades II")
+        self.assertEqual(strip_demo_suffix("Lies of P (Demo)"), "Lies of P")
+        self.assertEqual(strip_demo_suffix("My Game - Playtest"), "My Game")
+        self.assertEqual(strip_demo_suffix("My Game: Prologue"), "My Game")
+        self.assertEqual(strip_demo_suffix("My Game Free Trial"), "My Game")
+        # Не затрагивает обычные названия игр
+        self.assertEqual(strip_demo_suffix("Demon's Souls"), "Demon's Souls")
+        self.assertEqual(strip_demo_suffix("Trials Rising"), "Trials Rising")
+        self.assertEqual(strip_demo_suffix("Trials of Mana"), "Trials of Mana")
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = glib.GameLibraryManager(Path(td))
+            demo_meta, _ = mgr.add_game(
+                title="Awesome RPG Demo",
+                process_name="AwesomeRPG-Win64-Shipping.exe",
+                store="steam",
+                app_id="1001",
+                install_dir=r"C:\Games\AwesomeRPG_Demo",
+            )
+            # Полная игра того же магазина с другим app_id и тем же .exe не должна склеиваться с demo
+            matched_full = mgr.find_matching_game(
+                "steam",
+                "1002",
+                "AwesomeRPG-Win64-Shipping.exe",
+                "Awesome RPG",
+                r"C:\Games\AwesomeRPG",
+            )
+            self.assertIsNone(matched_full)
+
+            # А тот же app_id продолжает сопоставляться корректно
+            matched_same = mgr.find_matching_game(
+                "steam",
+                "1001",
+                "AwesomeRPG-Win64-Shipping.exe",
+                "Awesome RPG Demo",
+                r"C:\Games\AwesomeRPG_Demo",
+            )
+            self.assertIsNotNone(matched_same)
+            self.assertEqual(matched_same[0].slug, demo_meta.slug)
+
+
+    def test_ea_scanner_depth_limit_and_xbox_fixed_drives_filter(self):
+        """Регрессия: EA-сканер ограничивает глубину обхода, а Xbox-сканер фильтрует только DRIVE_FIXED."""
+        import types
+        from unittest import mock
+        from library.scanners import ea as ea_mod
+        from library.scanners import xbox as xbox_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shallow = root / "Sub1" / "Sub2"
+            shallow.mkdir(parents=True)
+            (shallow / "game1.mfst").write_text(
+                "id=111&dipinstallpath=" + str(shallow).replace("\\", "/"),
+                encoding="utf-8",
+            )
+            deep = root / "a" / "b" / "c" / "d" / "e" / "f"
+            deep.mkdir(parents=True)
+            (deep / "too_deep.mfst").write_text(
+                "id=222&dipinstallpath=" + str(deep).replace("\\", "/"),
+                encoding="utf-8",
+            )
+            mfst_files, _xml = ea_mod._collect_ea_manifests(root, max_depth=4, max_seconds=3.0)
+            names = {f.name for f in mfst_files}
+            self.assertIn("game1.mfst", names)
+            self.assertNotIn("too_deep.mfst", names)
+
+        # Проверка фильтрации DRIVE_FIXED: C (fixed=3), D (cdrom=5), Z (remote=4)
+        bitmask = (1 << 2) | (1 << 3) | (1 << 25)  # C, D, Z
+        drive_types = {"C:\\": 3, "D:\\": 5, "Z:\\": 4}
+        fake_kernel32 = types.SimpleNamespace(
+            GetLogicalDrives=lambda: bitmask,
+            GetDriveTypeW=lambda path: drive_types.get(path, 1),
+        )
+        fake_ctypes = types.SimpleNamespace(windll=types.SimpleNamespace(kernel32=fake_kernel32))
+        with mock.patch.object(xbox_mod, "IS_WINDOWS", True), mock.patch.dict("sys.modules", {"ctypes": fake_ctypes}):
+            self.assertEqual(xbox_mod._iter_local_fixed_drives(), ["C"])
+
+    def test_cross_store_games_do_not_collide_or_leak_launch_uri(self):
+        """Регрессия: одна игра в разных магазинах не перезатирает друг друга и не получает чужой launch_uri."""
+        from launcher.api_helpers import annotate_scanned_games, apply_scanned_games, merge_local_scan_into_meta
+        from library.manager import GameLibraryManager
+        from library.models import ScannedGame, is_launch_uri_compatible_with_store, stores_conflict
+
+        self.assertTrue(stores_conflict("steam", "gog"))
+        self.assertTrue(stores_conflict("gog", "epic"))
+        self.assertFalse(stores_conflict("manual", "gog"))
+        self.assertFalse(stores_conflict("steam", "steam"))
+
+        self.assertTrue(is_launch_uri_compatible_with_store("steam://rungameid/1091500", "steam"))
+        self.assertFalse(is_launch_uri_compatible_with_store("steam://rungameid/1091500", "gog"))
+        self.assertTrue(is_launch_uri_compatible_with_store("goggalaxy://openGameView/1423049311", "gog"))
+        self.assertFalse(is_launch_uri_compatible_with_store("goggalaxy://openGameView/1423049311", "steam"))
+        self.assertTrue(is_launch_uri_compatible_with_store("", "gog"))
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = GameLibraryManager(Path(td))
+            steam_sg = ScannedGame(
+                title="Cyberpunk 2077",
+                store="steam",
+                app_id="1091500",
+                install_dir=str(Path(td) / "Steam" / "CP2077"),
+                executable_path=str(Path(td) / "Steam" / "CP2077" / "Cyberpunk2077.exe"),
+                process_name="Cyberpunk2077.exe",
+                launch_uri="steam://rungameid/1091500",
+            )
+            gog_sg = ScannedGame(
+                title="Cyberpunk 2077",
+                store="gog",
+                app_id="1423049311",
+                install_dir=str(Path(td) / "GOG" / "CP2077"),
+                executable_path=str(Path(td) / "GOG" / "CP2077" / "Cyberpunk2077.exe"),
+                process_name="Cyberpunk2077.exe",
+                launch_uri="",
+            )
+
+            # Одновременный импорт Steam + GOG копий создаёт 2 независимые записи
+            added, updated, _ = apply_scanned_games(mgr, [steam_sg.to_dict(), gog_sg.to_dict()], fetch_covers=False)
+            self.assertEqual(added, 2)
+            self.assertEqual(updated, 0)
+
+            games = mgr.list_games()
+            self.assertEqual(len(games), 2)
+            by_store = {m.store: m for m, _ in games}
+            self.assertEqual(set(by_store.keys()), {"steam", "gog"})
+            self.assertEqual(by_store["steam"].launch_uri, "steam://rungameid/1091500")
+            self.assertEqual(by_store["gog"].launch_uri, "")
+
+            # find_matching_game не смешивает магазины
+            m_gog = mgr.find_matching_game("gog", "1423049311", "Cyberpunk2077.exe", "Cyberpunk 2077")
+            self.assertIsNotNone(m_gog)
+            self.assertEqual(m_gog[0].store, "gog")
+            m_epic = mgr.find_matching_game("epic", "epic_cp", "Cyberpunk2077.exe", "Cyberpunk 2077")
+            self.assertIsNone(m_epic)
+
+            # merge_local_scan_into_meta не позволяет Steam-скану перезаписать GOG-игру
+            gog_meta = by_store["gog"]
+            self.assertFalse(merge_local_scan_into_meta(gog_meta, steam_sg))
+            self.assertEqual(gog_meta.store, "gog")
+            self.assertEqual(gog_meta.launch_uri, "")
+
+            # Если у старой сломанной GOG-игры остался steam:// URI, сканер предлагает исправление и очищает его
+            gog_meta.launch_uri = "steam://rungameid/1091500"
+            _, gog_prof = mgr.get_game(gog_meta.slug)
+            mgr.save_game(gog_meta, gog_prof)
+            annotated = annotate_scanned_games(mgr, [gog_sg])
+            self.assertEqual(len(annotated), 1)
+            self.assertIn("исправление URI запуска", annotated[0]["update_reasons"])
+            repaired_pair = mgr.update_game_from_scan(gog_meta.slug, gog_sg.to_dict())
+            self.assertIsNotNone(repaired_pair)
+            self.assertEqual(repaired_pair[0].launch_uri, "")
+
+    def test_launch_game_handles_winerror_740_with_uac_and_friendly_messages(self):
+        """Регрессия: при WinError 740 launch_game запускает через UAC и не показывает сырой текст WinError 740."""
+        from unittest import mock
+        from library import manager as mgr_mod
+        from library.manager import GameLibraryManager
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = GameLibraryManager(Path(td))
+            exe_file = Path(td) / "elevated_game.exe"
+            exe_file.write_bytes(b"MZ")
+            meta, _ = mgr.add_game(
+                title="Admin Game",
+                process_name="elevated_game.exe",
+                executable_path=str(exe_file),
+            )
+
+            err_740 = OSError(13, "Запрошенная операция требует повышения")
+            err_740.winerror = 740
+
+            # 1. При подтверждении UAC игра запускается успешно
+            with mock.patch.object(mgr_mod, "IS_WINDOWS", True), \
+                 mock.patch.object(mgr_mod.subprocess, "Popen", side_effect=err_740), \
+                 mock.patch.object(GameLibraryManager, "_launch_exe_elevated", return_value=(True, "")) as mock_uac:
+                ok, msg = mgr.launch_game(meta.slug)
+            self.assertTrue(ok)
+            self.assertIn("от имени администратора", msg)
+            self.assertEqual(mock_uac.call_count, 1)
+
+            # 2. При отклонении UAC возвращается понятное сообщение без [WinError 740]
+            with mock.patch.object(mgr_mod, "IS_WINDOWS", True), \
+                 mock.patch.object(mgr_mod.subprocess, "Popen", side_effect=err_740), \
+                 mock.patch.object(
+                     GameLibraryManager,
+                     "_launch_exe_elevated",
+                     return_value=(False, "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."),
+                 ):
+                ok2, msg2 = mgr.launch_game(meta.slug)
+            self.assertFalse(ok2)
+            self.assertNotIn("WinError", msg2)
+            self.assertIn("UAC", msg2)
+
+            # 3. _format_launch_os_error очищает WinError 740 / 1223 / 5
+            f740 = GameLibraryManager._format_launch_os_error(err_740)
+            self.assertNotIn("WinError", f740)
+            self.assertIn("прав", f740.lower())
+            err_1223 = OSError(13, "Cancelled")
+            err_1223.winerror = 1223
+            self.assertIn("UAC", GameLibraryManager._format_launch_os_error(err_1223))
+
 if __name__ == "__main__":
     unittest.main()

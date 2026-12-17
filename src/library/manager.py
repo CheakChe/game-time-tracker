@@ -59,15 +59,18 @@ from .backup import (
     sha256_bytes as _backup_sha256_bytes,
     validate_backup_arcname as _backup_validate_arcname,
 )
+from .backup_merge import merge_game_directories as _backup_merge_game_directories
 from .models import (
     IS_WINDOWS,
     VALID_ACH_CONFIDENCES,
     VALID_ACH_TYPES,
     GameMeta,
+    is_launch_uri_compatible_with_store,
     is_safe_launch_uri,
     is_safe_local_dir_path,
     is_safe_local_executable_path,
     slugify,
+    stores_conflict,
     validate_slug,
 )
 from .network import (
@@ -309,13 +312,16 @@ class GameLibraryManager:
         process_name: str,
         title: str,
         install_dir: str = "",
+        *,
+        games: Optional[List[Tuple[GameMeta, GameProfile]]] = None,
     ) -> Optional[Tuple[GameMeta, GameProfile]]:
         """Ищет уже добавленную игру по (store, app_id), install_dir, имени процесса (с учётом UE Win64-Shipping) или нормализованному названию."""
         proc_low = (process_name or "").strip().lower()
         proc_key = self._clean_proc_key(proc_low)
         title_key = normalize_title_key(title)
         dir_key = str(Path(install_dir)).lower().rstrip("\\/") if install_dir else ""
-        games = self.list_games()
+        if games is None:
+            games = self.list_games()
         store_low = str(store or "").strip().lower()
         app_id_low = str(app_id or "").strip().lower()
         if app_id_low:
@@ -333,7 +339,7 @@ class GameLibraryManager:
             return None
         if dir_key:
             for meta, prof in games:
-                if meta.store.lower() == "emulator":
+                if meta.store.lower() == "emulator" or stores_conflict(meta.store, store_low):
                     continue
                 if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
                     continue
@@ -341,7 +347,7 @@ class GameLibraryManager:
                     return meta, prof
         if proc_low and proc_low != "game.exe":
             for meta, prof in games:
-                if meta.store.lower() == "emulator":
+                if meta.store.lower() == "emulator" or stores_conflict(meta.store, store_low):
                     continue
                 if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
                     continue
@@ -350,6 +356,10 @@ class GameLibraryManager:
         keys_to_match = {k for k in (title_key, proc_key) if k and len(k) >= 4}
         if keys_to_match:
             for meta, prof in games:
+                if stores_conflict(meta.store, store_low):
+                    continue
+                if app_id_low and meta.store.lower() == store_low and meta.app_id and meta.app_id.lower() != app_id_low:
+                    continue
                 existing_keys = {
                     normalize_title_key(meta.title),
                     normalize_title_key(meta.slug),
@@ -372,10 +382,13 @@ class GameLibraryManager:
         if not pair:
             return None
         meta, prof = pair
+        incoming_store = str(item.get("store") or "").strip()
+        if incoming_store and stores_conflict(meta.store, incoming_store):
+            return None
         if item.get("title"):
             meta.title = str(item["title"]).strip()
-        if item.get("store"):
-            meta.store = str(item["store"]).strip()
+        if incoming_store:
+            meta.store = incoming_store
         if item.get("app_id"):
             meta.app_id = str(item["app_id"]).strip()
         raw_idir = str(item.get("install_dir") or "").strip()
@@ -385,8 +398,10 @@ class GameLibraryManager:
         if raw_exe and is_safe_local_executable_path(raw_exe):
             meta.executable_path = raw_exe
         raw_uri = str(item.get("launch_uri") or "").strip()
-        if raw_uri and is_safe_launch_uri(raw_uri):
+        if raw_uri and is_safe_launch_uri(raw_uri) and is_launch_uri_compatible_with_store(raw_uri, meta.store):
             meta.launch_uri = raw_uri
+        elif meta.launch_uri and not is_launch_uri_compatible_with_store(meta.launch_uri, meta.store):
+            meta.launch_uri = ""
         if int(item.get("size_bytes") or 0) > 0:
             meta.size_bytes = int(item["size_bytes"])
         if item.get("version"):
@@ -772,7 +787,7 @@ class GameLibraryManager:
                     return False, f"Символическая ссылка в пути к исполняемому файлу запрещена: {meta.executable_path}"
                 if not exe_p.is_file():
                     return False, f"Исполняемый файл не найден: {meta.executable_path}"
-                cmd = [str(exe_p)]
+                parsed_args: List[str] = []
                 if meta.launch_args.strip():
                     try:
                         parsed_args = [
@@ -781,7 +796,7 @@ class GameLibraryManager:
                         ]
                     except ValueError:
                         parsed_args = meta.launch_args.strip().split()
-                    cmd.extend(parsed_args)
+                cmd = [str(exe_p), *parsed_args]
                 safe_idir = (
                     meta.install_dir
                     if (
@@ -793,15 +808,61 @@ class GameLibraryManager:
                     else ""
                 )
                 cwd = safe_idir or str(Path(meta.executable_path).parent)
-                subprocess.Popen(cmd, cwd=cwd)
+                elevated = False
+                try:
+                    subprocess.Popen(cmd, cwd=cwd)
+                except OSError as popen_err:
+                    if IS_WINDOWS and getattr(popen_err, "winerror", None) == 740:
+                        ok_el, msg_el = self._launch_exe_elevated(str(exe_p), parsed_args, cwd)
+                        if not ok_el:
+                            return False, msg_el
+                        elevated = True
+                    else:
+                        raise
             else:
                 return False, "Не указан путь к .exe или URI запуска. Укажите .exe в настройках игры."
 
             meta.last_played = datetime.now().isoformat(timespec="seconds")
             self.save_game(meta, prof)
+            if meta.executable_path and not meta.launch_uri and elevated:
+                return True, f"Запускаю «{meta.title}» (от имени администратора)..."
             return True, f"Запускаю «{meta.title}»..."
-        except (OSError, ValueError) as e:
+        except OSError as e:
+            return False, self._format_launch_os_error(e)
+        except ValueError as e:
             return False, f"Ошибка запуска: {e}"
+
+    @staticmethod
+    def _launch_exe_elevated(exe_path: str, args: List[str], cwd: str) -> Tuple[bool, str]:
+        """Запускает локальный .exe через Windows UAC (ShellExecuteW 'runas') при WinError 740."""
+        try:
+            import ctypes
+            params_str = subprocess.list2cmdline(args) if args else ""
+            ret = int(ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_path, params_str, cwd, 1))
+            if ret > 32:
+                return True, ""
+            last_err = int(ctypes.windll.kernel32.GetLastError()) if hasattr(ctypes.windll, "kernel32") else 0
+            if ret == 5 or last_err == 1223:
+                return False, "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."
+            return False, "Для запуска игры требуются права администратора. Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
+        except OSError as e:
+            return False, GameLibraryManager._format_launch_os_error(e)
+
+    @staticmethod
+    def _format_launch_os_error(exc: OSError) -> str:
+        """Преобразует системные ошибки запуска (включая WinError 740/1223/5) в понятное русское сообщение."""
+        winerr = getattr(exc, "winerror", None)
+        if winerr == 740:
+            return "Для запуска игры требуются права администратора. Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
+        if winerr == 1223:
+            return "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."
+        if winerr == 5 or isinstance(exc, PermissionError):
+            return "Нет доступа к файлу игры. Проверьте права доступа или запустите Game Time Tracker от имени администратора."
+        if winerr == 2 or isinstance(exc, FileNotFoundError):
+            return "Исполняемый файл или обработчик запуска не найден."
+        detail = str(getattr(exc, "strerror", "") or exc).strip()
+        detail = re.sub(r"^\[(?:WinError|Errno)\s+\d+\]\s*", "", detail).strip()
+        return f"Не удалось запустить игру: {detail}" if detail else "Не удалось запустить игру."
 
     # --- Ручное резервное копирование (.zip) — реализация в library/backup.py ---
 
@@ -898,3 +959,33 @@ class GameLibraryManager:
             compact_timelines=compact_timelines,
             exclude_session_ids=exclude_session_ids,
         )
+
+    def merge_games(
+        self,
+        source_slug: str,
+        target_slug: str,
+        *,
+        merge_achievements: bool = False,
+        add_store_playtime: bool = False,
+        create_demo_annotation: bool = False,
+        annotation_label: str = "",
+    ) -> Dict[str, Any]:
+        """Объединяет данные игры `source_slug` в `target_slug` и удаляет `source_slug`."""
+        src_safe = self._validate_slug(source_slug)
+        dst_safe = self._validate_slug(target_slug)
+        if src_safe == dst_safe:
+            raise ValueError("Нельзя объединить игру саму с собой.")
+        src_dir = self.game_dir(src_safe)
+        dst_dir = self.game_dir(dst_safe)
+        try:
+            return _backup_merge_game_directories(
+                src_dir,
+                dst_dir,
+                merge_achievements=bool(merge_achievements),
+                add_store_playtime=bool(add_store_playtime),
+                create_demo_annotation=bool(create_demo_annotation),
+                annotation_label=annotation_label,
+            )
+        finally:
+            self._invalidate_game_cache(src_safe)
+            self._invalidate_game_cache(dst_safe)

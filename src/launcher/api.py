@@ -516,6 +516,9 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
             totals[meta.slug] = comb
             running[meta.slug] = is_run
 
+            if meta.hidden:
+                continue
+
             tr_launched = 0.0
             if tr is not None:
                 acc = tr.accumulator

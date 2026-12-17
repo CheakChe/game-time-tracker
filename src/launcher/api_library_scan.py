@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from typing import Any, Dict, List, Optional
 
@@ -47,7 +48,7 @@ class LibraryScanApiMixin:
                 "result": result,
             }
 
-    def _try_acquire_scan_job(
+    def _try_acquire_scan_job_or_err(
         self,
         *,
         phase: str,
@@ -56,12 +57,33 @@ class LibraryScanApiMixin:
         message: str,
         detail: str = "",
         reject_if_maintenance: bool = False,
-    ) -> bool:
+    ) -> Optional[Dict[str, Any]]:
+        """Атомарно резервирует `_scan_job` или возвращает стандартизированную ошибку с `code` и `phase`."""
         with self._lock:
             if reject_if_maintenance and self._maintenance_active:
-                return False
+                return api_err(
+                    "Дождитесь завершения обслуживания хранилища или восстановления бэкапа.",
+                    code="maintenance_active",
+                )
             if self._scan_job.get("active"):
-                return False
+                cur_phase = str(self._scan_job.get("phase") or "")
+                if cur_phase == "scanning":
+                    return api_err(
+                        "Сканирование уже выполняется.",
+                        code="scan_in_progress",
+                        phase=cur_phase,
+                    )
+                if cur_phase == "importing":
+                    return api_err(
+                        "Дождитесь завершения импорта игр из сканера.",
+                        code="import_in_progress",
+                        phase=cur_phase,
+                    )
+                return api_err(
+                    "Сканирование или импорт уже выполняется.",
+                    code="scan_busy",
+                    phase=cur_phase,
+                )
             self._scan_job = {
                 "active": True,
                 "phase": phase,
@@ -72,7 +94,26 @@ class LibraryScanApiMixin:
                 "detail": detail,
                 "result": None,
             }
-            return True
+            return None
+
+    def _try_acquire_scan_job(
+        self,
+        *,
+        phase: str,
+        total: int,
+        percent: int,
+        message: str,
+        detail: str = "",
+        reject_if_maintenance: bool = False,
+    ) -> bool:
+        return self._try_acquire_scan_job_or_err(
+            phase=phase,
+            total=total,
+            percent=percent,
+            message=message,
+            detail=detail,
+            reject_if_maintenance=reject_if_maintenance,
+        ) is None
 
     def scan_installed_games(self) -> Dict[str, Any]:
         diag: List[str] = []
@@ -103,21 +144,26 @@ class LibraryScanApiMixin:
         scanners = list_store_scanners()
         total_steps = len(scanners) + 1
         first_label = scanners[0].store_id if scanners else "магазины"
-        if not self._try_acquire_scan_job(
+        busy_err = self._try_acquire_scan_job_or_err(
             phase="scanning",
             total=total_steps,
             percent=5,
             message=f"Сканирую {first_label}...",
             detail="Поиск установленных игр по зарегистрированным сканерам",
-        ):
-            return api_err("Сканирование или импорт уже выполняется.")
+        )
+        if busy_err is not None:
+            return busy_err
 
         def _worker() -> None:
             try:
                 counts_summary: List[str] = []
                 diag: List[str] = []
+                scanner_t0: Dict[str, float] = {}
+                t_scan_start = time.monotonic()
+                boot_log(f"[SCAN] Старт фонового сканирования ({len(scanners)} сканеров)")
 
                 def _on_start(idx: int, _tot: int, store_id: str) -> None:
+                    scanner_t0[store_id] = time.monotonic()
                     pct = max(8, min(85, int((idx - 1) / max(1, total_steps) * 85) + 8))
                     self._set_scan_progress(
                         active=True,
@@ -130,6 +176,8 @@ class LibraryScanApiMixin:
                     )
 
                 def _on_done(_idx: int, _tot: int, store_id: str, count: int) -> None:
+                    elapsed_ms = int((time.monotonic() - scanner_t0.get(store_id, t_scan_start)) * 1000)
+                    boot_log(f"[SCAN] {store_id}: найдено {count} ({elapsed_ms}ms)")
                     if count:
                         counts_summary.append(f"{store_id}: {count}")
 
@@ -139,7 +187,8 @@ class LibraryScanApiMixin:
                     on_scanner_done=_on_done,
                 )
                 for line in diag:
-                    boot_log(f"[SCAN] {line}")
+                    if ": ошибка (" in line:
+                        boot_log(f"[SCAN] {line}")
 
                 self._set_scan_progress(
                     active=True,
@@ -151,6 +200,8 @@ class LibraryScanApiMixin:
                     detail=f"Найдено игр: {len(scanned)}",
                 )
                 out = annotate_scanned_games(self._lib, scanned)
+                total_ms = int((time.monotonic() - t_scan_start) * 1000)
+                boot_log(f"[SCAN] Завершено: всего {len(out)} игр ({total_ms}ms)")
                 self._set_scan_progress(
                     active=False,
                     phase="scan_done",
@@ -180,17 +231,16 @@ class LibraryScanApiMixin:
         if not items:
             return api_ok(message="Ничего не выбрано.")
         total = len(items)
-        if not self._try_acquire_scan_job(
+        busy_err = self._try_acquire_scan_job_or_err(
             phase="importing",
             total=total,
             percent=2,
             message=f"Подготовка ({total} игр)...",
             detail="",
             reject_if_maintenance=True,
-        ):
-            if (maint_err := self._reject_if_maintenance()):
-                return maint_err
-            return api_err("Сканирование или импорт уже выполняется.")
+        )
+        if busy_err is not None:
+            return busy_err
 
         def _worker() -> None:
             try:

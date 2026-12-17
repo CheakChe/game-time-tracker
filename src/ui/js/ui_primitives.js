@@ -256,6 +256,8 @@ function hideBgJob() {
   if (box) box.classList.remove("show");
 }
 
+const _INNER_SCROLL_SELECTOR = ".timeline-table-wrap, .log-box, .heatmap-scroll, .sessions-feed-list, .multi-dd-list, .health-log-list, .u-ovy-auto, [data-preserve-scroll]";
+
 async function withPreservedScroll(fn) {
   const main = document.getElementById("mainContent");
   const sb = document.getElementById("sidebarList");
@@ -263,17 +265,22 @@ async function withPreservedScroll(fn) {
   const sbTop = sb ? sb.scrollTop : 0;
   const innerScrolls = [];
   if (main) {
-    main.querySelectorAll("div").forEach((el, idx) => {
-      if (el.scrollTop > 0) innerScrolls.push([idx, el.scrollTop]);
+    main.querySelectorAll(_INNER_SCROLL_SELECTOR).forEach((el, idx) => {
+      if (el.scrollTop > 0 || el.scrollLeft > 0) {
+        innerScrolls.push([idx, el.scrollTop, el.scrollLeft]);
+      }
     });
   }
   await fn();
   if (main) {
     main.scrollTop = mainTop;
     if (innerScrolls.length) {
-      const divs = main.querySelectorAll("div");
-      for (const [idx, top] of innerScrolls) {
-        if (divs[idx]) divs[idx].scrollTop = top;
+      const boxes = main.querySelectorAll(_INNER_SCROLL_SELECTOR);
+      for (const [idx, top, left] of innerScrolls) {
+        if (boxes[idx]) {
+          if (top > 0) boxes[idx].scrollTop = top;
+          if (left > 0) boxes[idx].scrollLeft = left;
+        }
       }
     }
   }
@@ -367,6 +374,7 @@ function buildGameContextMenuHtml(game) {
     <button type="button" class="dd-item" role="menuitem" data-action="game-open-folder" data-slug="${sl}">Открыть папку профиля</button>
     <button type="button" class="dd-item" role="menuitem" data-action="game-open-install" data-slug="${sl}">Открыть папку игры</button>
     <div class="dd-sep"></div>
+    <button type="button" class="dd-item" role="menuitem" data-action="game-merge-open" data-slug="${sl}">Объединить с другой игрой…</button>
     <button type="button" class="dd-item danger" role="menuitem" data-action="game-delete" data-slug="${sl}">Удалить игру</button>`;
 }
 

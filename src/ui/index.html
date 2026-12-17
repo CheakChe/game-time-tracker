@@ -828,6 +828,42 @@
     </div>
   </div>
 
+  <!-- Modal: Merge Game -->
+  <div id="mergeGameModal" class="modal-backdrop">
+    <div class="modal u-maxw-540px u-w-94vw" role="dialog" aria-modal="true" aria-labelledby="mergeGameModalTitle">
+      <div class="modal-head">
+        <span id="mergeGameModalTitle">Объединить с другой игрой</span>
+        <button type="button" class="btn u-h-28px u-p-0-10px" data-action="modal-close" data-modal="mergeGameModal" aria-label="Закрыть"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="modal-body u-d-flex u-flex-column u-gap-12px">
+        <div id="mergeSourceSummary" class="u-p-10px-12px u-bg-bg-input u-br-8px u-fs-12d5px"></div>
+        <div class="field">
+          <label for="mergeTargetSelect">Целевая игра (куда перенести историю)</label>
+          <select id="mergeTargetSelect"></select>
+        </div>
+        <div class="u-d-flex u-flex-column u-gap-8px">
+          <label class="check-row">
+            <input id="mergeIncludeAch" type="checkbox" />
+            <span>Перенести ачивки (объединить с каталогом целевой игры)</span>
+          </label>
+          <label class="check-row">
+            <input id="mergeAddStoreTime" type="checkbox" />
+            <span>Прибавить время из магазина к целевой игре</span>
+          </label>
+          <label class="check-row">
+            <input id="mergeCreateAnn" type="checkbox" />
+            <span id="mergeCreateAnnLabel">Пометить перенесённый период меткой</span>
+          </label>
+        </div>
+        <div class="u-fs-12px u-c-amber">После переноса сессий и меток карточка исходной игры будет удалена, чтобы время не учитывалось дважды.</div>
+      </div>
+      <div class="modal-foot u-justify-flex-end">
+        <button type="button" class="btn" data-action="modal-close" data-modal="mergeGameModal">Отмена</button>
+        <button type="button" id="mergeGameConfirmBtn" class="btn btn-danger" data-action="merge-game-confirm">Объединить</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: App Settings (Tray, Autostart, Portable Export/Import) -->
   <div id="appSettingsModal" class="modal-backdrop">
     <div class="modal u-maxw-540px" role="dialog" aria-modal="true" aria-labelledby="appSettingsModalTitle">

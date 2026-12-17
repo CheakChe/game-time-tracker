@@ -613,7 +613,6 @@ h3 {
 
 /* Оптимизация скролла и карточки-лоудеры (skeleton) */
 .main-content {
-  will-change: scroll-position;
   contain: layout style;
 }
 

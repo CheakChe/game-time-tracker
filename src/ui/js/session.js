@@ -28,21 +28,21 @@ function renderOverviewSubtab(container, g) {
   const pct = t.launched_sec > 0 ? Math.round((t.real_play_sec / t.launched_sec) * 100) : 0;
 
   container.innerHTML = `
-    <div class="overview-grid">
+    <div class="overview-grid" data-ov-slug="${esc(m.slug)}">
       <div class="card">
         <div class="card-title">Активность</div>
         <div class="activity-row">
           <div class="act-icon u-c-green"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></div>
           <div>
             <div class="act-label">Реальное игровое время</div>
-            <div class="act-sub">${fmtDur(t.real_play_sec)} (${pct}% от запущенного, без пауз/меню/AFK)</div>
+            <div class="act-sub" id="ovRealPlaySub">${fmtDur(t.real_play_sec)} (${pct}% от запущенного, без пауз/меню/AFK)</div>
           </div>
         </div>
         <div class="activity-row">
           <div class="act-icon u-c-accent"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></div>
           <div>
             <div class="act-label">Всего в игре (запущено)</div>
-            <div class="act-sub">${fmtDur(t.launched_sec)}</div>
+            <div class="act-sub" id="ovLaunchedSub">${fmtDur(t.launched_sec)}</div>
           </div>
         </div>
         <div class="activity-row u-justify-space-between">
@@ -50,7 +50,7 @@ function renderOverviewSubtab(container, g) {
             <div class="act-icon u-c-purple"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg></div>
             <div class="u-minw-0">
               <div class="act-label">Время в магазине (${esc(storeLabel(m.store))})</div>
-              <div class="act-sub">${((t.store_playtime_sec || m.store_playtime_sec) > 0) ? fmtDur(t.store_playtime_sec || m.store_playtime_sec) : "Не подтянуто — можно указать вручную"}</div>
+              <div class="act-sub" id="ovStoreTimeSub">${((t.store_playtime_sec || m.store_playtime_sec) > 0) ? fmtDur(t.store_playtime_sec || m.store_playtime_sec) : "Не подтянуто — можно указать вручную"}</div>
             </div>
           </div>
           <button class="btn u-h-28px u-p-0-10px u-fs-12px u-shrink-0" data-action="store-time-open">${((t.store_playtime_sec || m.store_playtime_sec) > 0) ? "Изменить" : "Указать"}</button>
@@ -59,7 +59,7 @@ function renderOverviewSubtab(container, g) {
           <div class="act-icon u-c-red"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="11" r="7"/><path d="M9 18v3h6v-3"/><circle cx="9.5" cy="10.5" r="1" fill="currentColor"/><circle cx="14.5" cy="10.5" r="1" fill="currentColor"/></svg></div>
           <div>
             <div class="act-label">Смерти</div>
-            <div class="act-sub">${t.deaths || 0}</div>
+            <div class="act-sub" id="ovDeathsSub">${t.deaths || 0}</div>
           </div>
         </div>
         <div class="activity-row">
@@ -107,9 +107,11 @@ function renderOverviewSubtab(container, g) {
 }
 
 function renderCurrentSessionView(container) {
-  const sessions = STATE.liveSessions || [];
-  const activeLabels = STATE.activeLabels || [];
-  const gameOpts = (STATE.games || []).map((g) => (
+  const hiddenSlugs = new Set((STATE.games || []).filter((g) => g.meta && g.meta.hidden).map((g) => g.meta.slug));
+  const sessions = (STATE.liveSessions || []).filter((s) => !hiddenSlugs.has(s.slug));
+  const activeLabels = (STATE.activeLabels || []).filter((a) => !hiddenSlugs.has(a.slug));
+  const visibleGames = (STATE.games || []).filter((g) => !(g.meta && g.meta.hidden));
+  const gameOpts = visibleGames.map((g) => (
     `<option value="${esc(g.meta.slug)}" ${g.meta.slug === STATE.selectedSlug ? "selected" : ""}>${esc(g.meta.title)}</option>`
   )).join("");
 
@@ -499,9 +501,33 @@ function registerSessionActions(reg) {
   });
 }
 
+
+function patchOverviewLiveTotals(container, g) {
+  if (!container || !g || !g.meta) return false;
+  const grid = container.querySelector(".overview-grid[data-ov-slug]");
+  if (!grid || grid.getAttribute("data-ov-slug") !== g.meta.slug) return false;
+  const m = g.meta;
+  const t = g.totals || { launched_sec: 0, real_play_sec: 0, deaths: 0 };
+  const pct = t.launched_sec > 0 ? Math.round((t.real_play_sec / t.launched_sec) * 100) : 0;
+  const realEl = container.querySelector("#ovRealPlaySub");
+  const launchEl = container.querySelector("#ovLaunchedSub");
+  const storeEl = container.querySelector("#ovStoreTimeSub");
+  const deathsEl = container.querySelector("#ovDeathsSub");
+  if (!realEl || !launchEl || !deathsEl) return false;
+  realEl.textContent = `${fmtDur(t.real_play_sec)} (${pct}% от запущенного, без пауз/меню/AFK)`;
+  launchEl.textContent = fmtDur(t.launched_sec);
+  if (storeEl) {
+    const sp = t.store_playtime_sec || m.store_playtime_sec || 0;
+    storeEl.textContent = sp > 0 ? fmtDur(sp) : "Не подтянуто — можно указать вручную";
+  }
+  deathsEl.textContent = String(t.deaths || 0);
+  return true;
+}
+
 export {
   registerSessionActions,
   renderCurrentSessionView,
+  patchOverviewLiveTotals,
   renderOverviewSubtab,
   syncPlayStopButton,
 };
