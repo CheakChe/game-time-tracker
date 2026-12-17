@@ -21,6 +21,7 @@
 Нет модуля Quartz — idle_seconds() возвращает 0.0 и сессию сам не пишет.
 Сбой вызова уже импортированного Quartz пишется в лог один раз и считается
 бесконечным простоем: передний план без живого геймпада — AFK, не GAMEPLAY.
+Нечисловой простой в describe_presence тоже не становится нулём: метка idle.
 """
 
 from __future__ import annotations
@@ -163,6 +164,7 @@ def describe_presence(
     front_markers — jar/dll переднего java/dotnet, не маркеры всех процессов в системе.
     Путь от папки установки важнее общего basename: чужой `client.jar` передний план не даёт.
     Имя java, javaw или dotnet в списке профиля само по себе передний план не даёт.
+    Сюда приходит уже посчитанный простой. Нечисло даёт метку idle.
     """
     names = {str(name).strip().lower() for name in process_names if str(name).strip()}
     running = {str(name).strip().lower() for name in running_procs}
@@ -179,7 +181,7 @@ def describe_presence(
     try:
         idle = float(idle_sec)
     except (TypeError, ValueError):
-        idle = 0.0
+        return "idle"
     if idle > limit:
         return "idle"
     return "front"
@@ -547,12 +549,21 @@ def _device_controls(api: Tuple[object, object, int, object], device: int) -> Li
             if logical_max <= logical_min:
                 continue
             out = ctypes.c_void_p()
-            if iokit.IOHIDDeviceGetValue(device, element, ctypes.byref(out)) != 0 or not out.value:
+            status = iokit.IOHIDDeviceGetValue(device, element, ctypes.byref(out))
+            # GetValue отдаёт значение вызывающему: после чтения числа его отпускает CFRelease.
+            value_ref = out.value
+            if not value_ref:
                 continue
+            try:
+                if status != 0:
+                    continue
+                reading = int(iokit.IOHIDValueGetIntegerValue(value_ref))
+            finally:
+                cf.CFRelease(value_ref)
             found.append((
                 int(iokit.IOHIDElementGetUsagePage(element)),
                 int(iokit.IOHIDElementGetUsage(element)),
-                int(iokit.IOHIDValueGetIntegerValue(out.value)),
+                reading,
                 logical_min,
                 logical_max,
             ))

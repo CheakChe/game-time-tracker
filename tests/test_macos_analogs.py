@@ -39,6 +39,9 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(describe_presence(names, running, 30, "Horizon-Launcher", 40), "idle")
         self.assertEqual(describe_presence(names, running, 30, "Finder", 0), "")
         self.assertEqual(describe_presence(names, set(), 30, "horizon-launcher", 0), "")
+        for bad in (None, "нет", object()):
+            with self.subTest(bad=type(bad).__name__):
+                self.assertEqual(describe_presence(names, running, 30, "horizon-launcher", bad), "idle")
         self.assertTrue(_is_real_state("FOCUSED", "horizon-launcher", {}, {}, {}))
         self.assertTrue(_is_real_state("GAMEPLAY", "horizon-launcher", {}, {}, {}))
 
@@ -150,6 +153,45 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(pressed[0], 1)
         self.assertTrue(is_gamepad_active_sample(*pressed, 7849, 30))
         self.assertEqual(_xinput_sample_from_controls(((1, 0x39, 0, 0, 8),))[0], 1)
+
+    def test_hid_device_value_is_released_after_read(self) -> None:
+        """IOHIDDeviceGetValue отдаёт значение вызывающему, и его отпускает CFRelease."""
+        import ctypes
+
+        import tracker.macos_probe as presence
+
+        elements = 50
+        element = 11
+        value_ref = 77
+        iokit = mock.Mock()
+        cf = mock.Mock()
+        cf.CFArrayGetCount.return_value = 1
+        cf.CFArrayGetValueAtIndex.return_value = element
+        iokit.IOHIDElementGetType.return_value = 1
+        iokit.IOHIDElementGetLogicalMin.return_value = 0
+        iokit.IOHIDElementGetLogicalMax.return_value = 1
+        iokit.IOHIDElementGetUsagePage.return_value = 9
+        iokit.IOHIDElementGetUsage.return_value = 1
+        iokit.IOHIDValueGetIntegerValue.return_value = 1
+        iokit.IOHIDDeviceCopyMatchingElements.return_value = elements
+
+        def _get_value(_device, _element, out_ptr):
+            out_ptr._obj.value = value_ref
+            return 0
+
+        iokit.IOHIDDeviceGetValue.side_effect = _get_value
+        released: list[int] = []
+        cf.CFRelease.side_effect = released.append
+        api = (iokit, cf, 1, ctypes)
+        controls = presence._device_controls(api, 3)
+        self.assertEqual(controls, [(9, 1, 1, 0, 1)])
+        self.assertEqual(released, [value_ref, elements])
+        iokit.IOHIDValueGetIntegerValue.assert_called_once_with(value_ref)
+
+        released.clear()
+        iokit.IOHIDDeviceGetValue.side_effect = lambda *_args: -1
+        self.assertEqual(presence._device_controls(api, 3), [])
+        self.assertEqual(released, [elements])
 
     def test_hid_manager_schedules_run_loop_before_devices_are_copied(self) -> None:
         """Без ScheduleWithRunLoop и прокрутки цикла CopyDevices пуст, и геймпад не входит в простой."""
