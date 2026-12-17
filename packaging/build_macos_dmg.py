@@ -86,13 +86,22 @@ def build_icns(png_path: Path, icns_path: Path) -> Path:
 
 
 def _codesign_adhoc(app_path: Path) -> None:
-    """Ad-hoc подпись, чтобы бандл был цельным. Это не нотаризация Apple."""
-    subprocess.run(
+    """Ad-hoc подпись, чтобы бандл был цельным. Это не нотаризация Apple.
+
+    Ненулевой код останавливает сборку: иначе DMG уезжает с неподписанным .app.
+    """
+    proc = subprocess.run(
         ["codesign", "--force", "--deep", "--sign", "-", str(app_path)],
         check=False,
         capture_output=True,
         text=True,
     )
+    if proc.returncode == 0:
+        return
+    detail = (proc.stderr or proc.stdout or "").strip()
+    if detail:
+        print(detail, file=sys.stderr)
+    raise RuntimeError(f"Ad-hoc подпись не удалась (код {proc.returncode}): {app_path}")
 
 
 def create_dmg(app_path: Path, dmg_path: Path) -> Path:

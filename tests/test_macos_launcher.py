@@ -2009,13 +2009,8 @@ class ClipboardCopyTests(unittest.TestCase):
 
 
 class MacosFrozenRuntimeTests(unittest.TestCase):
-    def test_dmg_script_uses_platform_gate_and_stops_off_macos(self) -> None:
-        """Сборка DMG читает IS_MACOS и не стартует PyInstaller на другой ОС."""
-        import contextlib
+    def _load_dmg_script(self):
         import importlib.util
-        import io
-
-        from tracker.platform_gate import IS_MACOS
 
         path = BASE_DIR / "packaging" / "build_macos_dmg.py"
         spec = importlib.util.spec_from_file_location("gtt_build_macos_dmg", path)
@@ -2023,11 +2018,65 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        return module
+
+    def test_dmg_script_uses_platform_gate_and_stops_off_macos(self) -> None:
+        """Сборка DMG читает IS_MACOS и не стартует PyInstaller на другой ОС."""
+        import contextlib
+        import io
+
+        from tracker.platform_gate import IS_MACOS
+
+        module = self._load_dmg_script()
         self.assertEqual(module._host_is_macos(), IS_MACOS)
         with mock.patch.object(module, "_host_is_macos", return_value=False), contextlib.redirect_stderr(
             io.StringIO()
         ):
             self.assertEqual(module.main([]), 2)
+
+    def test_codesign_adhoc_prints_stderr_and_stops_the_build(self) -> None:
+        """Сбой codesign не должен молча оставить неподписанный .app в DMG."""
+        import contextlib
+        import io
+        import subprocess
+
+        module = self._load_dmg_script()
+        app = Path("/tmp/GameTimeTracker.app")
+        stderr = io.StringIO()
+
+        def _fail(cmd, **_kwargs):
+            self.assertEqual(cmd[:5], ["codesign", "--force", "--deep", "--sign", "-"])
+            self.assertEqual(cmd[-1], str(app))
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="codesign: bundle format unrecognized\n"
+            )
+
+        with mock.patch.object(module.subprocess, "run", side_effect=_fail), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(RuntimeError) as ctx:
+                module._codesign_adhoc(app)
+        self.assertIn("codesign: bundle format unrecognized", stderr.getvalue())
+        self.assertIn("код 1", str(ctx.exception))
+        self.assertIn(str(app), str(ctx.exception))
+
+        def _ok(cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        quiet = io.StringIO()
+        with mock.patch.object(module.subprocess, "run", side_effect=_ok), contextlib.redirect_stderr(quiet):
+            module._codesign_adhoc(app)
+        self.assertEqual(quiet.getvalue(), "")
+
+        def _stdout_only(cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 1, stdout="codesign: internal error\n", stderr="")
+
+        stdout_err = io.StringIO()
+        with (
+            mock.patch.object(module.subprocess, "run", side_effect=_stdout_only),
+            contextlib.redirect_stderr(stdout_err),
+        ):
+            with self.assertRaises(RuntimeError):
+                module._codesign_adhoc(app)
+        self.assertIn("codesign: internal error", stdout_err.getvalue())
 
     def test_pyproject_declares_security_and_quartz_for_darwin(self) -> None:
         """Окно, связка ключей и простой не должны зависеть от транзитивных зависимостей pywebview."""
