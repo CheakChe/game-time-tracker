@@ -552,6 +552,7 @@ class MacosLockTests(unittest.TestCase):
             mock.patch("launcher.main.load_app_settings", return_value={}),
             mock.patch("launcher.main.is_win32_window_maximized", return_value=None),
             mock.patch("launcher.main.is_macos_window_maximized", probe),
+            mock.patch("launcher.main.refit_macos_content_window", return_value=False),
         ):
             _attach_window_events(
                 window=geometry,
@@ -577,6 +578,8 @@ class MacosLockTests(unittest.TestCase):
             self.assertEqual(saved["width"], 1280)
             self.assertEqual(saved["height"], 800)
             self.assertEqual((saved["x"], saved["y"]), (40, 60))
+            geometry.events.moved.fire(41.4, 62.6)
+            self.assertEqual((saved["x"], saved["y"]), (41, 63))
 
             probe.return_value = None
             saved["maximized"] = True
@@ -584,7 +587,7 @@ class MacosLockTests(unittest.TestCase):
             geometry.events.moved.fire(1, 2)
             self.assertTrue(saved["maximized"])
             self.assertEqual(saved["width"], 1280)
-            self.assertEqual((saved["x"], saved["y"]), (40, 60))
+            self.assertEqual((saved["x"], saved["y"]), (41, 63))
 
             probe.return_value = False
             saved["maximized"] = True
@@ -610,6 +613,281 @@ class MacosLockTests(unittest.TestCase):
             self.assertTrue(written["maximized"])
             self.assertEqual(written["width"], 1440)
             self.assertEqual(written["height"], 900)
+
+    def test_macos_move_off_main_thread_defers_appkit_and_refit_drops_stale_origin(self) -> None:
+        """Смена режима экрана шлёт moved с фонового потока: AppKit только через callAfter.
+
+        Пока окно возвращают в экран, промежуточные координаты в конфиг не пишутся.
+        """
+        import types
+
+        from launcher.main import _attach_window_events
+
+        class _Handlers:
+            def __init__(self) -> None:
+                self._fns: list = []
+
+            def __iadd__(self, fn):
+                self._fns.append(fn)
+                return self
+
+            def fire(self, *args) -> None:
+                for fn in list(self._fns):
+                    fn(*args)
+
+        class _Events:
+            def __init__(self) -> None:
+                self.shown = _Handlers()
+                self.resized = _Handlers()
+                self.moved = _Handlers()
+                self.maximized = _Handlers()
+                self.restored = _Handlers()
+                self.closing = _Handlers()
+
+        def _geometry():
+            return types.SimpleNamespace(events=_Events(), fullscreen=False, width=1800, height=1125)
+
+        saved = {"maximized": False, "fullscreen": False, "width": 1800, "height": 1125, "x": 10, "y": 20}
+        deferred: list = []
+        helper = types.ModuleType("PyObjCTools")
+        helper.AppHelper = types.SimpleNamespace(callAfter=deferred.append)
+        probe = mock.Mock(return_value=False)
+
+        def _listen(window, state):
+            _attach_window_events(
+                window=window,
+                win_title="Game Time Tracker",
+                win_state=state,
+                tray=None,
+                force_quit_event=threading.Event(),
+                cleanup_once=lambda: None,
+                need_manual_hide=False,
+                need_manual_maximize=False,
+            )
+
+        geometry = _geometry()
+        with (
+            mock.patch("launcher.main.IS_MACOS", True),
+            mock.patch("launcher.main.IS_WINDOWS", False),
+            mock.patch("launcher.main.is_win32_window_maximized", return_value=None),
+            mock.patch("launcher.main.is_macos_window_maximized", probe),
+            mock.patch("launcher.main.refit_macos_content_window", return_value=False),
+            mock.patch("launcher.macos_window.on_appkit_main_thread", return_value=False),
+            mock.patch.dict(sys.modules, {"PyObjCTools": helper}),
+        ):
+            _listen(geometry, saved)
+            geometry.events.moved.fire(49, 77)
+            self.assertEqual(len(deferred), 1)
+            self.assertFalse(probe.called)
+            self.assertEqual((saved["x"], saved["y"]), (10, 20))
+            deferred.pop()()
+            probe.assert_called_once()
+            self.assertEqual((saved["x"], saved["y"]), (49, 77))
+
+        saved = {"maximized": False, "fullscreen": False, "width": 1800, "height": 1125, "x": 10, "y": 20}
+        geometry = _geometry()
+        with (
+            mock.patch("launcher.main.IS_MACOS", True),
+            mock.patch("launcher.main.IS_WINDOWS", False),
+            mock.patch("launcher.main.is_win32_window_maximized", return_value=None),
+            mock.patch("launcher.main.is_macos_window_maximized", probe),
+            mock.patch("launcher.main.refit_macos_content_window", return_value=True) as refit,
+            mock.patch("launcher.macos_window.on_appkit_main_thread", return_value=False),
+            mock.patch.dict(sys.modules, {"PyObjCTools": helper}),
+        ):
+            _listen(geometry, saved)
+            geometry.events.moved.fire(49.2, 77.4)
+            self.assertEqual(len(deferred), 1)
+            probe.reset_mock()
+            deferred.pop()()
+            refit.assert_called_once()
+            self.assertEqual((saved["x"], saved["y"]), (10, 20))
+
+    def test_macos_probe_ignores_menu_bar_and_skips_appkit_off_main_thread(self) -> None:
+        """Полоса меню и кадр 500×500 не читаются. Чужой поток до AppKit не доходит."""
+        import types
+
+        from launcher.macos_window import probe_macos_window_maximized
+
+        class _Point:
+            def __init__(self, x: float, y: float) -> None:
+                self.x = x
+                self.y = y
+
+        class _Size:
+            def __init__(self, width: float, height: float) -> None:
+                self.width = width
+                self.height = height
+
+        class _Rect:
+            def __init__(self, x: float, y: float, width: float, height: float) -> None:
+                self.origin = _Point(x, y)
+                self.size = _Size(width, height)
+
+        class _Screen:
+            def frame(self) -> _Rect:
+                return _Rect(0, 0, 1800, 1169)
+
+            def visibleFrame(self) -> _Rect:
+                return _Rect(0, 70, 1800, 1060)
+
+        class _Aux:
+            def __init__(self, width: float, height: float) -> None:
+                self._frame = _Rect(0, 0, width, height)
+
+            def title(self) -> str:
+                return ""
+
+            def frame(self) -> _Rect:
+                return self._frame
+
+            def isZoomed(self) -> bool:
+                raise AssertionError("вспомогательное окно")
+
+            def styleMask(self) -> int:
+                raise AssertionError("вспомогательное окно")
+
+            def screen(self) -> _Screen:
+                raise AssertionError("вспомогательное окно")
+
+        class _Content:
+            def title(self) -> str:
+                return "Game Time Tracker"
+
+            def isZoomed(self) -> bool:
+                return False
+
+            def styleMask(self) -> int:
+                return 0
+
+            def frame(self) -> _Rect:
+                return _Rect(40, 80, 1280, 800)
+
+            def screen(self) -> _Screen:
+                return _Screen()
+
+        def _appkit(windows: list) -> types.ModuleType:
+            appkit = types.ModuleType("AppKit")
+            appkit.NSWindowStyleMaskFullScreen = 1 << 14
+            appkit.NSApp = lambda: types.SimpleNamespace(windows=lambda: windows)
+            return appkit
+
+        content = _Content()
+        menu = _Aux(1920, 24)
+        ghost = _Aux(500, 500)
+        logs: list[str] = []
+        with mock.patch.dict(sys.modules, {"AppKit": _appkit([menu, ghost, content])}):
+            self.assertIs(probe_macos_window_maximized(logs.append), False)
+        with mock.patch.dict(sys.modules, {"AppKit": _appkit([menu, ghost])}):
+            self.assertIsNone(probe_macos_window_maximized(logs.append))
+        self.assertEqual(logs, [])
+
+        import launcher.macos_window as window_mod
+
+        window_mod._probe_off_main_logged = False
+        with mock.patch("launcher.macos_window.on_appkit_main_thread", return_value=False):
+            self.assertIsNone(probe_macos_window_maximized(logs.append))
+            self.assertIsNone(probe_macos_window_maximized(logs.append))
+        self.assertEqual(logs, ["Кадр окна не читается вне главного потока AppKit"])
+
+    def test_macos_refit_pulls_content_window_back_and_leaves_menu_bar(self) -> None:
+        """Окно, вынесенное чужим fullscreen за край экрана, возвращается. Полоса меню остаётся."""
+        import types
+
+        from launcher.macos_window import refit_macos_content_window
+
+        class _Point:
+            def __init__(self, x: float, y: float) -> None:
+                self.x = x
+                self.y = y
+
+        class _Size:
+            def __init__(self, width: float, height: float) -> None:
+                self.width = width
+                self.height = height
+
+        class _Rect:
+            def __init__(self, x: float, y: float, width: float, height: float) -> None:
+                self.origin = _Point(x, y)
+                self.size = _Size(width, height)
+
+        class _Screen:
+            def frame(self) -> _Rect:
+                return _Rect(0, 0, 1800, 1169)
+
+            def visibleFrame(self) -> _Rect:
+                return _Rect(0, 70, 1800, 1060)
+
+        class _Content:
+            def __init__(self, frame: _Rect, *, zoomed: bool = False) -> None:
+                self._frame = frame
+                self._zoomed = zoomed
+                self.moved: list = []
+
+            def title(self) -> str:
+                return "Game Time Tracker"
+
+            def isZoomed(self) -> bool:
+                return self._zoomed
+
+            def styleMask(self) -> int:
+                return 0
+
+            def frame(self) -> _Rect:
+                return self._frame
+
+            def screen(self) -> _Screen:
+                return _Screen()
+
+            def setFrame_display_(self, rect: tuple, display: bool) -> None:
+                self.moved.append((rect, display))
+
+        class _Menu:
+            def title(self) -> str:
+                return ""
+
+            def frame(self) -> _Rect:
+                return _Rect(0, 1145, 1920, 24)
+
+            def isZoomed(self) -> bool:
+                raise AssertionError("полоса меню")
+
+            def setFrame_display_(self, rect: tuple, display: bool) -> None:
+                raise AssertionError("полоса меню")
+
+        buttons = {"down": 0}
+        content = _Content(_Rect(49, -33, 1800, 1125))
+        menu = _Menu()
+
+        def _appkit() -> types.ModuleType:
+            appkit = types.ModuleType("AppKit")
+            appkit.NSWindowStyleMaskFullScreen = 1 << 14
+            appkit.NSMakeRect = lambda x, y, w, h: (x, y, w, h)
+            appkit.NSEvent = types.SimpleNamespace(pressedMouseButtons=lambda: buttons["down"])
+            appkit.NSApp = lambda: types.SimpleNamespace(windows=lambda: [menu, content])
+            return appkit
+
+        logs: list[str] = []
+        with (
+            mock.patch("launcher.macos_window.on_appkit_main_thread", return_value=True),
+            mock.patch.dict(sys.modules, {"AppKit": _appkit()}),
+        ):
+            self.assertTrue(refit_macos_content_window(logs.append))
+            self.assertEqual(content.moved, [((0.0, 0.0, 1800, 1125), True)])
+            self.assertEqual(logs, ["Окно возвращено в экран после смены режима"])
+            content.moved.clear()
+            logs.clear()
+            buttons["down"] = 1
+            self.assertFalse(refit_macos_content_window(logs.append))
+            self.assertEqual(content.moved, [])
+            buttons["down"] = 0
+            content._frame = _Rect(40, 80, 1280, 800)
+            self.assertFalse(refit_macos_content_window(logs.append))
+            content._zoomed = True
+            content._frame = _Rect(49, -33, 1800, 1125)
+            self.assertFalse(refit_macos_content_window(logs.append))
+        with mock.patch("launcher.macos_window.on_appkit_main_thread", return_value=False):
+            self.assertFalse(refit_macos_content_window(logs.append))
 
 
 class MacosLoginAndMenuTests(unittest.TestCase):

@@ -21,6 +21,7 @@ from launcher.api import LauncherApi
 from launcher.autostart import AUTOSTART_CLI_FLAG
 from launcher.config import load_app_settings, load_window_state, save_window_state
 from launcher.http_server import start_local_asset_server
+from launcher.macos_window import refit_macos_content_window, run_on_appkit_main_thread
 from launcher.runtime import (
     APP_DIR,
     APP_ICON_ICO_PATH,
@@ -301,6 +302,16 @@ def _create_status_controller(
     return None
 
 
+def _window_coord(value: object) -> Optional[int]:
+    """Целая координата окна. Cocoa присылает float; bool и мусор не записываются."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = int(round(float(value)))
+    if number <= -10000 or number >= 10000:
+        return None
+    return number
+
+
 def _attach_window_events(
     *,
     window: Any,
@@ -336,6 +347,19 @@ def _attach_window_events(
                 window.maximize()
             except Exception as exc:
                 boot_log(f"window.maximize() failed: {exc}")
+            return
+        if IS_MACOS:
+            _run_geometry(_refit_plain_window)
+
+    def _run_geometry(action: Callable[[], None]) -> None:
+        """На macOS кадр читается только с главного потока AppKit.
+
+        pywebview вызывает moved, resized и restored с фонового потока.
+        """
+        if not IS_MACOS:
+            action()
+            return
+        run_on_appkit_main_thread(action, boot_log)
 
     def _observed_maximized() -> Optional[bool]:
         """IsZoomed на Windows. На macOS — zoom, fullscreen или кадр setFrame с (0, 0).
@@ -347,25 +371,46 @@ def _attach_window_events(
             return is_macos_window_maximized()
         return observed
 
-    def _on_resized(w: int, h: int) -> None:
+    def _refit_plain_window() -> None:
+        if win_state.get("maximized") or bool(getattr(window, "fullscreen", False)):
+            return
+        refit_macos_content_window(boot_log)
+
+    def _apply_resized(w: object, h: object) -> None:
         is_max = _observed_maximized()
         if is_max is not None:
             win_state["maximized"] = is_max
         win_state["fullscreen"] = bool(getattr(window, "fullscreen", False))
-        if not win_state["maximized"] and not win_state["fullscreen"]:
-            if w and w >= 1024:
-                win_state["width"] = int(w)
-            if h and h >= 680:
-                win_state["height"] = int(h)
+        if win_state["maximized"] or win_state["fullscreen"]:
+            return
+        if IS_MACOS and refit_macos_content_window(boot_log):
+            return
+        width = _window_coord(w)
+        height = _window_coord(h)
+        if width is not None and width >= 1024:
+            win_state["width"] = width
+        if height is not None and height >= 680:
+            win_state["height"] = height
 
-    def _on_moved(x: int, y: int) -> None:
+    def _apply_moved(x: object, y: object) -> None:
         is_max = _observed_maximized()
         if is_max is not None:
             win_state["maximized"] = is_max
-        if not win_state["maximized"] and not bool(getattr(window, "fullscreen", False)):
-            if isinstance(x, int) and isinstance(y, int) and x > -10000 and y > -10000:
-                win_state["x"] = x
-                win_state["y"] = y
+        if win_state["maximized"] or bool(getattr(window, "fullscreen", False)):
+            return
+        if IS_MACOS and refit_macos_content_window(boot_log):
+            return
+        origin_x = _window_coord(x)
+        origin_y = _window_coord(y)
+        if origin_x is not None and origin_y is not None:
+            win_state["x"] = origin_x
+            win_state["y"] = origin_y
+
+    def _on_resized(w: int, h: int) -> None:
+        _run_geometry(lambda: _apply_resized(w, h))
+
+    def _on_moved(x: int, y: int) -> None:
+        _run_geometry(lambda: _apply_moved(x, y))
 
     # Cocoa шлёт restored и на deminiaturize_, и на выход из полноэкранного режима.
     # Сброс maximized — только когда окно уже вышло из полноэкранного режима или zoom.
@@ -379,7 +424,7 @@ def _attach_window_events(
         if IS_MACOS:
             left_fullscreen = True
 
-    def _on_restored() -> None:
+    def _apply_restored() -> None:
         nonlocal left_fullscreen
         if IS_MACOS:
             if not left_fullscreen:
@@ -389,6 +434,9 @@ def _attach_window_events(
                 return
             left_fullscreen = False
         win_state["maximized"] = False
+
+    def _on_restored() -> None:
+        _run_geometry(_apply_restored)
 
     def _on_closing() -> bool:
         boot_log("Window closing event fired")

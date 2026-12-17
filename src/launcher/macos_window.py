@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Callable, Optional
 
 __all__ = [
@@ -13,13 +14,23 @@ __all__ = [
     "on_appkit_main_thread",
     "post_show_window_notification",
     "probe_macos_window_maximized",
+    "refit_macos_content_window",
     "raise_own_macos_windows",
+    "run_on_appkit_main_thread",
     "set_pyobjc_import_alert",
 ]
 
 # pywebview 6.2.1 maximize() ставит setFrame с (0, 0); AppKit иногда сдвигает кадр на 1 пункт.
 _MACOS_FRAME_SLACK = 2.0
+_LAUNCHER_WINDOW_TITLE = "Game Time Tracker"
+# Полоса меню на этом экране 24 или 43 пункта, иконка строки меню — около 34×24.
+_MENU_BAR_MAX_HEIGHT = 48.0
+_MENU_BAR_MIN_WIDTH = 800.0
+_STATUS_ITEM_MAX = 80.0
+# Кадр 500×500 остаётся после смены режима экрана и окном лаунчера не является.
+_AUXILIARY_WINDOW_MAX = 500.0
 _Log = Callable[[str], None]
+_probe_off_main_logged = False
 
 
 _pyobjc_import_alert: Callable[[str, BaseException], None] | None = None
@@ -134,6 +145,111 @@ def _macos_frame_is_launcher_maximized(window: Any) -> Optional[bool]:
     return False
 
 
+def _window_title(window: Any) -> Optional[str]:
+    """Заголовок окна. None — метода нет (так устроены тестовые двойники)."""
+    title_fn = getattr(window, "title", None)
+    if not callable(title_fn):
+        return None
+    try:
+        return str(title_fn() or "")
+    except (OSError, AttributeError, TypeError, ValueError):
+        return ""
+
+
+def _safe_window_frame(window: Any) -> Optional[tuple[float, float, float, float]]:
+    frame_fn = getattr(window, "frame", None)
+    if not callable(frame_fn):
+        return None
+    try:
+        return _cocoa_rect_parts(frame_fn())
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _is_auxiliary_frame(frame: tuple[float, float, float, float]) -> bool:
+    """Полоса меню, иконка строки меню, нулевой кадр и остаток 500×500 после смены режима."""
+    _, _, width, height = frame
+    if width < 1 or height < 1:
+        return True
+    if height <= _MENU_BAR_MAX_HEIGHT and width >= _MENU_BAR_MIN_WIDTH:
+        return True
+    if width <= _STATUS_ITEM_MAX and height <= _MENU_BAR_MAX_HEIGHT:
+        return True
+    return width <= _AUXILIARY_WINDOW_MAX and height <= _AUXILIARY_WINDOW_MAX
+
+
+def _is_launcher_content_window(window: Any) -> bool:
+    """Окно лаунчера. Полосу меню и иконку строки меню кадр maximized не читает.
+
+    Чтение `visibleFrame` у этих окон в момент смены режима экрана сдвигает иконку.
+    Окно без `title` и без `frame` остаётся окном лаунчера: так устроены тесты.
+    """
+    title = _window_title(window)
+    frame = _safe_window_frame(window)
+    if title == _LAUNCHER_WINDOW_TITLE:
+        return frame is None or not _is_auxiliary_frame(frame)
+    if title:
+        return False
+    if frame is None:
+        return title is None
+    return not _is_auxiliary_frame(frame)
+
+
+def _log_probe_off_main(log: _Log) -> None:
+    global _probe_off_main_logged
+    if _probe_off_main_logged:
+        return
+    _probe_off_main_logged = True
+    log("Кадр окна не читается вне главного потока AppKit")
+
+
+def _fitted_frame(
+    frame: tuple[float, float, float, float],
+    screen: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Ближайший кадр того же размера внутри экрана. Больше экрана — ужимается до него."""
+    fx, fy, fw, fh = frame
+    sx, sy, sw, sh = screen
+    width = sw if sw > 1 and fw > sw else fw
+    height = sh if sh > 1 and fh > sh else fh
+    if width >= sw:
+        origin_x = sx
+    else:
+        origin_x = min(max(fx, sx), sx + sw - width)
+    if height >= sh:
+        origin_y = sy
+    else:
+        origin_y = min(max(fy, sy), sy + sh - height)
+    return (origin_x, origin_y, width, height)
+
+
+def _window_is_launcher_maximized(window: Any, fullscreen_mask: int) -> Optional[bool]:
+    """True — zoom, fullscreen или кадр maximize(). False — обычный кадр. None — не прочитан.
+
+    Успешный styleMask без fullscreen — уже ответ False, даже если кадр не прочитался.
+    Так пустой экран у тестового окна не превращается в «AppKit не ответил».
+    """
+    saw_style = False
+    try:
+        if bool(window.isZoomed()):
+            return True
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass
+    try:
+        mask = int(window.styleMask())
+        saw_style = True
+        if mask & fullscreen_mask:
+            return True
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass
+    frame_state = _macos_frame_is_launcher_maximized(window)
+    if frame_state is True:
+        return True
+    if frame_state is False or saw_style:
+        return False
+    return None
+
+
 def probe_macos_window_maximized(log: _Log) -> Optional[bool]:
     """True, если окно этого процесса развёрнуто так же, как его включает лаунчер.
 
@@ -141,14 +257,29 @@ def probe_macos_window_maximized(log: _Log) -> Optional[bool]:
     `maximize()` pywebview 6.2.1: `setFrame` на весь экран с `(0, 0)`.
     Событие при этом `resized`, не `maximized`.
 
-    None — AppKit не ответил. Вызывающий тогда не затирает сохранённый maximized.
+    None — AppKit не ответил или вызов пришёл не с главного потока.
+    Вызывающий тогда не затирает сохранённый maximized.
+    pywebview шлёт `moved` и `resized` с фонового потока: `visibleFrame` оттуда
+    бросает NSInternalInconsistencyException и сдвигает иконку строки меню.
     """
+    if not on_appkit_main_thread(fallback=True):
+        _log_probe_off_main(log)
+        return None
     try:
         import AppKit
     except ImportError as exc:
         log(f"AppKit недоступен, состояние окна не прочитано: {exc}")
         return None
-    ns_app = AppKit.NSApp
+    try:
+        return _probe_maximized_on_main(AppKit, log)
+    except Exception as exc:
+        # objc.error (NSInternalInconsistencyException) не наследник OSError.
+        log(f"Не удалось прочитать кадр окна: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _probe_maximized_on_main(appkit: Any, log: _Log) -> Optional[bool]:
+    ns_app = appkit.NSApp
     app = ns_app() if callable(ns_app) else ns_app
     if app is None:
         return None
@@ -157,29 +288,97 @@ def probe_macos_window_maximized(log: _Log) -> Optional[bool]:
     except (OSError, AttributeError, TypeError) as exc:
         log(f"Не удалось прочитать окна для maximized: {type(exc).__name__}")
         return None
-    fullscreen_mask = int(getattr(AppKit, "NSWindowStyleMaskFullScreen", 1 << 14) or (1 << 14))
+    fullscreen_mask = int(getattr(appkit, "NSWindowStyleMaskFullScreen", 1 << 14) or (1 << 14))
     saw_window = False
     for window in windows:
-        try:
-            zoomed = bool(window.isZoomed())
-        except (OSError, AttributeError, TypeError, ValueError):
-            zoomed = False
-        if zoomed:
+        if not _is_launcher_content_window(window):
+            continue
+        state = _window_is_launcher_maximized(window, fullscreen_mask)
+        if state is True:
             return True
-        try:
-            mask = int(window.styleMask())
-        except (OSError, AttributeError, TypeError, ValueError):
-            mask = None
-        if mask is not None:
-            saw_window = True
-            if mask & fullscreen_mask:
-                return True
-        frame_max = _macos_frame_is_launcher_maximized(window)
-        if frame_max is True:
-            return True
-        if frame_max is False:
+        if state is False:
             saw_window = True
     return False if saw_window else None
+
+
+def run_on_appkit_main_thread(action: Callable[[], None], log: _Log) -> None:
+    """Выполняет действие на главном потоке AppKit. Уже на нём — сразу.
+
+    pywebview вызывает обработчики `moved` и `resized` с нового потока.
+    С того потока AppKit не трогаем: `callAfter` переносит чтение кадра.
+    Foundation недоступен — действие выполняется сразу, тесты остаются синхронными.
+    """
+    if on_appkit_main_thread(fallback=True):
+        action()
+        return
+    try:
+        from PyObjCTools import AppHelper
+
+        AppHelper.callAfter(action)
+    except (ImportError, OSError, AttributeError, TypeError) as exc:
+        log(f"Кадр окна не передан на главный поток: {type(exc).__name__}")
+
+
+def refit_macos_content_window(log: _Log) -> bool:
+    """Возвращает окно лаунчера внутрь экрана, если смена режима вынесла его наружу.
+
+    Кнопка мыши зажата — пользователь тащит окно, кадр не трогаем.
+    Развёрнутое окно и кадр, который уже внутри экрана, не двигаются.
+    Вне главного потока ничего не делает. True — кадр изменён, позицию ещё не писать:
+    следующий `moved` придёт уже с новым началом координат.
+    """
+    if not on_appkit_main_thread(fallback=False):
+        return False
+    try:
+        import AppKit
+    except ImportError:
+        return False
+    try:
+        if int(AppKit.NSEvent.pressedMouseButtons() or 0) != 0:
+            return False
+        ns_app = AppKit.NSApp
+        app = ns_app() if callable(ns_app) else ns_app
+        if app is None:
+            return False
+        windows = list(app.windows() or [])
+        fullscreen_mask = int(getattr(AppKit, "NSWindowStyleMaskFullScreen", 1 << 14) or (1 << 14))
+    except (OSError, AttributeError, TypeError, ValueError):
+        return False
+    moved = False
+    for window in windows:
+        if _refit_one_content_window(window, fullscreen_mask, AppKit, log):
+            moved = True
+    return moved
+
+
+def _refit_one_content_window(window: Any, fullscreen_mask: int, appkit: Any, log: _Log) -> bool:
+    if not _is_launcher_content_window(window):
+        return False
+    try:
+        if _window_is_launcher_maximized(window, fullscreen_mask) is True:
+            return False
+        frame = _safe_window_frame(window)
+        screen = window.screen()
+        screen_frame = _cocoa_rect_parts(screen.frame()) if screen is not None else None
+    except Exception as exc:
+        # objc.error не наследник OSError: чужой fullscreen не должен рвать цикл окна.
+        log(f"Не удалось проверить кадр окна: {type(exc).__name__}: {exc}")
+        return False
+    if frame is None or screen_frame is None or screen_frame[2] <= 1 or screen_frame[3] <= 1:
+        return False
+    if _cocoa_inside(frame, screen_frame):
+        return False
+    fitted = _fitted_frame(frame, screen_frame)
+    if _cocoa_parts_close(fitted, frame):
+        return False
+    try:
+        window.setFrame_display_(appkit.NSMakeRect(fitted[0], fitted[1], fitted[2], fitted[3]), True)
+    except Exception as exc:
+        # objc.error не наследник OSError: сбой кадра не должен рвать цикл окна.
+        log(f"Не удалось вернуть окно в экран: {type(exc).__name__}: {exc}")
+        return False
+    log("Окно возвращено в экран после смены режима")
+    return True
 
 
 def on_appkit_main_thread(*, fallback: bool) -> bool:
@@ -189,11 +388,22 @@ def on_appkit_main_thread(*, fallback: bool) -> bool:
     до импорта AppKit вызов идёт с потока, который окно и создаёт. Снятие иконки меню
     передаёт False и уходит в callAfter, не трогая NSStatusItem с чужого потока.
     """
+    # Уже загруженный Foundation — в том числе двойник из теста. Повторный import
+    # не нужен. Подменённый AppKit без файла ломает настоящий import PyObjC.
+    foundation = sys.modules.get("Foundation")
+    if foundation is not None:
+        try:
+            return bool(foundation.NSThread.isMainThread())
+        except (AttributeError, TypeError, ValueError):
+            return fallback
+    appkit = sys.modules.get("AppKit")
+    if appkit is not None and not getattr(appkit, "__file__", None):
+        return fallback
     try:
         from Foundation import NSThread
 
         return bool(NSThread.isMainThread())
-    except (ImportError, OSError, AttributeError, TypeError):
+    except (ImportError, OSError, AttributeError, TypeError, RuntimeError):
         return fallback
 
 
