@@ -18,8 +18,6 @@ import {
   registerAppHooks,
 } from "./state.js";
 import {
-  closeCustomDatePicker,
-  closeCustomSelect,
   closeGameContextMenu,
   closeModal,
   closeTopModal,
@@ -35,6 +33,11 @@ import {
   setHidden,
   withPreservedScroll,
 } from "./ui_primitives.js";
+import {
+  closeCustomDatePicker,
+  closeCustomSelect,
+  initCustomControlsObserver,
+} from "./ui_controls.js";
 import {
   closeLibFilterPopover,
   getFilteredSortedGames,
@@ -83,6 +86,7 @@ import {
   registerLibraryModalActions,
   updateNetPolicyButton,
 } from "./library_modals.js";
+import { registerLibraryScanModalActions } from "./library_scan_modal.js";
 import { registerStorageModalActions } from "./storage_modal.js";
 import {
   appendDebugLogs,
@@ -557,10 +561,12 @@ function initApp() {
   registerAnalyticsActions(reg);
   registerSettingsActions(reg);
   registerLibraryModalActions(reg);
+  registerLibraryScanModalActions(reg);
   registerStorageModalActions(reg);
   registerDevHealthActions(reg);
 
   initDynamicStylesObserver();
+  initCustomControlsObserver();
   initEventDelegation(reg, { onAchImgError });
   initSidebarResizer();
   initTimelineKeyboardNav();

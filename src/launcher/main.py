@@ -647,10 +647,17 @@ def main() -> None:
         boot_log("Initializing LauncherApi...")
         api = LauncherApi(BASE_DIR, port, webview_mod=webview)
         boot_log("LauncherApi initialized OK")
-        # Учёт запуска включается вручную или из launch_game — как трекинг на Windows.
+        # По умолчанию трекинг не стартует сам; если пользователь ранее включил его вручную,
+        # восстанавливаем ручной режим после перезапуска приложения / ОС.
         win_state = load_window_state()
         app_settings = load_app_settings()
         boot_log(f"Loaded window state: {win_state}; app settings: {app_settings}")
+        if app_settings.get("manual_tracking_enabled", False):
+            restore_res = api._restore_manual_tracking()
+            boot_log(
+                f"Restored manual tracking on boot: ok={restore_res.get('ok')} "
+                f"msg={restore_res.get('message') or restore_res.get('error') or ''}"
+            )
 
         win_title = "Game Time Tracker"
         tray = _create_status_controller(

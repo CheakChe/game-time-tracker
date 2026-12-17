@@ -20,9 +20,10 @@ from library.scanners.fs_probe import macos_launch_process_names
 from library.scanners.macos_bundle import macos_comm_aliases, stored_name_needs_macos_resolve
 from tracker.io_utils import BoundedStatCache, has_symlink_in_path
 from tracker.models import GameProfile
-from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS, SUPPORTS_LIVE_TRACKING
 
 __all__ = [
+    "build_tracker_profile",
     "clear_resolve_cache",
     "matching_game_processes",
     "runtime_match_profile",
@@ -266,6 +267,28 @@ def runtime_match_profile(meta: object | None, prof: GameProfile, *, fresh: bool
         (tuple(resolved.process_names or []), bool(getattr(resolved, "_omit_primary_from_match", False))),
     )
     return resolved
+
+
+def build_tracker_profile(
+    meta: object | None,
+    prof: GameProfile,
+    *,
+    fresh: bool = False,
+    live_tracking: bool | None = None,
+) -> GameProfile:
+    """Готовит независимую копию профиля для активного GameTimeTracker.
+
+    На macOS добавляет runtime-алиасы процесса через ``runtime_match_profile()``,
+    не меняя канонический ``process_name``. Без живого захвата (macOS/Linux)
+    сбрасывает ``window_title_filter``, сохраняя ``checkpoint_interval_sec`` профиля —
+    одинаково при создании трекера и при обновлении профиля на лету.
+    """
+    matched = runtime_match_profile(meta, prof, fresh=fresh)
+    ready = copy.deepcopy(matched)
+    use_live = SUPPORTS_LIVE_TRACKING if live_tracking is None else bool(live_tracking)
+    if not use_live:
+        ready.window_title_filter = ""
+    return ready
 
 
 def _windows_process_names() -> set[str]:

@@ -23,6 +23,7 @@ from tracker.timeline_cache import (
 )
 from tracker.timeline_crud import compact_timeline_jsonl
 
+from .backup import pending_games_rollback
 from .models import validate_slug
 from .network import INTEGRATION_HEALTH
 
@@ -269,20 +270,23 @@ def _scan_root_extras(games_dir: Path, *, now_ts: float) -> Tuple[List[Tuple[Pat
     """Ищет устаревшие `backup_before_restore*.zip` рядом с `games/` и считает объём `logs/` (read-only)."""
     base_dir = Path(games_dir).resolve().parent
     stale_backups: List[Tuple[Path, int]] = []
-    try:
-        for entry in base_dir.iterdir():
-            if not entry.name.startswith("backup_before_restore") or not entry.name.endswith(".zip"):
-                continue
-            if not _is_safe_regular_file(entry, base_dir):
-                continue
-            try:
-                age = now_ts - float(entry.stat().st_mtime)
-            except OSError:
-                age = 0.0
-            if age >= TEMP_FILE_MIN_AGE_SEC:
-                stale_backups.append((entry, _file_size_safe(entry)))
-    except OSError:
-        pass
+    # Пока на диске лежит незавершённый откат `.games_rollback_*`, страховочные
+    # архивы `backup_before_restore*.zip` трогать нельзя.
+    if not pending_games_rollback(base_dir):
+        try:
+            for entry in base_dir.iterdir():
+                if not entry.name.startswith("backup_before_restore") or not entry.name.endswith(".zip"):
+                    continue
+                if not _is_safe_regular_file(entry, base_dir):
+                    continue
+                try:
+                    age = now_ts - float(entry.stat().st_mtime)
+                except OSError:
+                    age = 0.0
+                if age >= TEMP_FILE_MIN_AGE_SEC:
+                    stale_backups.append((entry, _file_size_safe(entry)))
+        except OSError:
+            pass
 
     logs_bytes = 0
     logs_dir = base_dir / "logs"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import time
 from pathlib import Path
@@ -24,6 +23,7 @@ from launcher.api_helpers import (
     save_file_dialog,
     validate_dialog_path,
 )
+from launcher.process_match import build_tracker_profile
 from launcher.runtime import boot_log, open_path_in_os
 from library.controls import detect_game_controls as _detect_game_controls
 from library.metadata import (
@@ -76,6 +76,11 @@ class LibraryApiMixin:
         )
         if p is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            p,
+            message="Недопустимый путь к исполняемому файлу (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return api_ok(path=str(p), process_name=p.name, stem=p.stem)
 
     def search_game_candidates(self, title: str) -> Dict[str, Any]:
@@ -207,7 +212,7 @@ class LibraryApiMixin:
         self._lib.save_game(meta, new_prof)
         with self._lock:
             if slug in self._trackers:
-                self._trackers[slug].update_profile(copy.deepcopy(new_prof))
+                self._trackers[slug].update_profile(build_tracker_profile(meta, new_prof, fresh=True))
         self._games_dirty = True
         self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
@@ -283,7 +288,7 @@ class LibraryApiMixin:
 
         with self._lock:
             if slug in self._trackers:
-                self._trackers[slug].update_profile(copy.deepcopy(prof))
+                self._trackers[slug].update_profile(build_tracker_profile(meta, prof, fresh=True))
         self._games_dirty = True
         self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
@@ -445,6 +450,11 @@ class LibraryApiMixin:
         )
         if src is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            src,
+            message="Недопустимый путь к изображению (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         if (maint_err := self._reject_if_maintenance()):
             return maint_err
         setter = self._lib.set_custom_icon if kind == "icon" else self._lib.set_custom_cover
@@ -879,4 +889,9 @@ class LibraryApiMixin:
         )
         if src_path is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            src_path,
+            message="Недопустимый путь к изображению (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return api_ok(path=str(src_path))

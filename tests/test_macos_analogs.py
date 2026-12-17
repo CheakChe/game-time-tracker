@@ -113,20 +113,144 @@ class MacosPresenceTests(unittest.TestCase):
                 )
             self.assertEqual(mark, "front")
             session_idle.assert_called_once_with(111, 9)
-
-            presence._reset_gamepad_idle()
-            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.object(
-                presence, "_frontmost_application", return_value=("Finder", 3)
-            ), mock.patch.object(presence, "_frontmost_runtime_markers", return_value=set()), mock.patch.object(
-                presence, "_connected_gamepad_samples", return_value=[(1, 0, 0, 0, 0, 0, 0)]
-            ) as hid, mock.patch.object(presence, "idle_seconds", return_value=0.0) as quartz:
-                hidden = presence.current_presence(["hades"], {"hades"}, 30)
-            self.assertEqual(hidden, "")
-            hid.assert_not_called()
-            quartz.assert_not_called()
-            self.assertIsNone(presence._gamepad_idle_seconds())
         finally:
             presence._reset_gamepad_idle()
+
+    def test_imported_quartz_call_failure_is_logged_and_counts_as_idle(self) -> None:
+        """Сбой уже импортированного Quartz не выглядит как активная игра и один раз пишется в лог."""
+        import tracker.macos_probe as presence
+
+        quartz = mock.Mock()
+        quartz.kCGEventSourceStateCombinedSessionState = 0
+        quartz.kCGAnyInputEventType = 1
+        quartz.CGEventSourceSecondsSinceLastEventType.side_effect = OSError("event source")
+        logs: list[str] = []
+        saved_flag = presence._quartz_idle_error_logged
+        presence._quartz_idle_error_logged = False
+        presence._reset_gamepad_idle()
+        presence.set_presence_log(logs.append)
+        try:
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.dict(sys.modules, {"Quartz": quartz}):
+                self.assertEqual(presence.idle_seconds(), float("inf"))
+                self.assertEqual(presence.idle_seconds(), float("inf"))
+                self.assertEqual(
+                    presence.describe_presence(["hades"], {"hades"}, 30, "hades", presence.idle_seconds()),
+                    "idle",
+                )
+                with mock.patch.object(
+                    presence, "_connected_gamepad_samples", return_value=[(1, 0, 0, 0, 0, 0, 0)]
+                ), mock.patch("tracker.macos_probe.time.monotonic", return_value=1000.0):
+                    session = presence._session_idle_seconds(7849, 30)
+                self.assertEqual(session, 0.0)
+                self.assertEqual(
+                    presence.describe_presence(["hades"], {"hades"}, 30, "hades", session),
+                    "front",
+                )
+            self.assertEqual(len(logs), 1)
+            self.assertIn("OSError", logs[0])
+            self.assertIn("AFK", logs[0])
+            logs.clear()
+            presence._quartz_idle_error_logged = False
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.dict(sys.modules, {"Quartz": None}):
+                self.assertEqual(presence.idle_seconds(), 0.0)
+            self.assertEqual(logs, [])
+        finally:
+            presence._quartz_idle_error_logged = saved_flag
+            presence._reset_gamepad_idle()
+            presence.set_presence_log(None)
+
+    def test_hid_controls_match_xinput_deadzone(self) -> None:
+        """Ось HID в центре — покой, край и кнопка — тот же порог, что у XInput."""
+        from tracker.macos_probe import _xinput_sample_from_controls
+        from tracker.system_probe import is_gamepad_active_sample
+
+        center = _xinput_sample_from_controls((
+            (1, 0x30, 128, 0, 255),
+            (1, 0x31, 128, 0, 255),
+            (1, 0x32, 0, 0, 255),
+            (1, 0x39, 8, 0, 8),
+        ))
+        self.assertFalse(is_gamepad_active_sample(*center, 7849, 30))
+        held = _xinput_sample_from_controls(((1, 0x30, 255, 0, 255),))
+        self.assertTrue(is_gamepad_active_sample(*held, 7849, 30))
+        pressed = _xinput_sample_from_controls(((9, 1, 1, 0, 1),))
+        self.assertEqual(pressed[0], 1)
+        self.assertTrue(is_gamepad_active_sample(*pressed, 7849, 30))
+        self.assertEqual(_xinput_sample_from_controls(((1, 0x39, 0, 0, 8),))[0], 1)
+
+    def test_hid_device_value_is_not_released_by_caller(self) -> None:
+        """IOHIDDeviceGetValue следует Get Rule: освобождается только CopyMatchingElements, не value_ref."""
+        import ctypes
+
+        import tracker.macos_probe as presence
+
+        elements = 50
+        element = 11
+        value_ref = 77
+        iokit = mock.Mock()
+        cf = mock.Mock()
+        cf.CFArrayGetCount.return_value = 1
+        cf.CFArrayGetValueAtIndex.return_value = element
+        iokit.IOHIDElementGetType.return_value = 1
+        iokit.IOHIDElementGetLogicalMin.return_value = 0
+        iokit.IOHIDElementGetLogicalMax.return_value = 1
+        iokit.IOHIDElementGetUsagePage.return_value = 9
+        iokit.IOHIDElementGetUsage.return_value = 1
+        iokit.IOHIDValueGetIntegerValue.return_value = 1
+        iokit.IOHIDDeviceCopyMatchingElements.return_value = elements
+
+        def _get_value(_device, _element, out_ptr):
+            out_ptr._obj.value = value_ref
+            return 0
+
+        iokit.IOHIDDeviceGetValue.side_effect = _get_value
+        released: list[int] = []
+        cf.CFRelease.side_effect = released.append
+        api = (iokit, cf, 1, ctypes)
+        controls = presence._device_controls(api, 3)
+        self.assertEqual(controls, [(9, 1, 1, 0, 1)])
+        self.assertEqual(released, [elements])
+        iokit.IOHIDValueGetIntegerValue.assert_called_once_with(value_ref)
+
+        released.clear()
+        iokit.IOHIDValueGetIntegerValue.reset_mock()
+
+        def _get_value_failed(_device, _element, out_ptr):
+            out_ptr._obj.value = value_ref
+            return -1
+
+        iokit.IOHIDDeviceGetValue.side_effect = _get_value_failed
+        self.assertEqual(presence._device_controls(api, 3), [])
+        self.assertEqual(released, [elements])
+        iokit.IOHIDValueGetIntegerValue.assert_not_called()
+
+    def test_current_presence_skips_idle_and_hid_when_game_is_background(self) -> None:
+        """Пока игра не на переднем плане, Quartz и IOHID не опрашиваются."""
+        import tracker.macos_probe as presence
+
+        with (
+            mock.patch.object(presence, "IS_MACOS", True),
+            mock.patch.object(presence, "_frontmost_application", return_value=("safari", 500)),
+            mock.patch.object(presence, "_session_idle_seconds") as idle_mock,
+        ):
+            mark = presence.current_presence(["hollow_knight"], {"hollow_knight"}, 30.0)
+        self.assertEqual(mark, "")
+        idle_mock.assert_not_called()
+
+        with (
+            mock.patch.object(presence, "IS_MACOS", True),
+            mock.patch.object(presence, "_frontmost_application") as front_mock,
+            mock.patch.object(presence, "_session_idle_seconds", return_value=2.0) as idle_mock,
+        ):
+            mark_front = presence.current_presence(
+                ["hollow_knight"],
+                {"hollow_knight"},
+                30.0,
+                front=("hollow_knight", set()),
+            )
+        self.assertEqual(mark_front, "front")
+        front_mock.assert_not_called()
+        idle_mock.assert_called_once_with(7849, 30)
 
     def test_background_gamepad_does_not_reset_afk_when_game_returns(self) -> None:
         """Нажатие геймпада, пока игра свёрнута, не обновляет простой и не держит GAMEPLAY."""
@@ -225,113 +349,24 @@ class MacosPresenceTests(unittest.TestCase):
         self.assertEqual(celeste.seen, "")
         self.assertEqual(host._last_running_procs, {"hades", "celeste"})
 
-    def test_imported_quartz_call_failure_is_logged_and_counts_as_idle(self) -> None:
-        """Сбой уже импортированного Quartz не выглядит как активная игра и один раз пишется в лог."""
-        import tracker.macos_probe as presence
+    def test_macos_codesign_adhoc_raises_on_nonzero_exit(self) -> None:
+        """Сбой codesign в build_macos_dmg.py не замалчивается."""
+        import importlib.util
+        import types
 
-        quartz = mock.Mock()
-        quartz.kCGEventSourceStateCombinedSessionState = 0
-        quartz.kCGAnyInputEventType = 1
-        quartz.CGEventSourceSecondsSinceLastEventType.side_effect = OSError("event source")
-        logs: list[str] = []
-        saved_flag = presence._quartz_idle_error_logged
-        presence._quartz_idle_error_logged = False
-        presence._reset_gamepad_idle()
-        presence.set_presence_log(logs.append)
-        try:
-            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.dict(sys.modules, {"Quartz": quartz}):
-                self.assertEqual(presence.idle_seconds(), float("inf"))
-                self.assertEqual(presence.idle_seconds(), float("inf"))
-                self.assertEqual(
-                    presence.describe_presence(["hades"], {"hades"}, 30, "hades", presence.idle_seconds()),
-                    "idle",
-                )
-                with mock.patch.object(
-                    presence, "_connected_gamepad_samples", return_value=[(1, 0, 0, 0, 0, 0, 0)]
-                ), mock.patch("tracker.macos_probe.time.monotonic", return_value=1000.0):
-                    session = presence._session_idle_seconds(7849, 30)
-                self.assertEqual(session, 0.0)
-                self.assertEqual(
-                    presence.describe_presence(["hades"], {"hades"}, 30, "hades", session),
-                    "front",
-                )
-            self.assertEqual(len(logs), 1)
-            self.assertIn("OSError", logs[0])
-            self.assertIn("AFK", logs[0])
-            logs.clear()
-            presence._quartz_idle_error_logged = False
-            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.dict(sys.modules, {"Quartz": None}):
-                self.assertEqual(presence.idle_seconds(), 0.0)
-            self.assertEqual(logs, [])
-        finally:
-            presence._quartz_idle_error_logged = saved_flag
-            presence._reset_gamepad_idle()
-            presence.set_presence_log(None)
+        spec = importlib.util.spec_from_file_location(
+            "_test_build_macos_dmg",
+            Path(__file__).resolve().parent.parent / "packaging" / "build_macos_dmg.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
 
-    def test_hid_controls_match_xinput_deadzone(self) -> None:
-        """Ось HID в центре — покой, край и кнопка — тот же порог, что у XInput."""
-        from tracker.macos_probe import _xinput_sample_from_controls
-        from tracker.system_probe import is_gamepad_active_sample
-
-        center = _xinput_sample_from_controls((
-            (1, 0x30, 128, 0, 255),
-            (1, 0x31, 128, 0, 255),
-            (1, 0x32, 0, 0, 255),
-            (1, 0x39, 8, 0, 8),
-        ))
-        self.assertFalse(is_gamepad_active_sample(*center, 7849, 30))
-        held = _xinput_sample_from_controls(((1, 0x30, 255, 0, 255),))
-        self.assertTrue(is_gamepad_active_sample(*held, 7849, 30))
-        pressed = _xinput_sample_from_controls(((9, 1, 1, 0, 1),))
-        self.assertEqual(pressed[0], 1)
-        self.assertTrue(is_gamepad_active_sample(*pressed, 7849, 30))
-        self.assertEqual(_xinput_sample_from_controls(((1, 0x39, 0, 0, 8),))[0], 1)
-
-    def test_hid_device_value_is_borrowed_and_not_released(self) -> None:
-        """IOHIDDeviceGetValue отдаёт borrowed-ссылку: CFRelease на ней не вызывается."""
-        import ctypes
-
-        import tracker.macos_probe as presence
-
-        elements = 50
-        element = 11
-        value_ref = 77
-        iokit = mock.Mock()
-        cf = mock.Mock()
-        cf.CFArrayGetCount.return_value = 1
-        cf.CFArrayGetValueAtIndex.return_value = element
-        iokit.IOHIDElementGetType.return_value = 1
-        iokit.IOHIDElementGetLogicalMin.return_value = 0
-        iokit.IOHIDElementGetLogicalMax.return_value = 1
-        iokit.IOHIDElementGetUsagePage.return_value = 9
-        iokit.IOHIDElementGetUsage.return_value = 1
-        iokit.IOHIDValueGetIntegerValue.return_value = 1
-        iokit.IOHIDDeviceCopyMatchingElements.return_value = elements
-
-        def _get_value(_device, _element, out_ptr):
-            out_ptr._obj.value = value_ref
-            return 0
-
-        iokit.IOHIDDeviceGetValue.side_effect = _get_value
-        released: list[int] = []
-        cf.CFRelease.side_effect = released.append
-        api = (iokit, cf, 1, ctypes)
-        controls = presence._device_controls(api, 3)
-        self.assertEqual(controls, [(9, 1, 1, 0, 1)])
-        self.assertEqual(released, [elements])
-        iokit.IOHIDValueGetIntegerValue.assert_called_once_with(value_ref)
-
-        released.clear()
-        iokit.IOHIDValueGetIntegerValue.reset_mock()
-
-        def _get_value_failed(_device, _element, out_ptr):
-            out_ptr._obj.value = value_ref
-            return -1
-
-        iokit.IOHIDDeviceGetValue.side_effect = _get_value_failed
-        self.assertEqual(presence._device_controls(api, 3), [])
-        self.assertEqual(released, [elements])
-        iokit.IOHIDValueGetIntegerValue.assert_not_called()
+        failed = types.SimpleNamespace(returncode=1, stdout="", stderr="code object is not signed")
+        with mock.patch.object(mod.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as raised:
+                mod._codesign_adhoc(Path("/tmp/GameTimeTracker.app"))
+        self.assertIn("code object is not signed", str(raised.exception))
 
     def test_hid_manager_schedules_run_loop_before_devices_are_copied(self) -> None:
         """Без ScheduleWithRunLoop и прокрутки цикла CopyDevices пуст, и геймпад не входит в простой."""

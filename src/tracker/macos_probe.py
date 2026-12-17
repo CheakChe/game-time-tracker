@@ -8,10 +8,7 @@
 Если это java, javaw или dotnet, к сравнению добавляются jar/dll только
 этого процесса: они живут в RAM и не пишутся в журнал.
 Простой — минимум из клавиатуры/мыши (Quartz) и геймпада (IOHID), как
-`WindowsSystemProbe.get_idle_seconds` с XInput. Quartz и IOHID вызываются
-только когда эта игра на переднем плане: свёрнутая игра их не опрашивает,
-и нажатие геймпада в другом окне не двигает отметку простоя.
-Менеджер HID создаётся
+`WindowsSystemProbe.get_idle_seconds` с XInput. Менеджер HID создаётся
 на потоке, который его опрашивает, и снимается с run loop до выхода
 этого потока: следующий запуск трекинга — новый поток и новый менеджер.
 Менеджер с чужого run loop не читается. Цикл прокручивается перед
@@ -231,28 +228,6 @@ def frontmost_process_name() -> str:
     """Имя исполняемого файла приложения на переднем плане. Вне macOS — пустая строка."""
     name, _pid = _frontmost_application()
     return name
-
-
-def frontmost_snapshot() -> Tuple[str, Set[str]]:
-    """Имя и jar/dll переднего приложения. Вне macOS — пустые имя и маркеры.
-
-    Учёт запуска снимает этот снимок один раз за тик и передаёт его в
-    `current_presence`, чтобы AppKit и cmdline java/dotnet не читались
-    заново для каждой активной игры.
-    """
-    global _presence_error_logged
-    if not IS_MACOS:
-        return "", set()
-    try:
-        front_name, front_pid = _frontmost_application()
-        return front_name, _frontmost_runtime_markers(front_name, front_pid)
-    except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
-        if not _presence_error_logged:
-            _presence_error_logged = True
-            _presence_log(
-                f"[PRESENCE] Фокус macOS недоступен, остаётся учёт запуска: {type(exc).__name__}"
-            )
-        return "", set()
 
 
 def _frontmost_runtime_markers(process_name: str, pid: int) -> Set[str]:
@@ -586,7 +561,8 @@ def _device_controls(api: Tuple[object, object, int, object], device: int) -> Li
                 continue
             out = ctypes.c_void_p()
             status = iokit.IOHIDDeviceGetValue(device, element, ctypes.byref(out))
-            # Get-правило: IOHIDValueRef принадлежит IOKit. CFRelease на ней роняет процесс.
+            # IOHIDDeviceGetValue следует Get Rule (не Copy/Create): IOHIDValueRef
+            # принадлежит IOKit/элементу, вызов CFRelease(value_ref) даёт over-release.
             value_ref = out.value
             if status != 0 or not value_ref:
                 continue
@@ -697,6 +673,28 @@ def idle_seconds() -> float:
                 f"пишется как AFK: {type(exc).__name__}"
             )
         return float("inf")
+
+
+def frontmost_snapshot() -> Tuple[str, Set[str]]:
+    """Имя и jar/dll переднего приложения. Вне macOS — пустые имя и маркеры.
+
+    Учёт запуска снимает этот снимок один раз за тик и передаёт его в
+    `current_presence`, чтобы AppKit и cmdline java/dotnet не читались
+    заново для каждой активной игры.
+    """
+    global _presence_error_logged
+    if not IS_MACOS:
+        return "", set()
+    try:
+        front_name, front_pid = _frontmost_application()
+        return front_name, _frontmost_runtime_markers(front_name, front_pid)
+    except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        if not _presence_error_logged:
+            _presence_error_logged = True
+            _presence_log(
+                f"[PRESENCE] Фокус macOS недоступен, остаётся учёт запуска: {type(exc).__name__}"
+            )
+        return "", set()
 
 
 def current_presence(

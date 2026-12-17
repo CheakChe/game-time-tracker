@@ -57,6 +57,7 @@ __all__ = [
     "merge_timeline_bytes",
     "merge_annotations_bytes",
     "merge_achievements_bytes",
+    "pending_games_rollback",
     "import_backup_zip",
 ]
 
@@ -449,16 +450,19 @@ def _config_bytes_for_import(app_config_path: Path, config_bytes: bytes, *, port
     return safe_cfg
 
 
-def _pending_games_rollback(base_dir: Path) -> str:
+def pending_games_rollback(base_dir: Path) -> str:
     """Имя каталога `.games_rollback_*`, если прошлый откат замены не завершился."""
     try:
         entries = list(base_dir.iterdir())
     except OSError:
         return ""
     for entry in entries:
-        if entry.name.startswith(".games_rollback_") and entry.is_dir():
+        if entry.name.startswith(".games_rollback_") and not entry.is_symlink() and entry.is_dir():
             return entry.name
     return ""
+
+
+_pending_games_rollback = pending_games_rollback
 
 
 def _safety_backup_path(base_dir: Path) -> Path:
@@ -468,7 +472,7 @@ def _safety_backup_path(base_dir: Path) -> Path:
     `backup_before_restore.zip` не перезаписывается: в нём прежняя библиотека.
     """
     canonical = base_dir / "backup_before_restore.zip"
-    if not _pending_games_rollback(base_dir):
+    if not pending_games_rollback(base_dir):
         return canonical
     try:
         if canonical.is_file() and canonical.stat().st_size > 0:

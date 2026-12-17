@@ -353,6 +353,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 api._shutdown()
 
+
     def test_activity_calendar_uses_real_play_when_focus_is_polled(self):
         """Календарь и рекорд дня следуют опросу фокуса, а не захвату экрана.
 
@@ -452,7 +453,6 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             self.assertEqual(away["launched_sec"], 9000.0)
             self.assertEqual(away["real_play_sec"], 0.0)
             self.assertEqual(payload["by_game"][0]["real_play_sec"], 600.0)
-
 
     def test_mixins_analytics_and_strict_csp(self):
         """Backlog v2: LauncherApi собран из 4 доменных миксинов, load_jsonl_analytics декомпозирован, CSP без unsafe-inline."""
@@ -2733,7 +2733,12 @@ class TestLauncherApiAndHttp(unittest.TestCase):
 
         self.assertEqual(
             normalize_app_settings(None),
-            {"close_to_tray": False, "start_minimized_to_tray": False, "autostart": False},
+            {
+                "close_to_tray": False,
+                "start_minimized_to_tray": False,
+                "autostart": False,
+                "manual_tracking_enabled": False,
+            },
         )
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2743,12 +2748,22 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             saved1 = save_app_settings({"close_to_tray": True}, config_path=cfg_path)
             self.assertEqual(
                 saved1,
-                {"close_to_tray": True, "start_minimized_to_tray": False, "autostart": False},
+                {
+                    "close_to_tray": True,
+                    "start_minimized_to_tray": False,
+                    "autostart": False,
+                    "manual_tracking_enabled": False,
+                },
             )
             saved2 = save_app_settings({"start_minimized_to_tray": True}, config_path=cfg_path)
             self.assertEqual(
                 saved2,
-                {"close_to_tray": True, "start_minimized_to_tray": True, "autostart": False},
+                {
+                    "close_to_tray": True,
+                    "start_minimized_to_tray": True,
+                    "autostart": False,
+                    "manual_tracking_enabled": False,
+                },
             )
             self.assertEqual(load_app_settings(config_path=cfg_path), saved2)
 
@@ -3654,6 +3669,135 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         sess_js = (BASE_DIR / "src" / "ui" / "js" / "session.js").read_text(encoding="utf-8")
         self.assertIn("hiddenSlugs", sess_js)
         self.assertIn("visibleGames", sess_js)
+
+    def test_manual_tracking_persistence_across_restart_and_auto_isolation(self):
+        """Ручной старт/стоп трекинга сохраняет manual_tracking_enabled и переживает перезапуск, а автотрекинг и перенос настроек его не трогают."""
+        from unittest import mock
+        from launcher.api import LauncherApi
+        from launcher.config import (
+            apply_portable_app_settings,
+            build_portable_app_settings,
+            load_app_settings,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            api = LauncherApi(root, asset_port=0)
+            try:
+                # 1. Неудачный ручной старт (нет включённых игр) не включает флаг
+                r_empty = api.start_tracking()
+                self.assertFalse(r_empty["ok"])
+                self.assertFalse(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                api._lib.add_game(title="Hollow Knight", process_name="hollow_knight.exe")
+
+                def _fake_start(auto_started=False):
+                    ctrl = api._tracker_ctrl
+                    if ctrl.running:
+                        if not auto_started and ctrl.auto_started:
+                            ctrl.auto_started = False
+                            return True, "Трекинг переведён в ручной режим."
+                        return True, "Трекинг уже запущен."
+                    ctrl.running = True
+                    ctrl.auto_started = bool(auto_started)
+                    return True, "Трекинг запущен."
+
+                def _fake_stop():
+                    ctrl = api._tracker_ctrl
+                    ctrl.running = False
+                    ctrl.auto_started = False
+                    return True, "Трекинг остановлен, данные сохранены."
+
+                with mock.patch.object(api._tracker_ctrl, "start", side_effect=_fake_start), mock.patch.object(
+                    api._tracker_ctrl, "stop", side_effect=_fake_stop
+                ):
+                    # 2. Автотрекинг (как при launch_game) не выставляет manual_tracking_enabled
+                    r_auto = api._start_tracking_internal(auto_started=True)
+                    self.assertTrue(r_auto["ok"])
+                    self.assertTrue(api._tracking_auto_started)
+                    self.assertFalse(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                    # 3. Ручное включение (перевод из авто в ручной) сохраняет manual_tracking_enabled=True
+                    r_man = api.start_tracking()
+                    self.assertTrue(r_man["ok"])
+                    self.assertFalse(api._tracking_auto_started)
+                    self.assertTrue(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                    # 4. Сохранение прочих настроек приложения и переносимый экспорт/импорт не трогают флаг
+                    with mock.patch("launcher.api_system.get_autostart_status", return_value={"supported": False, "enabled": False, "path_matches": False}):
+                        self.assertTrue(api.set_app_settings({"close_to_tray": True})["ok"])
+                    self.assertTrue(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                    portable = build_portable_app_settings(config_path=api._config_path)
+                    self.assertNotIn("manual_tracking_enabled", portable["app"])
+                    apply_portable_app_settings(
+                        {"app": {"close_to_tray": False, "manual_tracking_enabled": False}},
+                        config_path=api._config_path,
+                    )
+                    self.assertTrue(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+            finally:
+                # 5. Штатное закрытие (_shutdown) НЕ сбрасывает manual_tracking_enabled
+                api._shutdown()
+
+            self.assertTrue(load_app_settings(config_path=root / "app_config.json")["manual_tracking_enabled"])
+
+            # 6. После перезапуска _restore_manual_tracking() восстанавливает ручной режим, а stop_tracking() сбрасывает флаг
+            api2 = LauncherApi(root, asset_port=0)
+            try:
+                def _fake_start2(auto_started=False):
+                    api2._tracker_ctrl.running = True
+                    api2._tracker_ctrl.auto_started = bool(auto_started)
+                    return True, "Трекинг запущен."
+
+                def _fake_stop2():
+                    api2._tracker_ctrl.running = False
+                    api2._tracker_ctrl.auto_started = False
+                    return True, "Трекинг остановлен, данные сохранены."
+
+                with mock.patch.object(api2._tracker_ctrl, "start", side_effect=_fake_start2), mock.patch.object(
+                    api2._tracker_ctrl, "stop", side_effect=_fake_stop2
+                ):
+                    r_restored = api2._restore_manual_tracking()
+                    self.assertTrue(r_restored["ok"])
+                    self.assertTrue(api2._tracking_running)
+                    self.assertFalse(api2._tracking_auto_started)
+
+                    r_stop = api2.stop_tracking()
+                    self.assertTrue(r_stop["ok"])
+                    self.assertFalse(load_app_settings(config_path=api2._config_path)["manual_tracking_enabled"])
+            finally:
+                api2._shutdown()
+
+    def test_dialog_path_validation_across_file_pickers(self):
+        """Все файловые диалоги LauncherApi единообразно отклоняют UNC-пути с code='unsafe_path'."""
+        from unittest import mock
+        from launcher.api import LauncherApi
+
+        unc_file = Path(r"\\evil-host\share\payload.zip")
+        unc_dir = Path(r"\\evil-host\share\backups")
+
+        with tempfile.TemporaryDirectory() as td:
+            api = LauncherApi(Path(td), asset_port=0)
+            api._window = object()
+            api._webview = object()
+            try:
+                meta, _ = api._lib.add_game(title="Test Game", process_name="test.exe")
+
+                with mock.patch("launcher.api_library.open_file_dialog", return_value=unc_file):
+                    self.assertEqual(api.pick_exe_file().get("code"), "unsafe_path")
+                    self.assertEqual(api.pick_cover_image(meta.slug).get("code"), "unsafe_path")
+                    self.assertEqual(api.pick_ocr_sample_image().get("code"), "unsafe_path")
+
+                with mock.patch("launcher.api_system.save_file_dialog", return_value=unc_file):
+                    self.assertEqual(api.export_backup_zip().get("code"), "unsafe_path")
+
+                with mock.patch("launcher.api_system.open_file_dialog", return_value=unc_file):
+                    self.assertEqual(api.pick_backup_zip().get("code"), "unsafe_path")
+
+                with mock.patch("launcher.api_system.open_folder_dialog", return_value=unc_dir):
+                    self.assertEqual(api.pick_auto_backup_dir().get("code"), "unsafe_path")
+            finally:
+                api._shutdown()
 
 if __name__ == "__main__":
     unittest.main()

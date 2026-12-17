@@ -239,8 +239,7 @@ class TimelineApiMixin:
             )
             data["annotations"] = anns
             data["custom_states"] = list(prof.custom_states or [])
-            data["ok"] = True
-            return self._analytics_cache.set(cache_key, cache_sig, data)
+            return self._analytics_cache.set(cache_key, cache_sig, api_ok(**data))
 
         selected_set: set[str] = set()
         for raw_s in (slugs or []):
@@ -345,8 +344,7 @@ class TimelineApiMixin:
             {"store": k, "real_play_sec": round(v, 1)}
             for k, v in sorted(by_store.items(), key=lambda kv: kv[1], reverse=True)
         ]
-        data["ok"] = True
-        return self._analytics_cache.set(g_cache_key, g_cache_sig, data)
+        return self._analytics_cache.set(g_cache_key, g_cache_sig, api_ok(**data))
 
     @require_valid_slug()
     def add_annotation(

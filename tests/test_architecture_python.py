@@ -1073,5 +1073,20 @@ class PlatformGateTests(unittest.TestCase):
         self.assertIn("def is_macos_window_maximized", runtime)
 
 
+    def test_get_analytics_impl_uses_api_ok_helper(self):
+        """Регрессия единообразия ответов: _get_analytics_impl возвращает результат через api_ok(**data), без сырого data['ok'] = True."""
+        src = (SRC_DIR / "launcher" / "api_timeline.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="api_timeline.py")
+        found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_get_analytics_impl":
+                found = True
+                body_src = ast.unparse(node)
+                self.assertNotIn("data['ok'] = True", body_src)
+                self.assertNotIn('data["ok"] = True', body_src)
+                self.assertIn("api_ok(**data)", body_src)
+        self.assertTrue(found, "Метод _get_analytics_impl не найден в src/launcher/api_timeline.py")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1088,7 +1088,10 @@ class TestScannersAndMetadata(unittest.TestCase):
             dirs = _horizon_launcher_dirs()
             self.assertEqual(len(dirs), 1)
             self.assertFalse(is_unc_or_control_path(str(dirs[0])))
-            self.assertTrue(str(dirs[0]).endswith(".local/share/horizon-launcher") or str(dirs[0]).endswith(".local\\share\\horizon-launcher"))
+            self.assertTrue(
+                str(dirs[0]).endswith(".local/share/horizon-launcher")
+                or str(dirs[0]).endswith(".local\\share\\horizon-launcher")
+            )
 
 
     def test_minecraft_and_horizon_installed_versions(self):
@@ -1338,6 +1341,7 @@ class TestScannersAndMetadata(unittest.TestCase):
                 found = macos_bundle_executable(app)
             self.assertTrue(found.endswith("RealGame"), found)
 
+
     def test_find_matching_game_skips_different_app_ids_and_strip_demo_suffix(self):
         """Разные app_id одного магазина не склеиваются по общему _clean_proc_key, а strip_demo_suffix точен."""
         from library.models import strip_demo_suffix
@@ -1497,7 +1501,7 @@ class TestScannersAndMetadata(unittest.TestCase):
     def test_launch_game_handles_winerror_740_with_uac_and_friendly_messages(self):
         """Регрессия: при WinError 740 launch_game запускает через UAC и не показывает сырой текст WinError 740."""
         from unittest import mock
-        from library import game_launch
+        from library import game_launch as launch_mod
         from library.manager import GameLibraryManager
 
         with tempfile.TemporaryDirectory() as td:
@@ -1514,20 +1518,20 @@ class TestScannersAndMetadata(unittest.TestCase):
             err_740.winerror = 740
 
             # 1. При подтверждении UAC игра запускается успешно
-            with mock.patch.object(game_launch, "IS_WINDOWS", True), \
-                 mock.patch.object(game_launch.subprocess, "Popen", side_effect=err_740), \
-                 mock.patch.object(game_launch, "launch_exe_elevated", return_value=(True, "")) as mock_uac:
+            with mock.patch.object(launch_mod, "IS_WINDOWS", True), \
+                 mock.patch.object(launch_mod.subprocess, "Popen", side_effect=err_740), \
+                 mock.patch.object(GameLibraryManager, "_launch_exe_elevated", return_value=(True, "")) as mock_uac:
                 ok, msg = mgr.launch_game(meta.slug)
             self.assertTrue(ok)
             self.assertIn("от имени администратора", msg)
             self.assertEqual(mock_uac.call_count, 1)
 
             # 2. При отклонении UAC возвращается понятное сообщение без [WinError 740]
-            with mock.patch.object(game_launch, "IS_WINDOWS", True), \
-                 mock.patch.object(game_launch.subprocess, "Popen", side_effect=err_740), \
+            with mock.patch.object(launch_mod, "IS_WINDOWS", True), \
+                 mock.patch.object(launch_mod.subprocess, "Popen", side_effect=err_740), \
                  mock.patch.object(
-                     game_launch,
-                     "launch_exe_elevated",
+                     GameLibraryManager,
+                     "_launch_exe_elevated",
                      return_value=(False, "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."),
                  ):
                 ok2, msg2 = mgr.launch_game(meta.slug)
@@ -1536,12 +1540,12 @@ class TestScannersAndMetadata(unittest.TestCase):
             self.assertIn("UAC", msg2)
 
             # 3. _format_launch_os_error очищает WinError 740 / 1223 / 5
-            f740 = game_launch.format_launch_os_error(err_740)
+            f740 = GameLibraryManager._format_launch_os_error(err_740)
             self.assertNotIn("WinError", f740)
             self.assertIn("прав", f740.lower())
             err_1223 = OSError(13, "Cancelled")
             err_1223.winerror = 1223
-            self.assertIn("UAC", game_launch.format_launch_os_error(err_1223))
+            self.assertIn("UAC", GameLibraryManager._format_launch_os_error(err_1223))
 
 if __name__ == "__main__":
     unittest.main()

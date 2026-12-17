@@ -445,6 +445,10 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
             ok, msg = self._tracker_ctrl.start(auto_started=auto_started)
         return api_from_result(ok, msg)
 
+    def _restore_manual_tracking(self) -> Dict[str, Any]:
+        """Восстанавливает ручной трекинг при старте приложения без перезаписи app_config.json."""
+        return self._start_tracking_internal(auto_started=False)
+
     def _shutdown(self) -> None:
         """Внутренний метод завершения рабочего потока при закрытии окна."""
         self._tracker_ctrl.shutdown()

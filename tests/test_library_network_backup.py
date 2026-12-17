@@ -1440,6 +1440,45 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 l_net.INTEGRATION_HEALTH.set_log_path(orig_log)
 
 
+    def test_storage_maintenance_preserves_safety_backup_during_pending_rollback(self):
+        """При наличии .games_rollback_* очистка хранилища не удаляет устаревшие backup_before_restore*.zip."""
+        import os
+        import time as _time
+        from library.manager import GameLibraryManager
+        from library.storage_maintenance import TEMP_FILE_MIN_AGE_SEC, inspect_storage, optimize_storage
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = GameLibraryManager(root)
+            mgr.add_game("Rollback Guard Game", "guard.exe")
+
+            safety_main = root / "backup_before_restore.zip"
+            safety_extra = root / "backup_before_restore_1234abcd.zip"
+            safety_main.write_bytes(b"PK-safety-main")
+            safety_extra.write_bytes(b"PK-safety-extra")
+            old_ts = _time.time() - TEMP_FILE_MIN_AGE_SEC - 600.0
+            os.utime(safety_main, (old_ts, old_ts))
+            os.utime(safety_extra, (old_ts, old_ts))
+
+            rollback_dir = root / ".games_rollback_deadbeef"
+            rollback_dir.mkdir()
+
+            stats_blocked = inspect_storage(mgr.games_dir)
+            self.assertEqual(stats_blocked["stale_temp_count"], 0)
+            res_blocked = optimize_storage(mgr.games_dir, clean_temp_files=True)
+            self.assertEqual(res_blocked["removed_temp_files"], 0)
+            self.assertTrue(safety_main.is_file())
+            self.assertTrue(safety_extra.is_file())
+
+            rollback_dir.rmdir()
+
+            stats_ready = inspect_storage(mgr.games_dir)
+            self.assertEqual(stats_ready["stale_temp_count"], 2)
+            res_ready = optimize_storage(mgr.games_dir, clean_temp_files=True)
+            self.assertEqual(res_ready["removed_temp_files"], 2)
+            self.assertFalse(safety_main.exists())
+            self.assertFalse(safety_extra.exists())
+
     def test_storage_maintenance_and_local_scan_record_ok_health(self):
         """inspect_storage, optimize_storage, scan_all_stores и detect_game_controls фиксируют INTEGRATION_HEALTH.record_ok()."""
         from unittest import mock
@@ -1926,7 +1965,12 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             )
             self.assertEqual(
                 merged["app"],
-                {"close_to_tray": True, "start_minimized_to_tray": False, "autostart": False},
+                {
+                    "close_to_tray": True,
+                    "start_minimized_to_tray": False,
+                    "autostart": False,
+                    "manual_tracking_enabled": False,
+                },
             )
 
     def test_merge_games_transfers_history_and_removes_source(self):
@@ -2007,6 +2051,7 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             updated_dst, _ = mgr.get_game(dst_meta.slug)
             self.assertEqual(updated_dst.last_played, "2026-05-02T12:00:00")
             self.assertEqual(updated_dst.store_playtime_sec, 10800.0)
+
 
 class TestBackupConfigParseRefusal(unittest.TestCase):
     """Неразобранный app_config.json из архива не записывается поверх локального ключа."""

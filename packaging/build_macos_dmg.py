@@ -101,7 +101,10 @@ def _codesign_adhoc(app_path: Path) -> None:
     detail = (proc.stderr or proc.stdout or "").strip()
     if detail:
         print(detail, file=sys.stderr)
-    raise RuntimeError(f"Ad-hoc подпись не удалась (код {proc.returncode}): {app_path}")
+    raise RuntimeError(
+        f"Ad-hoc подпись не удалась (код {proc.returncode}): {app_path}"
+        + (f" — {detail}" if detail else "")
+    )
 
 
 def create_dmg(app_path: Path, dmg_path: Path) -> Path:

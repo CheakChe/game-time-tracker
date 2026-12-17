@@ -185,6 +185,11 @@ class SystemApiMixin:
             return api_err(cancelled=True)
         if out_path.suffix.lower() != ".zip":
             out_path = out_path.with_suffix(".zip")
+        if (path_err := validate_dialog_path(
+            out_path,
+            message="Недопустимый путь сохранения бэкапа (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         with self._maintenance_guard() as (acquired, guard_err, _):
             if not acquired:
                 return guard_err
@@ -214,6 +219,11 @@ class SystemApiMixin:
         )
         if src_path is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            src_path,
+            message="Недопустимый путь к файлу бэкапа (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return normalize_api_result(self._lib.inspect_backup_zip(src_path))
 
     def restore_backup_zip(
@@ -354,10 +364,15 @@ class SystemApiMixin:
         return api_ok()
 
     def start_tracking(self) -> Dict[str, Any]:
-        return self._start_tracking_internal(auto_started=False)
+        res = self._start_tracking_internal(auto_started=False)
+        if res.get("ok"):
+            save_app_settings({"manual_tracking_enabled": True}, config_path=self._config_path)
+        return res
 
     def stop_tracking(self) -> Dict[str, Any]:
         ok, msg = self._tracker_ctrl.stop()
+        if ok:
+            save_app_settings({"manual_tracking_enabled": False}, config_path=self._config_path)
         return api_from_result(ok, msg)
 
 
@@ -384,6 +399,11 @@ class SystemApiMixin:
         chosen = open_folder_dialog(self._window, self._webview)
         if chosen is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            chosen,
+            message="Недопустимый путь папки авто-бэкапа (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return api_ok(path=str(chosen))
 
     def _maybe_run_auto_backup_bg(self) -> None:

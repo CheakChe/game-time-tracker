@@ -50,7 +50,7 @@ from .backup_merge import (
     merge_game_directories as _backup_merge_game_directories,
 )
 from .custom_media import CUSTOM_COVER_MAX_BYTES, CustomMediaMixin
-from .game_launch import format_launch_os_error, start_game_process
+from .game_launch import format_launch_os_error, launch_exe_elevated, start_game_process
 from .models import (
     GameMeta,
     is_launch_uri_compatible_with_store,
@@ -483,16 +483,26 @@ class GameLibraryManager(AchievementStoreMixin, CustomMediaMixin):
             return False, "Игра не найдена."
         meta, prof = pair
         try:
-            ok, message = start_game_process(meta)
+            ok, message = start_game_process(meta, elevated_launcher=self._launch_exe_elevated)
             if not ok:
                 return False, message
             meta.last_played = datetime.now().isoformat(timespec="seconds")
             self.save_game(meta, prof)
             return True, message
         except OSError as e:
-            return False, format_launch_os_error(e)
+            return False, self._format_launch_os_error(e)
         except ValueError as e:
             return False, f"Ошибка запуска: {e}"
+
+    @staticmethod
+    def _launch_exe_elevated(exe_path: str, args: List[str], cwd: str) -> Tuple[bool, str]:
+        """Запускает локальный .exe через Windows UAC (ShellExecuteW 'runas') при WinError 740."""
+        return launch_exe_elevated(exe_path, args, cwd)
+
+    @staticmethod
+    def _format_launch_os_error(exc: OSError) -> str:
+        """Преобразует системные ошибки запуска (включая WinError 740/1223/5) в понятное русское сообщение."""
+        return format_launch_os_error(exc)
 
     # --- Ручное резервное копирование (.zip) — реализация в library/backup.py ---
 

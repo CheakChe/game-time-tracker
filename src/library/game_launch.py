@@ -7,7 +7,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from tracker.io_utils import has_symlink_in_path
 from tracker.platform_gate import IS_MACOS, IS_WINDOWS
@@ -26,10 +26,7 @@ def format_launch_os_error(exc: OSError) -> str:
     """Преобразует системные ошибки запуска (включая WinError 740/1223/5) в понятное русское сообщение."""
     winerr = getattr(exc, "winerror", None)
     if winerr == 740:
-        return (
-            "Для запуска игры требуются права администратора. "
-            "Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
-        )
+        return "Для запуска игры требуются права администратора. Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
     if winerr == 1223:
         return "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."
     if winerr == 5 or isinstance(exc, PermissionError):
@@ -45,6 +42,7 @@ def launch_exe_elevated(exe_path: str, args: List[str], cwd: str) -> Tuple[bool,
     """Запускает локальный .exe через Windows UAC (ShellExecuteW 'runas') при WinError 740."""
     try:
         import ctypes
+
         params_str = subprocess.list2cmdline(args) if args else ""
         ret = int(ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_path, params_str, cwd, 1))
         if ret > 32:
@@ -52,16 +50,18 @@ def launch_exe_elevated(exe_path: str, args: List[str], cwd: str) -> Tuple[bool,
         last_err = int(ctypes.windll.kernel32.GetLastError()) if hasattr(ctypes.windll, "kernel32") else 0
         if ret == 5 or last_err == 1223:
             return False, "Запуск отменён: игра требует прав администратора (запрос UAC отклонён)."
-        return False, (
-            "Для запуска игры требуются права администратора. "
-            "Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
-        )
+        return False, "Для запуска игры требуются права администратора. Подтвердите запрос UAC или запустите Game Time Tracker от имени администратора."
     except OSError as exc:
         return False, format_launch_os_error(exc)
 
 
-def start_game_process(meta: GameMeta) -> Tuple[bool, str]:
+def start_game_process(
+    meta: GameMeta,
+    *,
+    elevated_launcher: Optional[Callable[[str, List[str], str], Tuple[bool, str]]] = None,
+) -> Tuple[bool, str]:
     """Запускает URI или файл. last_played не пишет: это делает библиотека после успеха."""
+    elevated = False
     if meta.launch_uri:
         if not is_safe_launch_uri(meta.launch_uri):
             return False, f"Недопустимый URI запуска (разрешены только игровые схемы, например steam://): {meta.launch_uri}"
@@ -106,11 +106,13 @@ def start_game_process(meta: GameMeta) -> Tuple[bool, str]:
                 subprocess.Popen(cmd, cwd=cwd)
             except OSError as popen_err:
                 if IS_WINDOWS and getattr(popen_err, "winerror", None) == 740:
-                    ok_el, msg_el = launch_exe_elevated(str(exe_p), parsed_args, cwd)
+                    uac_fn = elevated_launcher or launch_exe_elevated
+                    ok_el, msg_el = uac_fn(str(exe_p), parsed_args, cwd)
                     if not ok_el:
                         return False, msg_el
-                    return True, f"Запускаю «{meta.title}» (от имени администратора)..."
-                raise
+                    elevated = True
+                else:
+                    raise
         elif IS_MACOS and is_macos_app_bundle(exe_p):
             # resolve(): путь с «/», затем --args, затем shlex (posix=False).
             # -g/-n после --args open не забирает себе.
@@ -126,4 +128,6 @@ def start_game_process(meta: GameMeta) -> Tuple[bool, str]:
             "Не указан путь к исполняемому файлу или URI запуска. "
             "Укажите исполняемый файл в настройках игры."
         )
+    if elevated:
+        return True, f"Запускаю «{meta.title}» (от имени администратора)..."
     return True, f"Запускаю «{meta.title}»..."

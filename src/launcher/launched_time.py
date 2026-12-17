@@ -3,8 +3,6 @@
 Каркас цикла общий с живым трекингом Windows (`game_loop.run_game_loop`).
 Здесь только платформенный тик: без захвата экрана и без OCR. На macOS
 передний план пишется как GAMEPLAY, простой клавиатуры, мыши и геймпада — как AFK.
-Снимок переднего плана один на тик. Quartz и HID читаются только у игры
-на переднем плане, поэтому свёрнутая игра чужой геймпад в AFK не берёт.
 
 Автозапуск по кнопке «Играть» останавливается сам: 90 с, если процесс так и
 не появился, и 3 с после закрытия всех игр. Ручной учёт крутится, пока его
@@ -14,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
@@ -27,7 +24,7 @@ from launcher.game_loop import (
     run_game_loop,
 )
 from launcher.macos_presence import current_presence, frontmost_snapshot
-from launcher.process_match import runtime_match_profile
+from launcher.process_match import build_tracker_profile, runtime_match_profile
 from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
 from tracker.engine import GameTimeTracker
 from tracker.models import GameProfile
@@ -102,8 +99,7 @@ class _LaunchedTimePlatform:
         """Захват экрана учёту запуска не нужен."""
 
     def create_tracker(self, slug: str, prof: GameProfile) -> GameTimeTracker:
-        fresh = copy.deepcopy(prof)
-        fresh.window_title_filter = ""
+        fresh = build_tracker_profile(None, prof, live_tracking=False)
         return GameTimeTracker(
             fresh,
             debug=self._host.debug_enabled,

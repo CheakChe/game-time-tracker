@@ -1863,7 +1863,11 @@ class LaunchedAutoStopTests(unittest.TestCase):
         self.assertFalse(host.auto_seen_any_game)
 
     def test_main_does_not_start_tracking_on_boot(self) -> None:
-        """Окно на macOS не включает учёт само: только вручную или из запуска игры."""
+        """При manual_tracking_enabled=False трекинг на старте не запускается, а при True — восстанавливается в ручном режиме."""
+        import importlib
+        import types
+        main_mod = importlib.import_module("launcher.main")
+
         tree = ast.parse(Path("src/launcher/main.py").read_text(encoding="utf-8"))
         main_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         calls = [
@@ -1872,6 +1876,61 @@ class LaunchedAutoStopTests(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "start_tracking"
         ]
         self.assertEqual(calls, [])
+
+        def _run_main_with_app_settings(app_cfg: dict) -> int:
+            restored = {"count": 0}
+
+            class _FakeEvent:
+                def __iadd__(self, _cb):
+                    return self
+
+            class _FakeWindow:
+                fullscreen = False
+                events = types.SimpleNamespace(
+                    shown=_FakeEvent(),
+                    resized=_FakeEvent(),
+                    moved=_FakeEvent(),
+                    maximized=_FakeEvent(),
+                    restored=_FakeEvent(),
+                    closing=_FakeEvent(),
+                    loaded=_FakeEvent(),
+                )
+
+            class _FakeApi:
+                def __init__(self, *_a, **_kw):
+                    self._window = None
+
+                def _restore_manual_tracking(self):
+                    restored["count"] += 1
+                    return {"ok": True, "message": "Трекинг запущен."}
+
+                def _shutdown(self):
+                    pass
+
+            fake_wv = types.SimpleNamespace(
+                create_window=lambda *_a, **_kw: _FakeWindow(),
+                start=lambda **_kw: None,
+            )
+            fake_server = types.SimpleNamespace(shutdown=lambda: None, server_close=lambda: None)
+
+            with mock.patch.object(sys, "argv", ["launcher.pyw"]), mock.patch.dict(
+                sys.modules, {"webview": fake_wv}
+            ), mock.patch.object(main_mod, "IS_MACOS", False), mock.patch.object(
+                main_mod, "SUPPORTS_SYSTEM_TRAY", False
+            ), mock.patch.object(main_mod, "init_boot_logging"), mock.patch.object(
+                main_mod, "set_win32_app_id"
+            ), mock.patch.object(main_mod, "acquire_single_instance", return_value=True), mock.patch.object(
+                main_mod, "start_local_asset_server", return_value=(fake_server, 12345)
+            ), mock.patch.object(main_mod, "LauncherApi", _FakeApi), mock.patch.object(
+                main_mod, "load_window_state", return_value={"width": 1340, "height": 840, "x": None, "y": None, "maximized": False, "fullscreen": False}
+            ), mock.patch.object(main_mod, "load_app_settings", return_value=app_cfg), mock.patch.object(
+                main_mod, "_create_status_controller", return_value=None
+            ), mock.patch.object(main_mod, "get_webview_storage_dir", return_value=None):
+                main_mod.main()
+            return restored["count"]
+
+        self.assertEqual(_run_main_with_app_settings({"manual_tracking_enabled": False}), 0)
+        self.assertEqual(_run_main_with_app_settings({"manual_tracking_enabled": True}), 1)
 
 
 class ClipboardCopyTests(unittest.TestCase):
@@ -2358,6 +2417,121 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         self.assertEqual(fatal.call_args.kwargs["once_key"], "gamepad-import")
         self.assertIn("objc", logged.call_args.args[0])
 
+
+    def test_macos_analytics_uses_real_play_heatmap_color(self) -> None:
+        """На macOS календарь активности использует real_play (как в Windows), а не launched."""
+        import json
+        from launcher.api import LauncherApi
+        from tracker import platform_gate as pg_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            api = LauncherApi(root, 0)
+            meta, _prof = api._lib.add_game(title="Hollow Knight", process_name="hollow_knight")
+            jl = api._lib.game_dir(meta.slug) / "timeline.jsonl"
+            jl.write_text(
+                json.dumps({
+                    "type": "interval",
+                    "session_id": "s1",
+                    "process": "hollow_knight",
+                    "state": "UNFOCUSED",
+                    "start": "2026-05-01T10:00:00",
+                    "end": "2026-05-01T10:30:00",
+                    "duration_sec": 1800.0,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(pg_mod, "SUPPORTS_LIVE_TRACKING", False),
+                mock.patch.object(pg_mod, "SUPPORTS_FOCUS_POLLING", True),
+            ):
+                single = api.get_analytics(meta.slug, "all", True)
+                overall = api.get_analytics("", "all", True)
+            self.assertTrue(single["ok"], single)
+            self.assertEqual(single["habits"]["heatmap_color"], "real_play")
+            self.assertTrue(overall["ok"], overall)
+            self.assertEqual(overall["habits"]["heatmap_color"], "real_play")
+
+    def test_live_tracker_profile_update_preserves_macos_aliases_and_posix_defaults(self) -> None:
+        """save_game_settings и import_profile_json сохраняют macOS runtime-алиасы и POSIX-параметры активного трекера."""
+        import json
+        import plistlib
+        from launcher import process_match as pm_mod
+        from launcher.api import LauncherApi
+        from tracker.engine import GameTimeTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app_bundle = root / "Hollow Knight.app"
+            macos_dir = app_bundle / "Contents" / "MacOS"
+            macos_dir.mkdir(parents=True)
+            bin_name = "HollowKnightVeryLongBinary"
+            (macos_dir / bin_name).write_bytes(b"\xcf\xfa\xed\xfe")
+            with (app_bundle / "Contents" / "Info.plist").open("wb") as fh:
+                plistlib.dump({"CFBundleExecutable": bin_name}, fh)
+
+            api = LauncherApi(root, 0)
+            meta, prof = api._lib.add_game(
+                title="Hollow Knight",
+                process_name="hollow_knight.exe",
+                executable_path=str(app_bundle),
+                install_dir=str(root),
+            )
+            prof.window_title_filter = "Hollow Knight"
+            api._lib.save_game(meta, prof)
+
+            with (
+                mock.patch.object(pm_mod, "IS_MACOS", True),
+                mock.patch.object(pm_mod, "SUPPORTS_LIVE_TRACKING", False),
+            ):
+                pm_mod.clear_resolve_cache()
+                initial = pm_mod.build_tracker_profile(meta, prof, fresh=True)
+                tracker = GameTimeTracker(
+                    initial,
+                    probe=mock.MagicMock(),
+                    screen=mock.MagicMock(),
+                )
+                api._trackers[meta.slug] = tracker
+
+                res_save = api.save_game_settings({
+                    "slug": meta.slug,
+                    "meta": {"title": "Hollow Knight"},
+                    "profile": {
+                        "process_name": "hollow_knight.exe",
+                        "window_title_filter": "Hollow Knight",
+                        "idle_timeout_sec": 120.0,
+                        "checkpoint_interval_sec": 45.0,
+                    },
+                })
+                self.assertTrue(res_save["ok"], res_save)
+                self.assertEqual(tracker.profile.process_name, "hollow_knight.exe")
+                self.assertEqual(tracker.jsonl_logger.process_name, "hollow_knight.exe")
+                self.assertEqual(tracker.profile.window_title_filter, "")
+                self.assertEqual(tracker.profile.checkpoint_interval_sec, 45.0)
+                self.assertEqual(tracker.profile.idle_timeout_sec, 120.0)
+                names_after_save = tracker.profile.all_process_names()
+                self.assertIn(bin_name.lower(), names_after_save)
+                self.assertIn(bin_name.lower()[:15], names_after_save)
+                self.assertNotIn("hollow_knight.exe", names_after_save)
+
+                res_import = api.import_profile_json(
+                    json.dumps({
+                        "process_name": "hollow_knight.exe",
+                        "window_title_filter": "Hollow Knight",
+                        "idle_timeout_sec": 95.0,
+                        "checkpoint_interval_sec": 30.0,
+                    }),
+                    target_slug=meta.slug,
+                )
+                self.assertTrue(res_import["ok"], res_import)
+                self.assertEqual(tracker.profile.process_name, "hollow_knight.exe")
+                self.assertEqual(tracker.profile.window_title_filter, "")
+                self.assertEqual(tracker.profile.checkpoint_interval_sec, 30.0)
+                self.assertEqual(tracker.profile.idle_timeout_sec, 95.0)
+                names_after_import = tracker.profile.all_process_names()
+                self.assertIn(bin_name.lower(), names_after_import)
+                self.assertIn(bin_name.lower()[:15], names_after_import)
+                self.assertNotIn("hollow_knight.exe", names_after_import)
 
 if __name__ == "__main__":
     unittest.main()

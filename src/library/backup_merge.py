@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from tracker.io_utils import (
-    atomic_write_bytes,
     atomic_write_json,
+    atomic_write_bytes,
     has_symlink_in_path,
     invalidate_timeline_cache,
     iter_jsonl_records,
@@ -72,6 +72,7 @@ APP_SETTINGS_DEFAULTS: Dict[str, bool] = {
     "close_to_tray": False,
     "start_minimized_to_tray": False,
     "autostart": False,
+    "manual_tracking_enabled": False,
 }
 
 
@@ -84,6 +85,9 @@ def normalize_app_settings(raw: Any) -> Dict[str, bool]:
             src.get("start_minimized_to_tray", APP_SETTINGS_DEFAULTS["start_minimized_to_tray"])
         ),
         "autostart": bool(src.get("autostart", APP_SETTINGS_DEFAULTS["autostart"])),
+        "manual_tracking_enabled": bool(
+            src.get("manual_tracking_enabled", APP_SETTINGS_DEFAULTS["manual_tracking_enabled"])
+        ),
     }
 
 
@@ -118,7 +122,7 @@ def extract_portable_app_config_updates(
             if k in raw_app:
                 app_updates[k] = bool(raw_app[k])
         if raw_app.get("autostart"):
-            warnings.append("Автозапуск Windows не переносится из файла настроек.")
+            warnings.append("Автозапуск при входе в систему не переносится из файла настроек.")
         if app_updates:
             updates["app"] = app_updates
             applied_sections.append("app")
