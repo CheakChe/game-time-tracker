@@ -1796,6 +1796,8 @@ class LaunchedAutoStopTests(unittest.TestCase):
         with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
             "launcher.launched_time.GameTimeTracker", _FakeTracker
         ), mock.patch("launcher.launched_time.current_presence", presence), mock.patch(
+            "launcher.launched_time.frontmost_snapshot", return_value=("", set())
+        ), mock.patch(
             "launcher.launched_time.time.monotonic", _mono
         ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
             asyncio.run(run_launched_time_loop(host, stop_evt))
@@ -1823,6 +1825,8 @@ class LaunchedAutoStopTests(unittest.TestCase):
         probe = mock.Mock()
         probe.get_running_process_names.return_value = set()
         with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.frontmost_snapshot", return_value=("", set())
+        ), mock.patch(
             "launcher.launched_time.time.monotonic", return_value=90.0
         ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
             asyncio.run(run_launched_time_loop(host, stop_evt))
@@ -1844,6 +1848,8 @@ class LaunchedAutoStopTests(unittest.TestCase):
         probe = mock.Mock()
         probe.get_running_process_names.return_value = set()
         with mock.patch("launcher.launched_time.PosixProcessProbe", return_value=probe), mock.patch(
+            "launcher.launched_time.frontmost_snapshot", return_value=("", set())
+        ), mock.patch(
             "launcher.launched_time.time.monotonic", return_value=500.0
         ), mock.patch("launcher.launched_time.asyncio.sleep", _sleep):
             asyncio.run(run_launched_time_loop(host, stop_evt))

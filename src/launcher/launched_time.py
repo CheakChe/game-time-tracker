@@ -3,6 +3,8 @@
 Каркас цикла общий с живым трекингом Windows (`game_loop.run_game_loop`).
 Здесь только платформенный тик: без захвата экрана и без OCR. На macOS
 передний план пишется как GAMEPLAY, простой клавиатуры, мыши и геймпада — как AFK.
+Снимок переднего плана один на тик. Quartz и HID читаются только у игры
+на переднем плане, поэтому свёрнутая игра чужой геймпад в AFK не берёт.
 
 Автозапуск по кнопке «Играть» останавливается сам: 90 с, если процесс так и
 не появился, и 3 с после закрытия всех игр. Ручной учёт крутится, пока его
@@ -24,7 +26,7 @@ from launcher.game_loop import (
     finalize_tracker,
     run_game_loop,
 )
-from launcher.macos_presence import current_presence
+from launcher.macos_presence import current_presence, frontmost_snapshot
 from launcher.process_match import runtime_match_profile
 from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
 from tracker.engine import GameTimeTracker
@@ -67,6 +69,8 @@ class _LaunchedTimePlatform:
         self._probe = PosixProcessProbe()
         self._screen = _NoScreenCapture()
         self._running: Set[str] = set()
+        self._front_name = ""
+        self._front_markers: Set[str] = set()
 
     def now(self) -> float:
         return time.monotonic()
@@ -75,10 +79,12 @@ class _LaunchedTimePlatform:
         return _enabled_games(self._host)
 
     def observe(self, now_m: float) -> None:
+        """Процессы и передний план. AppKit и cmdline читаются один раз на тик."""
         running = self._probe.get_running_process_names()
         self._running = running
         self._host._last_running_procs = running
         self._host._last_procs_ts = now_m
+        self._front_name, self._front_markers = frontmost_snapshot()
 
     def running_slugs(self, games: Dict[str, GameProfile]) -> Set[str]:
         """Slug игр, чей процесс или jar/dll сейчас запущен.
@@ -116,6 +122,7 @@ class _LaunchedTimePlatform:
         stop_evt: threading.Event,
     ) -> List[str]:
         finished: List[str] = []
+        front = (self._front_name, self._front_markers)
         for slug, tracker in active:
             if stop_evt.is_set():
                 break
@@ -130,6 +137,7 @@ class _LaunchedTimePlatform:
                     float(tracker.profile.idle_timeout_sec),
                     stick_deadzone=int(tracker.profile.gamepad_stick_deadzone),
                     trigger_deadzone=int(tracker.profile.gamepad_trigger_deadzone),
+                    front=front,
                 ),
             )
             apply_tick_sample(

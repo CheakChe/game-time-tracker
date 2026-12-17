@@ -8,7 +8,10 @@
 Если это java, javaw или dotnet, к сравнению добавляются jar/dll только
 этого процесса: они живут в RAM и не пишутся в журнал.
 Простой — минимум из клавиатуры/мыши (Quartz) и геймпада (IOHID), как
-`WindowsSystemProbe.get_idle_seconds` с XInput. Менеджер HID создаётся
+`WindowsSystemProbe.get_idle_seconds` с XInput. Quartz и IOHID вызываются
+только когда эта игра на переднем плане: свёрнутая игра их не опрашивает,
+и нажатие геймпада в другом окне не двигает отметку простоя.
+Менеджер HID создаётся
 на потоке, который его опрашивает, и снимается с run loop до выхода
 этого потока: следующий запуск трекинга — новый поток и новый менеджер.
 Менеджер с чужого run loop не читается. Цикл прокручивается перед
@@ -44,6 +47,7 @@ __all__ = [
     "current_presence",
     "describe_presence",
     "frontmost_process_name",
+    "frontmost_snapshot",
     "idle_seconds",
     "release_gamepad_monitor",
     "set_gamepad_unavailable_hook",
@@ -151,6 +155,22 @@ def _front_is_this_game(front: str, names: Set[str], markers: Set[str]) -> bool:
     return front in names or not set(markers).isdisjoint(names)
 
 
+def _is_front_game(
+    process_names: Iterable[str],
+    running_procs: Iterable[str],
+    front_name: str,
+    front_markers: Iterable[str] = (),
+) -> bool:
+    """Игра запущена и сейчас на переднем плане. Чужой java/dotnet сюда не проходит."""
+    names = {str(name).strip().lower() for name in process_names if str(name).strip()}
+    running = {str(name).strip().lower() for name in running_procs}
+    if not process_names_match(names, running):
+        return False
+    front = str(front_name or "").strip().lower()
+    markers = {str(item).strip().lower() for item in front_markers if str(item).strip()}
+    return _front_is_this_game(front, names, markers)
+
+
 def describe_presence(
     process_names: Iterable[str],
     running_procs: Iterable[str],
@@ -166,13 +186,7 @@ def describe_presence(
     Имя java, javaw или dotnet в списке профиля само по себе передний план не даёт.
     Сюда приходит уже посчитанный простой. Нечисло даёт метку idle.
     """
-    names = {str(name).strip().lower() for name in process_names if str(name).strip()}
-    running = {str(name).strip().lower() for name in running_procs}
-    if not process_names_match(names, running):
-        return ""
-    front = str(front_name or "").strip().lower()
-    markers = {str(item).strip().lower() for item in front_markers if str(item).strip()}
-    if not _front_is_this_game(front, names, markers):
+    if not _is_front_game(process_names, running_procs, front_name, front_markers):
         return ""
     try:
         limit = float(idle_limit_sec)
@@ -217,6 +231,28 @@ def frontmost_process_name() -> str:
     """Имя исполняемого файла приложения на переднем плане. Вне macOS — пустая строка."""
     name, _pid = _frontmost_application()
     return name
+
+
+def frontmost_snapshot() -> Tuple[str, Set[str]]:
+    """Имя и jar/dll переднего приложения. Вне macOS — пустые имя и маркеры.
+
+    Учёт запуска снимает этот снимок один раз за тик и передаёт его в
+    `current_presence`, чтобы AppKit и cmdline java/dotnet не читались
+    заново для каждой активной игры.
+    """
+    global _presence_error_logged
+    if not IS_MACOS:
+        return "", set()
+    try:
+        front_name, front_pid = _frontmost_application()
+        return front_name, _frontmost_runtime_markers(front_name, front_pid)
+    except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        if not _presence_error_logged:
+            _presence_error_logged = True
+            _presence_log(
+                f"[PRESENCE] Фокус macOS недоступен, остаётся учёт запуска: {type(exc).__name__}"
+            )
+        return "", set()
 
 
 def _frontmost_runtime_markers(process_name: str, pid: int) -> Set[str]:
@@ -670,23 +706,34 @@ def current_presence(
     *,
     stick_deadzone: int = 7849,
     trigger_deadzone: int = 30,
+    front: Optional[Tuple[str, Iterable[str]]] = None,
 ) -> str:
     """Метка фокуса для цикла учёта запуска. На Windows и Linux всегда пустая.
 
     stick_deadzone и trigger_deadzone — пороги профиля, те же числа, что у XInput.
+    front — снимок (имя, jar/dll) с этого тика. Без него снимок читается здесь.
+    Quartz и IOHID опрашиваются только если эта игра на переднем плане:
+    свёрнутая игра системный простой не читает и отметку геймпада не двигает.
     """
     global _presence_error_logged
     if not IS_MACOS:
         return ""
     try:
-        front_name, front_pid = _frontmost_application()
+        if front is None:
+            front_name, front_markers = frontmost_snapshot()
+        else:
+            front_name, front_markers = front
+        names = tuple(process_names)
+        markers = tuple(front_markers)
+        if not _is_front_game(names, running_procs, front_name, markers):
+            return ""
         return describe_presence(
-            process_names,
+            names,
             running_procs,
             idle_limit_sec,
             front_name,
             _session_idle_seconds(stick_deadzone, trigger_deadzone),
-            _frontmost_runtime_markers(front_name, front_pid),
+            markers,
         )
     except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
         if not _presence_error_logged:

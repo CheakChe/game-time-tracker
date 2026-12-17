@@ -12,6 +12,7 @@ from tracker.macos_probe import (
     current_presence,
     describe_presence,
     frontmost_process_name,
+    frontmost_snapshot,
     idle_seconds,
     release_gamepad_monitor,
     set_gamepad_unavailable_hook,
@@ -22,6 +23,7 @@ __all__ = [
     "current_presence",
     "describe_presence",
     "frontmost_process_name",
+    "frontmost_snapshot",
     "idle_seconds",
     "release_gamepad_monitor",
 ]

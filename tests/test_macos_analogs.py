@@ -89,8 +89,117 @@ class MacosPresenceTests(unittest.TestCase):
                 )
             self.assertEqual(mark, "front")
             session_idle.assert_called_once_with(111, 9)
+
+            presence._reset_gamepad_idle()
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch.object(
+                presence, "_frontmost_application", return_value=("Finder", 3)
+            ), mock.patch.object(presence, "_frontmost_runtime_markers", return_value=set()), mock.patch.object(
+                presence, "_connected_gamepad_samples", return_value=[(1, 0, 0, 0, 0, 0, 0)]
+            ) as hid, mock.patch.object(presence, "idle_seconds", return_value=0.0) as quartz:
+                hidden = presence.current_presence(["hades"], {"hades"}, 30)
+            self.assertEqual(hidden, "")
+            hid.assert_not_called()
+            quartz.assert_not_called()
+            self.assertIsNone(presence._gamepad_idle_seconds())
         finally:
             presence._reset_gamepad_idle()
+
+    def test_background_gamepad_does_not_reset_afk_when_game_returns(self) -> None:
+        """Нажатие геймпада, пока игра свёрнута, не обновляет простой и не держит GAMEPLAY."""
+        import tracker.macos_probe as presence
+
+        presence._reset_gamepad_idle()
+        clock = {"now": 5000.0}
+        polls = {"n": 0}
+        hidden_phase = {"on": True}
+
+        def _mono() -> float:
+            return clock["now"]
+
+        def _samples() -> list:
+            polls["n"] += 1
+            if hidden_phase["on"]:
+                return [(1, 0, 0, 0, 0, 0, 0)]
+            return [(0, 0, 0, 0, 0, 0, 0)]
+
+        try:
+            with mock.patch.object(presence, "IS_MACOS", True), mock.patch(
+                "tracker.macos_probe.time.monotonic", _mono
+            ), mock.patch.object(presence, "idle_seconds", return_value=90.0), mock.patch.object(
+                presence, "_connected_gamepad_samples", side_effect=_samples
+            ):
+                hidden = presence.current_presence(
+                    ["hades"], {"hades"}, 30, front=("Finder", set())
+                )
+                self.assertEqual(hidden, "")
+                self.assertEqual(polls["n"], 0)
+                hidden_phase["on"] = False
+                clock["now"] = 5010.0
+                back = presence.current_presence(
+                    ["hades"], {"hades"}, 30, front=("hades", set())
+                )
+            self.assertEqual(back, "idle")
+            self.assertEqual(polls["n"], 1)
+        finally:
+            presence._reset_gamepad_idle()
+
+    def test_front_snapshot_is_once_per_tick_and_idle_only_for_that_game(self) -> None:
+        """Две запущенные игры: AppKit один раз, Quartz и HID только у той, что на переднем плане."""
+        import launcher.launched_time as launched_time
+        import tracker.macos_probe as presence
+
+        host = mock.Mock()
+        platform = launched_time._LaunchedTimePlatform(host)
+        platform._probe = mock.Mock()
+        platform._probe.get_running_process_names.return_value = {"hades", "celeste"}
+        snapshots = {"n": 0}
+        idle_calls: list[tuple[int, int]] = []
+
+        def _snap() -> tuple[str, set[str]]:
+            snapshots["n"] += 1
+            return "hades", set()
+
+        def _idle(stick: int, trigger: int) -> float:
+            idle_calls.append((stick, trigger))
+            return 1.0
+
+        class _Tick:
+            def __init__(self, name: str, stick: int) -> None:
+                self.profile = GameProfile(
+                    process_name=name,
+                    gamepad_stick_deadzone=stick,
+                    gamepad_trigger_deadzone=9,
+                    idle_timeout_sec=30,
+                )
+                self.debug = False
+                self.seen = ""
+
+            async def step(self, **kwargs: object) -> GameState:
+                self.seen = str(kwargs.get("presence") or "")
+                return GameState.UNFOCUSED
+
+        hades = _Tick("hades", 111)
+        celeste = _Tick("celeste", 222)
+        with mock.patch.object(presence, "IS_MACOS", True), mock.patch.object(
+            launched_time, "frontmost_snapshot", _snap
+        ), mock.patch.object(presence, "_session_idle_seconds", _idle), mock.patch.object(
+            launched_time, "apply_tick_sample", return_value=0.0
+        ):
+            platform.observe(1.0)
+            platform.observe(2.0)
+            asyncio.run(
+                platform.tick(
+                    [("hades", hades), ("celeste", celeste)],
+                    {},
+                    {},
+                    threading.Event(),
+                )
+            )
+        self.assertEqual(snapshots["n"], 2)
+        self.assertEqual(idle_calls, [(111, 9)])
+        self.assertEqual(hades.seen, "front")
+        self.assertEqual(celeste.seen, "")
+        self.assertEqual(host._last_running_procs, {"hades", "celeste"})
 
     def test_imported_quartz_call_failure_is_logged_and_counts_as_idle(self) -> None:
         """Сбой уже импортированного Quartz не выглядит как активная игра и один раз пишется в лог."""
