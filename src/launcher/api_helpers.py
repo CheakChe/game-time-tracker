@@ -20,7 +20,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from library.manager import GameLibraryManager
 from library.metadata import fetch_and_cache_metadata
-from launcher.runtime import send_win32_wm_close
+from launcher.process_match import matching_game_processes, runtime_match_profile
+from launcher.runtime import boot_log, send_win32_wm_close
 from library.models import (
     GameMeta,
     ScannedGame,
@@ -34,14 +35,15 @@ from library.models import (
     validate_slug,
 )
 from library.scanners import _pick_newer_version, resolve_game_install_dir
-from tracker.capture import IS_WINDOWS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 from tracker.engine import GameTimeTracker
 from tracker.io_utils import read_text_bounded, has_symlink_in_path, is_unc_or_control_path
 from tracker.models import PROFILE_JSON_MAX_BYTES, GameProfile
 from tracker.state import GameState, state_str
+from tracker.system_probe import process_names_match
 
 __all__ = [
-    "copy_text_to_windows_clipboard",
+    "copy_text_to_clipboard",
     "build_llm_profile_prompt",
     "PROFILE_JSON_MAX_BYTES",
     "annotate_scanned_games",
@@ -289,8 +291,15 @@ def compute_live_game_status(
     tr: Optional[GameTimeTracker],
     tracking_running: bool,
     running_procs: Set[str],
+    meta: object | None = None,
 ) -> Tuple[str, bool]:
-    """Возвращает (live_state_label, is_running) для игры."""
+    """Возвращает (live_state_label, is_running) для игры.
+
+    Имена процесса те же, что у учёта запуска: на macOS .exe и лаунчер
+    сопоставляются Mach-O, jar или dll. Общий basename не включает чужую
+    версию, если у обеих сторон есть хвост пути.
+    """
+    match_prof = runtime_match_profile(meta, prof)
     if tr is not None:
         live_st = state_str(tr.current_state)
     elif not prof.enabled:
@@ -302,7 +311,7 @@ def compute_live_game_status(
     has_title_filter = bool(str(getattr(prof, "window_title_filter", "") or "").strip())
     is_run = (
         (tr is not None and tr.current_state != GameState.NOT_RUNNING)
-        or (not has_title_filter and any(p in running_procs for p in prof.all_process_names()))
+        or (not has_title_filter and process_names_match(match_prof.all_process_names(), running_procs))
     )
     return live_st, is_run
 
@@ -370,7 +379,7 @@ def annotate_scanned_games(lib: GameLibraryManager, scanned: Sequence[ScannedGam
             if not m_meta.install_dir and bool(g.install_dir) and is_safe_local_dir_path(g.install_dir):
                 reasons.append("папка установки")
             if not m_meta.executable_path and bool(g.executable_path) and is_safe_local_executable_path(g.executable_path):
-                reasons.append("путь к .exe")
+                reasons.append("путь к исполняемому файлу")
             if m_meta.size_bytes <= 0 and g.size_bytes > 0:
                 reasons.append("размер на диске")
             if not m_meta.last_updated and bool(g.last_updated):
@@ -542,7 +551,7 @@ def apply_meta_settings_update(meta: GameMeta, m_in: Dict[str, Any]) -> Tuple[bo
         new_exe = str(m_in["executable_path"]).strip().strip('"').strip("'").strip()
         if new_exe and not is_safe_local_executable_path(new_exe):
             return False, api_err(
-                "Недопустимый путь к исполняемому файлу (сетевые UNC-пути и скрипты запрещены).",
+                "Недопустимый путь к исполняемому файлу (сетевые UNC-пути, скрипты и системные интерпретаторы запрещены).",
                 code="invalid_path",
             )
         if new_exe != meta.executable_path:
@@ -586,14 +595,18 @@ def close_game_processes(
     force: bool = False,
     invalidate_procs_cb: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
-    """Мягко (WM_CLOSE/terminate) или принудительно (kill) завершает процессы игры."""
-    try:
-        import psutil
+    """Мягко (WM_CLOSE/terminate) или принудительно (kill) завершает процессы игры.
 
-        matched = [
-            p for p in psutil.process_iter(["pid", "name"])
-            if prof.matches_process(p.info.get("name"))
-        ]
+    Совпадение то же, что у живого статуса: эффективное имя и jar/dll из cmdline.
+    Хвост пути не даёт закрыть чужую версию с тем же basename.
+    """
+    try:
+        from tracker import system_probe
+
+        psutil_mod = system_probe.psutil
+        if psutil_mod is None:
+            return api_err("Модуль psutil недоступен.")
+        matched = matching_game_processes(meta, prof)
         if not matched:
             if invalidate_procs_cb is not None:
                 invalidate_procs_cb()
@@ -606,9 +619,9 @@ def close_game_processes(
                 for p in matched:
                     try:
                         p.terminate()
-                    except (psutil.Error, OSError):
+                    except (psutil_mod.Error, OSError):
                         pass
-            _, alive = psutil.wait_procs(matched, timeout=5.0)
+            _, alive = psutil_mod.wait_procs(matched, timeout=5.0)
             if invalidate_procs_cb is not None:
                 invalidate_procs_cb()
             if not alive:
@@ -621,13 +634,13 @@ def close_game_processes(
         for p in matched:
             try:
                 p.terminate()
-            except (psutil.Error, OSError):
+            except (psutil_mod.Error, OSError):
                 pass
-        _, alive = psutil.wait_procs(matched, timeout=3.0)
+        _, alive = psutil_mod.wait_procs(matched, timeout=3.0)
         for p in alive:
             try:
                 p.kill()
-            except (psutil.Error, OSError):
+            except (psutil_mod.Error, OSError):
                 pass
         if invalidate_procs_cb is not None:
             invalidate_procs_cb()
@@ -646,6 +659,8 @@ _STORE_DISPLAY_RU = {
     "ubisoft": "Ubisoft Connect",
     "ea": "EA App",
     "itch": "Itch.io",
+    "minecraft": "Minecraft",
+    "horizon": "Horizon",
     "emulator": "Эмулятор",
     "manual": "Вручную (локальная установка)",
 }
@@ -730,10 +745,64 @@ def build_llm_profile_prompt(meta: GameMeta, prof: GameProfile) -> str:
     return prompt
 
 
-def copy_text_to_windows_clipboard(text: str) -> bool:
-    """Копирует Unicode-текст напрямую в системный буфер обмена Windows (CF_UNICODETEXT)."""
-    if sys.platform != "win32":
+def copy_text_to_clipboard(text: str) -> bool:
+    """Кладёт Unicode-текст в системный буфер обмена.
+
+    Windows — CF_UNICODETEXT. macOS — NSPasteboard; если AppKit недоступен
+    или запись не удалась, текст уходит в /usr/bin/pbcopy. На остальных ОС
+    возвращает False: фронтенд тогда пробует navigator.clipboard.
+    """
+    payload = str(text or "")
+    if IS_WINDOWS:
+        return _copy_text_to_windows_clipboard(payload)
+    if IS_MACOS:
+        if _copy_text_to_macos_pasteboard(payload):
+            return True
+        return _copy_text_via_pbcopy(payload)
+    return False
+
+
+def _copy_text_to_macos_pasteboard(text: str) -> bool:
+    """Пишет текст в общий NSPasteboard. False — повод вызвать pbcopy."""
+    try:
+        from AppKit import NSPasteboard
+        from Foundation import NSString
+    except ImportError as exc:
+        boot_log(f"[CLIP] AppKit недоступен, буфер через pbcopy: {exc.__class__.__name__}")
         return False
+    try:
+        pasteboard = NSPasteboard.generalPasteboard()
+        pasteboard.clearContents()
+        wrote = pasteboard.writeObjects_([NSString.stringWithString_(text)])
+        return bool(wrote)
+    except Exception as exc:
+        boot_log(f"[CLIP] NSPasteboard не записал текст: {exc.__class__.__name__}")
+        return False
+
+
+def _copy_text_via_pbcopy(text: str) -> bool:
+    """Кладёт UTF-8 в буфер через /usr/bin/pbcopy, без shell."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pbcopy"],
+            input=text.encode("utf-8"),
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        boot_log(f"[CLIP] pbcopy не выполнен: {exc.__class__.__name__}")
+        return False
+    if proc.returncode != 0:
+        boot_log(f"[CLIP] pbcopy завершился с кодом {proc.returncode}")
+        return False
+    return True
+
+
+def _copy_text_to_windows_clipboard(text: str) -> bool:
+    """Копирует Unicode-текст напрямую в системный буфер обмена Windows (CF_UNICODETEXT)."""
     import ctypes
 
     cf_unicodetext = 13

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .io_utils import iter_jsonl_records
-from .state import GameState
+from .state import GameState, as_play_state
 from .timeline_crud import parse_iso_safe
 
 __all__ = [
@@ -55,6 +55,7 @@ def _is_real_state(
     inv_val = inv_map[game_key_low] if (game_key_low and game_key_low in inv_map) else inv_map.get(proc_low, True)
     cut_val = cut_map[game_key_low] if (game_key_low and game_key_low in cut_map) else cut_map.get(proc_low, True)
     cs_entry = cs_map[game_key_low] if (game_key_low and game_key_low in cs_map) else cs_map.get(proc_low, {})
+    state = as_play_state(state)
     return (
         state == GameState.GAMEPLAY.value
         or (state == GameState.INVENTORY.value and inv_val)
@@ -321,9 +322,14 @@ def _load_smoothed_records(
             elif process_filter_low and proc_low != process_filter_low:
                 continue
 
-            if gkey:
+            raw_state = str(rec.get("state") or "")
+            play_state = as_play_state(raw_state)
+            if gkey or (rec.get("type") == "interval" and play_state != raw_state):
                 rec = dict(rec)
-                rec["_game_key"] = gkey
+                if gkey:
+                    rec["_game_key"] = gkey
+                if play_state != raw_state:
+                    rec["state"] = play_state
             dedup_scope = gkey.lower() if gkey else proc_low
 
             if rec.get("type") == "interval":
@@ -511,8 +517,13 @@ def _compute_streaks_and_heatmap(
     today_date: date,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    color_by: str = "real_play",
 ) -> Tuple[int, int, Optional[Dict], List[Dict]]:
-    """Считает текущий/максимальный стрик по дням, лучший день и календарь активности по неделям (Пн–Вс)."""
+    """Считает стрики, лучший день и календарь по неделям (Пн–Вс).
+
+    color_by="real_play" — интенсивность клеток по чистой игре (Windows и macOS).
+    color_by="launched" — по времени запуска, если ОС не опрашивает фокус.
+    """
     active_days = sorted(d for d, v in by_day.items() if v["real_play_sec"] >= 60.0 or v["launched_sec"] >= 60.0)
     longest_streak = 0
     cur_streak = 0
@@ -537,8 +548,14 @@ def _compute_streaks_and_heatmap(
 
     best_day_entry = None
     if by_day:
-        bd_k, bd_v = max(by_day.items(), key=lambda kv: kv[1]["real_play_sec"])
-        best_day_entry = {"day": bd_k, "real_play_sec": round(bd_v["real_play_sec"], 1), "deaths": int(bd_v["deaths"])}
+        best_metric = "launched_sec" if color_by == "launched" else "real_play_sec"
+        bd_k, bd_v = max(by_day.items(), key=lambda kv: float(kv[1].get(best_metric, 0.0)))
+        best_day_entry = {
+            "day": bd_k,
+            "real_play_sec": round(float(bd_v.get("real_play_sec", 0.0)), 1),
+            "launched_sec": round(float(bd_v.get("launched_sec", 0.0)), 1),
+            "deaths": int(bd_v["deaths"]),
+        }
 
     parsed_from = _parse_iso_day(date_from)
     parsed_to = _parse_iso_day(date_to)
@@ -562,8 +579,14 @@ def _compute_streaks_and_heatmap(
 
     start_iso = range_start.strftime("%Y-%m-%d")
     end_iso = range_end.strftime("%Y-%m-%d")
-    max_day_real = max(
-        (float(v["real_play_sec"]) for d_k, v in by_day.items() if start_iso <= d_k <= end_iso),
+    color_launched = color_by == "launched"
+    metric_key = "launched_sec" if color_launched else "real_play_sec"
+    max_day_metric = max(
+        (
+            float(v.get(metric_key, 0.0) if color_launched else v["real_play_sec"])
+            for d_k, v in by_day.items()
+            if start_iso <= d_k <= end_iso
+        ),
         default=0.0,
     )
     heatmap: List[Dict] = []
@@ -575,25 +598,31 @@ def _compute_streaks_and_heatmap(
         if in_range:
             dv = by_day.get(d_str)
             rsec = float(dv["real_play_sec"]) if dv else 0.0
+            lsec = float(dv.get("launched_sec", 0.0)) if dv else 0.0
             dths = int(dv["deaths"]) if dv else 0
-            if rsec <= 0:
+            shown = lsec if color_launched else rsec
+            if shown <= 0:
                 lvl = 0
-            elif max_day_real <= 0:
+            elif max_day_metric <= 0:
                 lvl = 1
             else:
-                ratio = rsec / max_day_real
+                ratio = shown / max_day_metric
                 lvl = 1 if ratio < 0.25 else (2 if ratio < 0.5 else (3 if ratio < 0.8 else 4))
         else:
             rsec = 0.0
+            lsec = 0.0
             dths = 0
             lvl = 0
-        heatmap.append({
+        cell = {
             "day": d_str,
             "real_play_sec": round(rsec, 1),
             "deaths": dths,
             "level": lvl,
             "in_range": in_range,
-        })
+        }
+        if color_launched:
+            cell["launched_sec"] = round(lsec, 1)
+        heatmap.append(cell)
 
     return current_streak, longest_streak, best_day_entry, heatmap
 

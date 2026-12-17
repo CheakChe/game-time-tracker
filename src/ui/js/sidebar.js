@@ -232,7 +232,7 @@ function renderLibFilterPopover() {
   const body = document.getElementById("libFilterBody");
   if (!body) return;
   const f = STATE.libFilters;
-  const stores = ["steam", "epic", "gog", "xbox", "ubisoft", "ea", "itch", "emulator", "manual"];
+  const stores = ["steam", "epic", "gog", "xbox", "ubisoft", "ea", "itch", "minecraft", "horizon", "emulator", "manual"];
   const states = [
     "running", "installed", "uninstalled", "played", "unplayed",
     "completed", "uncompleted", "rated", "favorite", "tracked", "hltb",

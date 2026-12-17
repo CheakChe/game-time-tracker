@@ -6,7 +6,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from ..models import IS_WINDOWS, ScannedGame, slugify
+from tracker.platform_gate import IS_WINDOWS
+
+from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .base import _read_text_bounded
 from .fs_probe import (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import struct
 import tempfile
@@ -797,6 +798,550 @@ class TestScannersAndMetadata(unittest.TestCase):
             lib_net.set_network_policy(**prev)
 
 
+    def test_macos_store_locations_and_gog_galaxy_installed(self):
+        """macOS: Steam/Epic/GOG ищутся в Application Support, установленные игры GOG читаются из galaxy-2.0.db."""
+        from unittest import mock
+        from library.scanners.base import find_gog_galaxy_db, find_steam_roots
+        from library.scanners.epic import _discover_epic_paths
+        from library.scanners.fs_probe import _guess_macos_app
+        from library.scanners.gog import _scan_gog_galaxy_installed
+        from library.scanners.steam import parse_steam_acf_file
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            steam = home / "Library" / "Application Support" / "Steam"
+            steam.mkdir(parents=True)
+            with mock.patch("library.scanners.base.IS_MACOS", True), mock.patch("library.scanners.base.IS_WINDOWS", False), mock.patch("library.scanners.base.Path.home", return_value=home):
+                self.assertEqual(find_steam_roots(), [steam])
+                dbs = find_gog_galaxy_db()
+            self.assertIn(home / "Library" / "Application Support" / "GOG.com" / "Galaxy" / "storage" / "galaxy-2.0.db", dbs)
+            self.assertIn(Path("/Users/Shared/GOG.com/Galaxy/storage/galaxy-2.0.db"), dbs)
+            self.assertIn(Path("/Users/Shared/GOG.com/Galaxy/Storage/galaxy-2.0.db"), dbs)
+
+            with mock.patch("library.scanners.epic.IS_MACOS", True), mock.patch("library.scanners.epic.Path.home", return_value=home):
+                manifest_dirs, dat_files = _discover_epic_paths()
+            support = home / "Library" / "Application Support" / "Epic"
+            self.assertIn(support / "EpicGamesLauncher" / "Data" / "Manifests", manifest_dirs)
+            self.assertIn(support / "Epic Games Launcher" / "Data" / "Manifests", manifest_dirs)
+            self.assertIn(support / "EpicGamesLauncher" / "Data" / "LauncherInstalled.dat", dat_files)
+
+            install = home / "steamapps" / "common" / "Demo"
+            (install / "Demo.app").mkdir(parents=True)
+            acf = home / "steamapps" / "appmanifest_42.acf"
+            acf.write_text('"appid" "42" "name" "Demo Game" "installdir" "Demo"\n', encoding="utf-8")
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
+            ):
+                scanned = parse_steam_acf_file(acf)
+            self.assertIsNotNone(scanned)
+            self.assertEqual(scanned.process_name, "Demo.app")
+            self.assertEqual(scanned.launch_uri, "steam://rungameid/42")
+
+            app_dir = home / "Library" / "Application Support" / "GOG.com" / "Galaxy" / "storage"
+            app_dir.mkdir(parents=True)
+            dbp = app_dir / "galaxy-2.0.db"
+            conn = sqlite3.connect(dbp)
+            conn.execute("CREATE TABLE LimitedDetails (productId INTEGER, title TEXT)")
+            conn.execute("CREATE TABLE InstalledBaseProducts (productId INTEGER, installationPath TEXT)")
+            conn.execute("CREATE TABLE GameTimes (releaseKey TEXT, minutesInGame INTEGER)")
+            conn.execute("INSERT INTO LimitedDetails VALUES (77, 'Hollow Knight')")
+            conn.execute("INSERT INTO InstalledBaseProducts VALUES (77, ?)", (str(install),))
+            conn.execute("INSERT INTO GameTimes VALUES ('gog_77', 15)")
+            conn.commit()
+            conn.close()
+            (install / "Hollow Knight.app").mkdir()
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+                mock.patch("tracker.io_utils.has_symlink_in_path", return_value=False),
+            ):
+                gog_games = _scan_gog_galaxy_installed(dbp)
+            self.assertEqual(len(gog_games), 1)
+            self.assertEqual(gog_games[0].title, "Hollow Knight")
+            self.assertEqual(gog_games[0].store, "gog")
+            self.assertEqual(gog_games[0].app_id, "77")
+            self.assertEqual(gog_games[0].launch_uri, "goggalaxy://openGameView/77")
+            self.assertEqual(gog_games[0].store_playtime_sec, 900)
+            self.assertEqual(gog_games[0].process_name, "Hollow Knight.app")
+
+            with mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False):
+                found_apps = _guess_macos_app(str(install), "Demo Game")
+            self.assertEqual(found_apps[1], "Demo.app")
+
+            from library.manager import GameLibraryManager
+            from library.models import GameMeta
+            from library.scanners.fs_probe import is_game_installed
+
+            bundle = install / "Demo.app"
+            installed = GameMeta(
+                slug="demo",
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(bundle),
+                install_dir=str(install),
+            )
+            self.assertTrue(is_game_installed(installed))
+            stale = GameMeta(
+                slug="demo",
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(install / "Old Demo.app"),
+                install_dir=str(install),
+            )
+            self.assertTrue(is_game_installed(stale))
+            empty = home / "empty-install"
+            empty.mkdir()
+            missing = GameMeta(
+                slug="demo",
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(empty / "Missing.app"),
+                install_dir=str(empty),
+            )
+            self.assertFalse(is_game_installed(missing))
+
+            mgr = GameLibraryManager(home / "library")
+            meta, _prof = mgr.add_game(
+                title="Demo Game",
+                process_name="Demo",
+                executable_path=str(bundle),
+                install_dir=str(install),
+            )
+            with (
+                mock.patch("library.game_launch.IS_MACOS", True),
+                mock.patch("library.game_launch.IS_WINDOWS", False),
+                mock.patch("library.models.IS_WINDOWS", False),
+                mock.patch("library.game_launch.has_symlink_in_path", return_value=False),
+                mock.patch("library.game_launch.subprocess.Popen") as popen,
+            ):
+                ok, msg = mgr.launch_game(meta.slug)
+            self.assertTrue(ok, msg)
+            popen.assert_called_once_with(["open", str(bundle.resolve())])
+
+
+    def test_gog_galaxy_installed_fills_disk_fields_without_exe_stub(self):
+        """Galaxy на macOS берёт размер, версию и дату с диска и не подставляет .exe."""
+        import plistlib
+        import re
+        from unittest import mock
+        from library.scanners.gog import _scan_gog_galaxy_installed
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            played = home / "Hollow"
+            played.mkdir()
+            payload = played / "payload.bin"
+            payload.write_bytes(b"x" * 1000)
+            (played / "goggame-77.info").write_text(
+                json.dumps({"version": "1.5.78.11833", "gameId": "77"}),
+                encoding="utf-8",
+            )
+            app = played / "Hollow Knight.app"
+            macos = app / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            plist_path = app / "Contents" / "Info.plist"
+            plist_path.write_bytes(plistlib.dumps({
+                "CFBundleExecutable": "hollow",
+                "CFBundleName": "Hollow Knight",
+                "CFBundleShortVersionString": "9.9.9",
+            }))
+            macho = macos / "hollow"
+            macho.write_bytes(b"\xfe\xed\xfa\xcf" + b"m" * 64)
+
+            plist_only = home / "PlistOnly"
+            plist_app = plist_only / "Plist Game.app"
+            (plist_app / "Contents").mkdir(parents=True)
+            (plist_app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleShortVersionString": "2.1.0",
+                "CFBundleExecutable": "plistgame",
+            }))
+
+            missing = home / "Missing"
+            missing.mkdir()
+
+            dbp = home / "galaxy-2.0.db"
+            conn = sqlite3.connect(dbp)
+            conn.execute("CREATE TABLE LimitedDetails (productId INTEGER, title TEXT)")
+            conn.execute("CREATE TABLE InstalledBaseProducts (productId INTEGER, installationPath TEXT)")
+            conn.executemany(
+                "INSERT INTO LimitedDetails VALUES (?, ?)",
+                [(77, "Hollow Knight"), (88, "Plist Game"), (99, "Lost Title")],
+            )
+            conn.executemany(
+                "INSERT INTO InstalledBaseProducts VALUES (?, ?)",
+                [(77, str(played)), (88, str(plist_only)), (99, str(missing))],
+            )
+            conn.commit()
+            conn.close()
+
+            expected_size = (
+                payload.stat().st_size
+                + (played / "goggame-77.info").stat().st_size
+                + plist_path.stat().st_size
+                + macho.stat().st_size
+            )
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
+                mock.patch("library.scanners.gog.IS_MACOS", True),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            ):
+                games = _scan_gog_galaxy_installed(dbp)
+            by_id = {game.app_id: game for game in games}
+            hollow = by_id["77"]
+            self.assertEqual(hollow.process_name, "hollow")
+            self.assertEqual(hollow.size_bytes, expected_size)
+            self.assertEqual(hollow.version, "1.5.78.11833")
+            self.assertRegex(hollow.last_updated, r"^\d{4}-\d{2}-\d{2}$")
+            self.assertNotIn(".exe", hollow.process_name)
+
+            plist_game = by_id["88"]
+            self.assertEqual(plist_game.version, "2.1.0")
+            self.assertTrue(plist_game.executable_path.endswith("Plist Game.app"))
+            self.assertFalse(plist_game.process_name.lower().endswith(".exe"))
+
+            lost = by_id["99"]
+            self.assertEqual(lost.process_name, "lost_title.app")
+            self.assertEqual(lost.size_bytes, 0)
+            self.assertEqual(lost.version, "")
+            self.assertRegex(lost.last_updated, re.compile(r"^\d{4}-\d{2}-\d{2}$"))
+
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", False),
+                mock.patch("library.scanners.gog.IS_MACOS", False),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            ):
+                windows_stub = _scan_gog_galaxy_installed(dbp)
+            lost_win = next(game for game in windows_stub if game.app_id == "99")
+            self.assertEqual(lost_win.process_name, "lost_title.exe")
+
+
+    def test_guess_game_executable_resolves_macos_bundle(self):
+        """На macOS общий резолв берёт бандл .app и не возвращает .exe. Без macOS остаётся .exe."""
+        from unittest import mock
+        from library.scanners.fs_probe import guess_game_executable
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Demo"
+            root.mkdir()
+            (root / "Demo.app").mkdir()
+            (root / "Demo.exe").write_bytes(b"MZ" + b"0" * 1024)
+            exe_only = Path(td) / "ExeOnly"
+            exe_only.mkdir()
+            (exe_only / "Game.exe").write_bytes(b"MZ" + b"0" * 2048)
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+            ):
+                app_path, app_proc = guess_game_executable(str(root), "Demo")
+                exe_path, exe_proc = guess_game_executable(str(exe_only), "Game")
+            self.assertTrue(app_path.endswith("Demo.app"), app_path)
+            self.assertEqual(app_proc, "Demo.app")
+            self.assertEqual(exe_path, "")
+            self.assertEqual(exe_proc, "")
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", False),
+                mock.patch("library.scanners.fs_probe.has_symlink_in_path", return_value=False),
+            ):
+                win_path, win_proc = guess_game_executable(str(root), "Demo")
+            self.assertTrue(win_path.endswith("Demo.exe"), win_path)
+            self.assertEqual(win_proc, "Demo.exe")
+
+
+    def test_horizon_and_minecraft_env_dirs_reject_unc(self):
+        """APPDATA, LOCALAPPDATA, Program Files и XDG_DATA_HOME с UNC не становятся каталогом сканера."""
+        from unittest import mock
+        from tracker.io_utils import is_unc_or_control_path
+        from library.scanners.horizon import _horizon_launcher_dirs, _horizon_launcher_executable
+        from library.scanners.minecraft import _minecraft_data_dirs, _minecraft_launcher_executable
+
+        unc = r"\\evil\share"
+        env = {
+            "APPDATA": unc,
+            "LOCALAPPDATA": unc,
+            "XDG_DATA_HOME": unc,
+            "ProgramFiles(x86)": unc,
+            "PROGRAMFILES": unc,
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("library.scanners.horizon.IS_WINDOWS", True),
+            mock.patch("library.scanners.horizon.IS_MACOS", False),
+            mock.patch("library.scanners.minecraft.IS_WINDOWS", True),
+            mock.patch("library.scanners.minecraft.IS_MACOS", False),
+            mock.patch("library.scanners.horizon._safe_dir", return_value=True),
+            mock.patch("library.scanners.minecraft._safe_dir", return_value=True),
+            mock.patch("library.scanners.base._safe_file", return_value=True),
+        ):
+            self.assertEqual(_horizon_launcher_dirs(), [])
+            self.assertEqual(_horizon_launcher_executable(), "")
+            self.assertEqual(_minecraft_data_dirs(), [])
+            self.assertEqual(_minecraft_launcher_executable(), "")
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("library.scanners.horizon.IS_WINDOWS", False),
+            mock.patch("library.scanners.horizon.IS_MACOS", False),
+            mock.patch("library.scanners.horizon._safe_dir", return_value=True),
+        ):
+            dirs = _horizon_launcher_dirs()
+            self.assertEqual(len(dirs), 1)
+            self.assertFalse(is_unc_or_control_path(str(dirs[0])))
+            self.assertTrue(
+                str(dirs[0]).endswith(".local/share/horizon-launcher")
+                or str(dirs[0]).endswith(".local\\share\\horizon-launcher")
+            )
+
+
+    def test_minecraft_and_horizon_installed_versions(self):
+        """Официальный Minecraft берётся по client.jar, Horizon — по выбранной установленной версии."""
+        from datetime import datetime
+        from unittest import mock
+        from library.scanners.horizon import scan_horizon_games
+        from library.scanners.minecraft import scan_minecraft_games
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
+        ):
+            root = Path(td)
+            data_dir = root / "minecraft"
+            for version_id, with_jar in (("1.21.1", True), ("1.21.2-snapshot", False)):
+                ver = data_dir / "versions" / version_id
+                ver.mkdir(parents=True)
+                (ver / f"{version_id}.json").write_text("{}", encoding="utf-8")
+                if with_jar:
+                    (ver / f"{version_id}.jar").write_bytes(b"jar")
+            extra = data_dir / "versions" / "1.20.4"
+            extra.mkdir()
+            (extra / "1.20.4.jar").write_bytes(b"jar")
+            launcher = root / "Minecraft.app" / "Contents" / "MacOS" / "launcher"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"bin")
+
+            games = scan_minecraft_games(data_dir, launcher)
+            self.assertEqual([g.app_id for g in games], ["1.20.4", "1.21.1"])
+            self.assertEqual({g.store for g in games}, {"minecraft"})
+            self.assertEqual(games[0].title, "Minecraft 1.20.4")
+            self.assertEqual(games[0].executable_path, str(launcher))
+            from tracker.platform_gate import IS_MACOS
+            self.assertEqual(games[0].process_name, "1.20.4.jar" if IS_MACOS else "launcher")
+
+            horizon_dir = root / "horizon-launcher"
+            selected = horizon_dir / "versions" / "nightly-test"
+            selected.mkdir(parents=True)
+            (selected / ".installed").write_bytes(b"")
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / ".installed").write_bytes(b"")
+            (horizon_dir / "settings.json").write_text(
+                json.dumps({"selected": "../outside"}),
+                encoding="utf-8",
+            )
+            (horizon_dir / "instances.json").write_text(
+                json.dumps({"instances": {"horizon": {"played_secs": 120, "last_played": 1700000000}}}),
+                encoding="utf-8",
+            )
+            binary = root / "Horizon.app" / "Contents" / "MacOS" / "horizon-launcher"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"bin")
+
+            skipped = scan_horizon_games(horizon_dir, binary)
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(skipped[0].app_id, "nightly-test")
+            self.assertEqual(skipped[0].store, "horizon")
+            self.assertEqual(skipped[0].title, "Horizon")
+            self.assertEqual(skipped[0].store_playtime_sec, 120.0)
+            self.assertEqual(skipped[0].executable_path, str(binary))
+            self.assertEqual(skipped[0].last_updated, datetime.fromtimestamp(1700000000).strftime("%Y-%m-%d"))
+
+
+    def test_horizon_broken_json_is_recorded_and_not_marked_ok(self):
+        """Битый settings.json / instances.json пишется в INTEGRATION_HEALTH и не затирается record_ok."""
+        from unittest import mock
+        from library.network import INTEGRATION_HEALTH
+        from library.scanners.horizon import scan_horizon_games
+
+        def _health() -> dict:
+            for item in INTEGRATION_HEALTH.get_summary()["integrations"]:
+                if item["key"] == "horizon_local":
+                    return item
+            raise AssertionError("horizon_local")
+
+        def _layout(root: Path, settings: str | None, instances: str | None) -> tuple[Path, Path]:
+            horizon_dir = root / "horizon-launcher"
+            selected = horizon_dir / "versions" / "nightly-test"
+            selected.mkdir(parents=True)
+            (selected / ".installed").write_bytes(b"")
+            if settings is not None:
+                (horizon_dir / "settings.json").write_text(settings, encoding="utf-8")
+            if instances is not None:
+                (horizon_dir / "instances.json").write_text(instances, encoding="utf-8")
+            binary = root / "Horizon.app" / "Contents" / "MacOS" / "horizon-launcher"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"bin")
+            return horizon_dir, binary
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("library.scanners.base.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
+        ):
+            root = Path(td)
+            try:
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(root / "broken-settings", "{", None)
+                games = scan_horizon_games(horizon_dir, binary)
+                broken = _health()
+                self.assertEqual([g.app_id for g in games], ["nightly-test"])
+                self.assertEqual(games[0].store_playtime_sec, 0.0)
+                self.assertEqual(broken["ok_count"], ok_before)
+                self.assertGreaterEqual(broken["consecutive_errors"], 1)
+                self.assertEqual(broken["last_category"], "parse_error")
+                self.assertIn("settings.json", broken["last_error"])
+                self.assertIn("settings.json", broken["last_context"])
+
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(
+                    root / "broken-instances",
+                    json.dumps({"selected": "nightly-test"}),
+                    "[]",
+                )
+                games = scan_horizon_games(horizon_dir, binary)
+                broken = _health()
+                self.assertEqual(games[0].app_id, "nightly-test")
+                self.assertEqual(games[0].store_playtime_sec, 0.0)
+                self.assertEqual(broken["ok_count"], ok_before)
+                self.assertGreaterEqual(broken["consecutive_errors"], 1)
+                self.assertEqual(broken["last_category"], "parse_error")
+                self.assertIn("instances.json", broken["last_error"])
+
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(root / "missing-json", None, None)
+                games = scan_horizon_games(horizon_dir, binary)
+                healthy = _health()
+                self.assertEqual(games[0].app_id, "nightly-test")
+                self.assertEqual(games[0].store_playtime_sec, 0.0)
+                self.assertEqual(healthy["ok_count"], ok_before + 1)
+                self.assertEqual(healthy["consecutive_errors"], 0)
+
+                INTEGRATION_HEALTH.clear()
+                ok_before = _health()["ok_count"]
+                horizon_dir, binary = _layout(
+                    root / "valid-json",
+                    json.dumps({"selected": "nightly-test"}),
+                    json.dumps({"instances": {"horizon": {"played_secs": 15, "last_played": 1700000000}}}),
+                )
+                games = scan_horizon_games(horizon_dir, binary)
+                healthy = _health()
+                self.assertEqual(games[0].store_playtime_sec, 15.0)
+                self.assertEqual(healthy["ok_count"], ok_before + 1)
+                self.assertEqual(healthy["consecutive_errors"], 0)
+            finally:
+                INTEGRATION_HEALTH.clear()
+
+
+    def test_macos_bundle_process_name_matches_psutil(self):
+        """Бандл без суффикса .app и .app с Mach-O дают имя процесса, а не stardew_valley.exe / Foo.app."""
+        from unittest import mock
+        from library.scanners.fs_probe import _guess_macos_app, macos_launch_process_names
+
+        macho = b"\xcf\xfa\xed\xfe" + b"\x00" * 64
+        plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>StardewValley</string>
+<key>CFBundleName</key><string>Stardew Valley</string>
+</dict></plist>
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Stardew Valley"
+            macos = root / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            (root / "Contents" / "Info.plist").write_text(plist, encoding="utf-8")
+            (macos / "StardewValley").write_text("#!/bin/bash\n", encoding="utf-8")
+            (macos / "Stardew Valley").write_bytes(macho)
+            terraria = Path(td) / "Terraria" / "Terraria.app" / "Contents" / "MacOS"
+            terraria.mkdir(parents=True)
+            (terraria.parent / "Info.plist").write_text(
+                plist.replace("StardewValley", "Terraria").replace("Stardew Valley", "Terraria"),
+                encoding="utf-8",
+            )
+            (terraria / "Terraria").write_text("#!/bin/bash\n", encoding="utf-8")
+            (terraria / "Terraria.bin.osx").write_bytes(macho)
+            with (
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+                mock.patch("library.scanners.store_clients.has_symlink_in_path", return_value=False),
+            ):
+                bundle, proc = _guess_macos_app(str(root), "Stardew Valley")
+                self.assertEqual(Path(bundle).name, "Stardew Valley")
+                self.assertEqual(proc, "Stardew Valley")
+                aliases = macos_launch_process_names(str(root), "", "stardew_valley.exe")
+                self.assertEqual(aliases[0], "Stardew Valley")
+                self.assertIn("StardewValley", aliases)
+                app_bundle, app_proc = _guess_macos_app(str(Path(td) / "Terraria"), "Terraria")
+                self.assertTrue(app_bundle.endswith("Terraria.app"))
+                self.assertEqual(app_proc, "Terraria")
+                app_aliases = macos_launch_process_names(
+                    str(Path(td) / "Terraria"),
+                    str(Path(td) / "Terraria" / "Terraria.app"),
+                    "Terraria.app",
+                )
+                self.assertEqual(app_aliases[0], "Terraria")
+                self.assertIn("Terraria.bin.osx", app_aliases)
+                self.assertIn("Terraria.bin.os", app_aliases)
+                kept = macos_launch_process_names(str(root), "", "Stardew Valley")
+                self.assertEqual(kept, [])
+
+
+    def test_macos_bundle_plist_symlink_and_declared_executable(self):
+        """Симлинк Info.plist не делает папку бандлом, а CFBundleExecutable выбирает файл внутри .app."""
+        import plistlib
+        from unittest import mock
+        from library.scanners.macos_bundle import _is_macos_bundle, is_macos_app_bundle, macos_bundle_executable
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valley = root / "Stardew Valley"
+            (valley / "Contents").mkdir(parents=True)
+            real_plist = root / "real.plist"
+            real_plist.write_text("not a link", encoding="utf-8")
+            info = valley / "Contents" / "Info.plist"
+            try:
+                info.symlink_to(real_plist)
+            except OSError:
+                self.skipTest("Симлинки недоступны в текущем окружении")
+            self.assertFalse(_is_macos_bundle(valley))
+            self.assertFalse(is_macos_app_bundle(valley))
+            info.unlink()
+            info.write_text("plist", encoding="utf-8")
+            self.assertTrue(_is_macos_bundle(valley))
+            self.assertTrue(is_macos_app_bundle(valley))
+
+            empty_app = root / "Game.app"
+            empty_app.mkdir()
+            self.assertTrue(is_macos_app_bundle(empty_app))
+            self.assertFalse(_is_macos_bundle(empty_app))
+
+            app = root / "Demo.app"
+            macos = app / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "RealGame"}))
+            (macos / "helper").write_bytes(b"helper")
+            (macos / "RealGame").write_bytes(b"game")
+            (macos / "Demo").write_bytes(b"stem")
+            with mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False):
+                found = macos_bundle_executable(app)
+            self.assertTrue(found.endswith("RealGame"), found)
+
+
     def test_find_matching_game_skips_different_app_ids_and_strip_demo_suffix(self):
         """Разные app_id одного магазина не склеиваются по общему _clean_proc_key, а strip_demo_suffix точен."""
         from library.models import strip_demo_suffix
@@ -956,7 +1501,7 @@ class TestScannersAndMetadata(unittest.TestCase):
     def test_launch_game_handles_winerror_740_with_uac_and_friendly_messages(self):
         """Регрессия: при WinError 740 launch_game запускает через UAC и не показывает сырой текст WinError 740."""
         from unittest import mock
-        from library import manager as mgr_mod
+        from library import game_launch as launch_mod
         from library.manager import GameLibraryManager
 
         with tempfile.TemporaryDirectory() as td:
@@ -973,8 +1518,8 @@ class TestScannersAndMetadata(unittest.TestCase):
             err_740.winerror = 740
 
             # 1. При подтверждении UAC игра запускается успешно
-            with mock.patch.object(mgr_mod, "IS_WINDOWS", True), \
-                 mock.patch.object(mgr_mod.subprocess, "Popen", side_effect=err_740), \
+            with mock.patch.object(launch_mod, "IS_WINDOWS", True), \
+                 mock.patch.object(launch_mod.subprocess, "Popen", side_effect=err_740), \
                  mock.patch.object(GameLibraryManager, "_launch_exe_elevated", return_value=(True, "")) as mock_uac:
                 ok, msg = mgr.launch_game(meta.slug)
             self.assertTrue(ok)
@@ -982,8 +1527,8 @@ class TestScannersAndMetadata(unittest.TestCase):
             self.assertEqual(mock_uac.call_count, 1)
 
             # 2. При отклонении UAC возвращается понятное сообщение без [WinError 740]
-            with mock.patch.object(mgr_mod, "IS_WINDOWS", True), \
-                 mock.patch.object(mgr_mod.subprocess, "Popen", side_effect=err_740), \
+            with mock.patch.object(launch_mod, "IS_WINDOWS", True), \
+                 mock.patch.object(launch_mod.subprocess, "Popen", side_effect=err_740), \
                  mock.patch.object(
                      GameLibraryManager,
                      "_launch_exe_elevated",

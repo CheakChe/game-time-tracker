@@ -5,7 +5,7 @@
  */
 
 import { callApi, isApiReady } from "./api.js";
-import { esc, fmtDur, storeLabel } from "./utils.js";
+import { esc, fmtDur, storeLabel, trackingToggleState } from "./utils.js";
 import {
   ACH_UI,
   LAUNCHING_SLUGS,
@@ -18,8 +18,6 @@ import {
   registerAppHooks,
 } from "./state.js";
 import {
-  closeCustomDatePicker,
-  closeCustomSelect,
   closeGameContextMenu,
   closeModal,
   closeTopModal,
@@ -35,6 +33,11 @@ import {
   setHidden,
   withPreservedScroll,
 } from "./ui_primitives.js";
+import {
+  closeCustomDatePicker,
+  closeCustomSelect,
+  initCustomControlsObserver,
+} from "./ui_controls.js";
 import {
   closeLibFilterPopover,
   getFilteredSortedGames,
@@ -83,6 +86,7 @@ import {
   registerLibraryModalActions,
   updateNetPolicyButton,
 } from "./library_modals.js";
+import { registerLibraryScanModalActions } from "./library_scan_modal.js";
 import { registerStorageModalActions } from "./storage_modal.js";
 import {
   appendDebugLogs,
@@ -100,13 +104,11 @@ let _liveTickCount = 0;
 function updateTopChrome() {
   const btn = document.getElementById("trackToggleBtn");
   if (btn) {
-    if (STATE.trackingRunning) {
-      btn.textContent = STATE.trackingAutoStarted ? "Остановить трекинг (авто)" : "Остановить трекинг";
-      btn.classList.add("btn-track-on");
-    } else {
-      btn.textContent = "Запустить трекинг";
-      btn.classList.remove("btn-track-on");
-    }
+    const track = trackingToggleState(STATE.platform, STATE.trackingToggleLabel);
+    btn.disabled = !track.canTrack;
+    if (track.label) btn.textContent = track.label;
+    btn.title = track.title;
+    btn.classList.toggle("btn-track-on", track.canTrack && STATE.trackingRunning);
   }
   const countEl = document.getElementById("gamesCountLabel");
   if (countEl) {
@@ -200,9 +202,9 @@ async function renderMain() {
     if (STATE.games.length === 0) {
       main.innerHTML = renderEmptyState({
         title: "Добро пожаловать в Game Time Tracker",
-        subtitle: "Просканируйте установленные игры из Steam, Epic Games и GOG или добавьте .exe вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.",
-        actionHtml: `<button class="btn btn-primary" data-action="scan-open">Сканировать Steam / Epic / GOG</button>
-          <button class="btn" data-action="manual-open">+ Добавить .exe вручную</button>`,
+        subtitle: "Просканируйте установленные игры из Steam, Epic, GOG, Minecraft и Horizon или добавьте игру вручную. Каждая игра хранится в отдельной папке со своим профилем, логами и обложкой.",
+        actionHtml: `<button class="btn btn-primary" data-action="scan-open">Сканировать игры</button>
+          <button class="btn" data-action="manual-open">+ Добавить вручную</button>`,
       });
     } else {
       main.innerHTML = renderEmptyState({
@@ -284,6 +286,12 @@ async function bootstrap() {
   STATE.games = data.games || [];
   STATE.trackingRunning = !!data.tracking_running;
   STATE.trackingAutoStarted = !!data.tracking_auto_started;
+  if (typeof data.tracking_toggle_label === "string") {
+    STATE.trackingToggleLabel = data.tracking_toggle_label;
+  }
+  if (data.platform && typeof data.platform === "object") {
+    STATE.platform = data.platform;
+  }
   STATE.debugEnabled = !!data.debug_enabled;
   if (Array.isArray(data.debug_lines) && data.debug_lines.length && !STATE.debugLines.length) {
     STATE.debugLines = data.debug_lines.slice(-500);
@@ -350,6 +358,9 @@ async function syncLiveState(force = false) {
     if (!live) return;
     STATE.trackingRunning = !!live.tracking_running;
     STATE.trackingAutoStarted = !!live.tracking_auto_started;
+    if (typeof live.tracking_toggle_label === "string") {
+      STATE.trackingToggleLabel = live.tracking_toggle_label;
+    }
     STATE.activeLabels = live.active_labels || [];
     STATE.liveSessions = live.live_sessions || [];
     updateHealthBadge(live.health_error_count, live.health_overall);
@@ -550,10 +561,12 @@ function initApp() {
   registerAnalyticsActions(reg);
   registerSettingsActions(reg);
   registerLibraryModalActions(reg);
+  registerLibraryScanModalActions(reg);
   registerStorageModalActions(reg);
   registerDevHealthActions(reg);
 
   initDynamicStylesObserver();
+  initCustomControlsObserver();
   initEventDelegation(reg, { onAchImgError });
   initSidebarResizer();
   initTimelineKeyboardNav();

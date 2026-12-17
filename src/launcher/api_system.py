@@ -18,6 +18,7 @@ from launcher.api_helpers import (
     validate_dialog_path,
 )
 from launcher.autostart import get_autostart_status, set_autostart_enabled
+from tracker.platform_gate import SUPPORTS_MENU_BAR, SUPPORTS_SYSTEM_TRAY
 from launcher.config import (
     CONFIG_MAX_BYTES,
     apply_portable_app_settings,
@@ -33,6 +34,7 @@ from launcher.config import (
     save_ui_prefs,
 )
 from launcher.runtime import boot_log, open_path_in_os
+from launcher.status_controller import tracking_action_label
 from library.auto_backup import run_auto_backup, should_run_auto_backup
 from library.models import format_size_bytes
 from library.network import (
@@ -40,6 +42,7 @@ from library.network import (
     INTEGRATION_HEALTH,
     NET_MONITOR,
 )
+from library.secrets import SecretProtectError
 from tracker.io_utils import (
     atomic_write_json,
     atomic_write_text,
@@ -96,7 +99,10 @@ class SystemApiMixin:
             elif self._tracking_running:
                 self._push_log(f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) включён (трекинг активен, ожидание процесса игры).")
             else:
-                self._push_log(f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) включён (трекинг сейчас остановлен — запустите игру или нажмите «Запустить трекинг»).")
+                self._push_log(
+                    f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) включён "
+                    f"(трекинг сейчас остановлен — запустите игру или нажмите «{tracking_action_label(False)}»)."
+                )
         else:
             self._push_log(f"[{ts}] [DEBUG] Подробный лог трекера (Tier 0–3) выключен.")
         return api_ok()
@@ -136,7 +142,18 @@ class SystemApiMixin:
             return maint_err
         if not isinstance(policy, dict):
             return api_err("Некорректные настройки сети.")
-        save_network_policy(policy, config_path=self._config_path)
+        try:
+            save_network_policy(policy, config_path=self._config_path)
+        except SecretProtectError:
+            return api_err(
+                "Не удалось защитить ключ. Файл настроек не изменён.",
+                code="secret_protect_failed",
+            )
+        except (OSError, TypeError, ValueError):
+            return api_err(
+                "Не удалось записать настройки сети. Файл не изменён.",
+                code="config_write_failed",
+            )
         public_pol = get_public_network_policy()
         if public_pol.get("offline_mode"):
             msg = "Включён офлайн-режим: внешние запросы отключены."
@@ -168,6 +185,11 @@ class SystemApiMixin:
             return api_err(cancelled=True)
         if out_path.suffix.lower() != ".zip":
             out_path = out_path.with_suffix(".zip")
+        if (path_err := validate_dialog_path(
+            out_path,
+            message="Недопустимый путь сохранения бэкапа (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         with self._maintenance_guard() as (acquired, guard_err, _):
             if not acquired:
                 return guard_err
@@ -197,6 +219,11 @@ class SystemApiMixin:
         )
         if src_path is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            src_path,
+            message="Недопустимый путь к файлу бэкапа (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return normalize_api_result(self._lib.inspect_backup_zip(src_path))
 
     def restore_backup_zip(
@@ -222,7 +249,10 @@ class SystemApiMixin:
             except Exception as e:
                 return api_err(f"Ошибка восстановления: {e}")
         res = normalize_api_result(res)
-        if not res.get("ok"):
+        # Обычная ошибка не меняет диск. restore_rollback_incomplete — нет:
+        # games/ уже заменён архивом, откат не записался, карточки и трекинг
+        # нельзя оставлять на прежнем списке и прежних суммах.
+        if not res.get("ok") and res.get("code") != "restore_rollback_incomplete":
             return res
 
         self._games_dirty = True
@@ -232,6 +262,9 @@ class SystemApiMixin:
             load_network_policy(config_path=self._config_path)
         except Exception as e:
             boot_log(f"[RESTORE] Failed to reload network policy: {e}")
+
+        if not res.get("ok"):
+            return res
 
         if res.get("mode") == "replace":
             msg = f"Библиотека полностью восстановлена (игр: {res.get('games_replaced', 0)})."
@@ -331,10 +364,15 @@ class SystemApiMixin:
         return api_ok()
 
     def start_tracking(self) -> Dict[str, Any]:
-        return self._start_tracking_internal(auto_started=False)
+        res = self._start_tracking_internal(auto_started=False)
+        if res.get("ok"):
+            save_app_settings({"manual_tracking_enabled": True}, config_path=self._config_path)
+        return res
 
     def stop_tracking(self) -> Dict[str, Any]:
         ok, msg = self._tracker_ctrl.stop()
+        if ok:
+            save_app_settings({"manual_tracking_enabled": False}, config_path=self._config_path)
         return api_from_result(ok, msg)
 
 
@@ -361,6 +399,11 @@ class SystemApiMixin:
         chosen = open_folder_dialog(self._window, self._webview)
         if chosen is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            chosen,
+            message="Недопустимый путь папки авто-бэкапа (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return api_ok(path=str(chosen))
 
     def _maybe_run_auto_backup_bg(self) -> None:
@@ -485,6 +528,7 @@ class SystemApiMixin:
             autostart_supported=bool(auto_status.get("supported", False)),
             autostart_registered=bool(auto_status.get("enabled", False)),
             autostart_path_matches=bool(auto_status.get("path_matches", False)),
+            tray_supported=bool(SUPPORTS_SYSTEM_TRAY or SUPPORTS_MENU_BAR),
         )
 
     def set_app_settings(self, settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -503,7 +547,7 @@ class SystemApiMixin:
             auto_res = set_autostart_enabled(want_auto)
             if not auto_res.get("ok"):
                 if want_auto or auto_res.get("supported", False):
-                    return api_err(str(auto_res.get("error") or "Не удалось изменить автозапуск Windows."))
+                    return api_err(str(auto_res.get("error") or "Не удалось изменить автозапуск."))
                 updates["autostart"] = False
             else:
                 updates["autostart"] = bool(auto_res.get("enabled", want_auto))
@@ -517,5 +561,6 @@ class SystemApiMixin:
             autostart_supported=bool(auto_status.get("supported", False)),
             autostart_registered=bool(auto_status.get("enabled", False)),
             autostart_path_matches=bool(auto_status.get("path_matches", False)),
+            tray_supported=bool(SUPPORTS_SYSTEM_TRAY or SUPPORTS_MENU_BAR),
             message="Настройки приложения сохранены.",
         )

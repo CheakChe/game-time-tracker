@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import time
 from pathlib import Path
@@ -10,7 +9,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from launcher.api_helpers import (
     build_llm_profile_prompt,
-    copy_text_to_windows_clipboard,
+    copy_text_to_clipboard,
     PROFILE_JSON_MAX_BYTES,
     api_err,
     api_from_result,
@@ -24,6 +23,7 @@ from launcher.api_helpers import (
     save_file_dialog,
     validate_dialog_path,
 )
+from launcher.process_match import build_tracker_profile
 from launcher.runtime import boot_log, open_path_in_os
 from library.controls import detect_game_controls as _detect_game_controls
 from library.metadata import (
@@ -51,6 +51,7 @@ from library.scanners import (
     scan_all_stores,
 )
 from tracker.debug_log import SESSION_DEBUG_LOG_FILENAME
+from tracker.platform_gate import IS_MACOS
 from tracker.io_utils import atomic_write_json, has_symlink_in_path, read_text_bounded
 from tracker.models import parse_imported_profile_json, sanitize_profile_dict
 from tracker.ocr_sandbox import run_ocr_sandbox
@@ -63,13 +64,23 @@ class LibraryApiMixin:
         win_err = self._require_window()
         if win_err:
             return win_err
+        file_types = (
+            ("Исполняемый файл (*.app)", "Все файлы (*.*)")
+            if IS_MACOS
+            else ("Исполняемый файл (*.exe)", "Все файлы (*.*)")
+        )
         p = open_file_dialog(
             self._window,
             self._webview,
-            ("Исполняемые файлы (*.exe)", "Все файлы (*.*)"),
+            file_types,
         )
         if p is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            p,
+            message="Недопустимый путь к исполняемому файлу (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return api_ok(path=str(p), process_name=p.name, stem=p.stem)
 
     def search_game_candidates(self, title: str) -> Dict[str, Any]:
@@ -97,7 +108,9 @@ class LibraryApiMixin:
             return maint_err
         clean_exe = str(exe_path or "").strip().strip('"').strip("'").strip()
         if clean_exe and not is_safe_local_executable_path(clean_exe):
-            return api_err("Недопустимый путь к .exe (сетевые UNC-пути и скрипты .bat/.ps1/.cmd/.vbs/.lnk запрещены).")
+            return api_err(
+                "Недопустимый путь к исполняемому файлу (сетевые UNC-пути, скрипты и системные интерпретаторы запрещены)."
+            )
         proc = (process_name or (Path(clean_exe).name if clean_exe else "") or f"{slugify(title)}.exe").strip()
 
         matched_store_game = None
@@ -199,7 +212,7 @@ class LibraryApiMixin:
         self._lib.save_game(meta, new_prof)
         with self._lock:
             if slug in self._trackers:
-                self._trackers[slug].update_profile(copy.deepcopy(new_prof))
+                self._trackers[slug].update_profile(build_tracker_profile(meta, new_prof, fresh=True))
         self._games_dirty = True
         self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
@@ -275,7 +288,7 @@ class LibraryApiMixin:
 
         with self._lock:
             if slug in self._trackers:
-                self._trackers[slug].update_profile(copy.deepcopy(prof))
+                self._trackers[slug].update_profile(build_tracker_profile(meta, prof, fresh=True))
         self._games_dirty = True
         self._invalidate_game_caches(slug)
         self._reload_history_totals(slug)
@@ -321,7 +334,7 @@ class LibraryApiMixin:
             prompt = build_llm_profile_prompt(meta, prof)
         except OSError as e:
             return api_err(f"Не удалось подготовить промпт: {e}")
-        copied = copy_text_to_windows_clipboard(prompt)
+        copied = copy_text_to_clipboard(prompt)
         return api_ok(prompt=prompt, title=meta.title, copied=copied)
 
     @require_valid_slug()
@@ -437,6 +450,11 @@ class LibraryApiMixin:
         )
         if src is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            src,
+            message="Недопустимый путь к изображению (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         if (maint_err := self._reject_if_maintenance()):
             return maint_err
         setter = self._lib.set_custom_icon if kind == "icon" else self._lib.set_custom_cover
@@ -871,4 +889,9 @@ class LibraryApiMixin:
         )
         if src_path is None:
             return api_err(cancelled=True)
+        if (path_err := validate_dialog_path(
+            src_path,
+            message="Недопустимый путь к изображению (UNC-пути и символические ссылки запрещены).",
+        )):
+            return path_err
         return api_ok(path=str(src_path))

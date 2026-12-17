@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Tuple
 from launcher.runtime import APP_CONFIG_PATH, boot_log
 from library.auto_backup import normalize_auto_backup_config
 from library.backup_merge import (
+    APP_CONFIG_JSON_MAX_BYTES,
     APP_SETTINGS_DEFAULTS,
     extract_portable_app_config_updates,
     normalize_app_settings,
@@ -27,9 +28,12 @@ from library.backup_merge import (
 from library.network import ALL_ONLINE_SOURCES, get_network_policy, set_network_policy
 from library.secrets import (
     CONFIG_SECRET_KEYS,
+    SecretProtectError,
     is_dpapi_available,
     is_protected_secret,
     protect_config_secrets,
+    secret_store_transaction,
+    secret_transaction_set_disk,
     unprotect_config_secrets,
 )
 from tracker.io_utils import atomic_write_json, loads_json_bounded, read_text_bounded
@@ -69,7 +73,7 @@ __all__ = [
 
 APP_SETTINGS_FORMAT: str = "gtt-app-settings"
 APP_SETTINGS_VERSION: int = 1
-CONFIG_MAX_BYTES: int = 2 * 1024 * 1024  # 2 МиБ
+CONFIG_MAX_BYTES: int = APP_CONFIG_JSON_MAX_BYTES  # 2 МиБ, тот же потолок, что у разбора бэкапа
 
 _CONFIG_LOCK = threading.Lock()
 _SECRET_STATUS_LOCK = threading.Lock()
@@ -109,15 +113,26 @@ def _update_config_section(
     section: str,
     updater: Callable[[Any], Any],
     err_label: str,
+    *,
+    strict: bool = False,
 ) -> None:
-    """Атомарно обновляет одну секцию app_config.json под _CONFIG_LOCK."""
+    """Атомарно обновляет одну секцию app_config.json под _CONFIG_LOCK.
+
+    ``strict=True`` пробрасывает сбой записи: сетевые настройки нельзя подтвердить,
+    если файл остался прежним. Геометрия окна и прочие фоновые секции по-прежнему
+    только пишут ошибку в boot-лог.
+    """
     with _CONFIG_LOCK:
         try:
             data = _read_config_dict_unlocked(config_path)
             data[section] = updater(data.get(section))
             write_config_atomic(config_path, data)
+        except SecretProtectError:
+            raise
         except (OSError, TypeError, ValueError) as e:
             boot_log(f"[CONFIG] Failed to save {err_label}: {e}")
+            if strict:
+                raise
 
 
 def load_window_state(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
@@ -210,6 +225,15 @@ def get_public_network_policy() -> Dict[str, Any]:
     }
 
 
+def _restore_network_memory(previous: Dict[str, Any]) -> None:
+    """Возвращает сетевую политику в памяти к снимку до неудачной записи."""
+    set_network_policy(
+        offline_mode=previous.get("offline_mode"),
+        enabled_sources=previous.get("enabled_sources") if isinstance(previous.get("enabled_sources"), dict) else None,
+        ra_api_key=previous.get("ra_api_key") if isinstance(previous.get("ra_api_key"), str) else "",
+    )
+
+
 def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
     """
     Загружает секцию `network` из app_config.json, расшифровывает DPAPI-секреты
@@ -229,19 +253,35 @@ def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
 
         if unreadable_keys:
             boot_log(
-                f"[CONFIG] Не удалось расшифровать DPAPI-секреты ({', '.join(unreadable_keys)}); "
+                f"[CONFIG] Не удалось расшифровать секреты системного хранилища ключей "
+                f"({', '.join(unreadable_keys)}); "
                 f"исходный файл {config_path.name} оставлен без изменений."
             )
         elif needs_migration:
-            migrated_net, any_enc = protect_config_secrets(raw)
-            if any_enc:
-                try:
-                    data["network"] = migrated_net
-                    write_config_atomic(config_path, data)
-                    ra_protected = is_protected_secret(migrated_net.get("ra_api_key"))
-                    boot_log(f"[CONFIG] Секреты в {config_path.name} мигрированы в формат DPAPI.")
-                except (OSError, TypeError, ValueError) as e:
-                    boot_log(f"[CONFIG] Не удалось мигрировать секреты в DPAPI: {e}")
+            try:
+                with secret_store_transaction():
+                    secret_transaction_set_disk(
+                        {key: is_protected_secret(raw.get(key)) for key in CONFIG_SECRET_KEYS},
+                        {
+                            key: raw.get(key) if isinstance(raw.get(key), str) else ""
+                            for key in CONFIG_SECRET_KEYS
+                        },
+                    )
+                    migrated_net, any_enc = protect_config_secrets(raw)
+                    if any_enc:
+                        data["network"] = migrated_net
+                        write_config_atomic(config_path, data)
+                        ra_protected = is_protected_secret(migrated_net.get("ra_api_key"))
+                        boot_log(
+                            f"[CONFIG] Секреты в {config_path.name} мигрированы в системное хранилище ключей."
+                        )
+            except SecretProtectError as e:
+                boot_log(
+                    f"[CONFIG] Не удалось защитить секреты при чтении {config_path.name}: {e}. "
+                    "Файл оставлен без изменений."
+                )
+            except (OSError, TypeError, ValueError) as e:
+                boot_log(f"[CONFIG] Не удалось мигрировать секреты в системное хранилище ключей: {e}")
 
     _set_secret_status(protected=ra_protected, unreadable=ra_unreadable)
     return set_network_policy(
@@ -260,6 +300,21 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
     - `clear_ra_api_key=True` явно очищает ключ;
     - отсутствие `ra_api_key` сохраняет текущий ключ (в памяти и на диске);
     - передача `ra_api_key` обновляет ключ (включая `""` для совместимости с Python-вызовами).
+
+    Если активный бэкенд не смог защитить новый ключ, файл не переписывается,
+    память откатывается и бросается `SecretProtectError`.
+
+    Если ссылка ``keychain:`` уже есть в файле, новое значение пишется в отдельную
+    запись, а ссылка в JSON переключается только вместе с атомарной записью.
+    Сбой записи удаляет эту новую запись и не трогает прежнюю — даже когда
+    открытый текст в память не попал. Исключение уходит вызывающему: API не
+    отвечает успехом.
+
+    Очистка не шифрует пустую строку и не удаляет логическое имя поля.
+    Учётная запись из текущей ссылки ``keychain:`` снимается только после
+    успешной записи JSON и только через ``delete`` активного бэкенда.
+    Выключенная связка и DPAPI модуль Security не импортируют. Сбой записи
+    оставляет и файл, и эту запись.
     """
     clear_ra = bool(policy.get("clear_ra_api_key", False))
     has_ra_param = "ra_api_key" in policy
@@ -269,6 +324,7 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
     elif has_ra_param:
         ra_arg = policy.get("ra_api_key")
 
+    previous = get_network_policy()
     updated = set_network_policy(
         offline_mode=policy.get("offline_mode") if "offline_mode" in policy else None,
         enabled_sources=policy.get("enabled_sources") if isinstance(policy.get("enabled_sources"), dict) else None,
@@ -286,11 +342,41 @@ def save_network_policy(policy: Dict[str, Any], config_path: Path = APP_CONFIG_P
             for sk in CONFIG_SECRET_KEYS:
                 if sk == "ra_api_key" and not disk_net.get("ra_api_key") and is_protected_secret(prev.get(sk)):
                     disk_net[sk] = prev[sk]
+        disk_flags: Dict[str, bool] = {}
+        prev_section = prev if isinstance(prev, dict) else {}
+        for sk in CONFIG_SECRET_KEYS:
+            stored = prev_section.get(sk)
+            disk_flags[sk] = is_protected_secret(stored)
+            new_plain = str(disk_net.get(sk) or "").strip()
+            old_plain = str(previous.get(sk) or "").strip()
+            if new_plain and new_plain == old_plain and is_protected_secret(stored):
+                disk_net[sk] = str(stored).strip()
+        secret_transaction_set_disk(
+            disk_flags,
+            {
+                sk: prev_section.get(sk) if isinstance(prev_section.get(sk), str) else ""
+                for sk in CONFIG_SECRET_KEYS
+            },
+        )
         protected_net, _ = protect_config_secrets(disk_net)
         disk_protected = is_protected_secret(protected_net.get("ra_api_key"))
         return protected_net
 
-    _update_config_section(config_path, "network", _build_disk_network, "network policy")
+    try:
+        with secret_store_transaction():
+            _update_config_section(
+                config_path,
+                "network",
+                _build_disk_network,
+                "network policy",
+                strict=True,
+            )
+    except SecretProtectError:
+        _restore_network_memory(previous)
+        raise
+    except (OSError, TypeError, ValueError):
+        _restore_network_memory(previous)
+        raise
 
     if clear_ra or has_ra_param:
         _set_secret_status(protected=disk_protected, unreadable=False)

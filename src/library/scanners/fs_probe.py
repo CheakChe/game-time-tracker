@@ -1,4 +1,11 @@
-"""Локальные FS-эвристики, определение .exe и чтение PE-версий игр (слой library)."""
+"""Локальные FS-эвристики, определение .exe и чтение PE-версий игр (слой library).
+
+Поиск бандла macOS живёт в macos_bundle.py. guess_game_executable() на macOS
+сначала вызывает его и без бандла не возвращает имя .exe, поэтому сканеры
+не дублируют ветку IS_MACOS.
+Имена процессов Minecraft/Horizon — в store_clients.py.
+Публичные имена реэкспортируются отсюда, чтобы сканеры и лаунчер не меняли точку импорта.
+"""
 
 from __future__ import annotations
 
@@ -11,12 +18,20 @@ from typing import Dict, List, Optional, Tuple
 
 from tracker.io_utils import (
     has_symlink_in_path,
-    is_unc_or_control_path,
     loads_json_bounded,
     read_text_bounded,
 )
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 from ..models import GameMeta
-from .base import IGNORED_DIRS, IGNORED_EXE_TOKENS, _read_text_bounded
+from .base import IGNORED_DIRS, IGNORED_EXE_TOKENS, _clean_fs_path, _read_text_bounded
+from .macos_bundle import (
+    _dir_has_macos_app,
+    _guess_macos_app,
+    is_macos_app_bundle,
+    macos_bundle_executable,
+    macos_bundle_version,
+    macos_launch_process_names,
+)
 
 __all__ = [
     "_BINARY_SUBDIR_NAMES",
@@ -24,10 +39,15 @@ __all__ = [
     "_GENERIC_PE_COMPANIES",
     "_UNINSTALLER_EXE_RE",
     "guess_game_executable",
+    "_guess_macos_app",
+    "macos_bundle_executable",
+    "macos_bundle_version",
+    "macos_launch_process_names",
     "_compute_dir_size_bytes",
     "_guess_last_updated_from_fs",
     "_clean_fs_path",
     "_dir_has_game_exe",
+    "is_macos_app_bundle",
     "is_game_installed",
     "resolve_game_install_dir",
     "_clean_version_string",
@@ -40,12 +60,18 @@ __all__ = [
 ]
 
 
-
 def guess_game_executable(install_dir: str, game_title: str = "") -> Tuple[str, str]:
     """
-    Ищет наиболее вероятный игровой .exe внутри install_dir.
-    Возвращает (full_path, process_name).
+    Ищет наиболее вероятный игровой процесс внутри install_dir.
+    На macOS — бандл .app или папка с Contents/Info.plist. Без бандла имя .exe не возвращается.
+    На Windows обходит .exe. Возвращает (full_path, process_name).
     """
+    if IS_MACOS:
+        app_path, proc_name = _guess_macos_app(install_dir, game_title)
+        if app_path and proc_name:
+            return app_path, proc_name
+        return "", ""
+
     clean_dir = _clean_fs_path(install_dir)
     if not clean_dir:
         return "", ""
@@ -105,7 +131,6 @@ def guess_game_executable(install_dir: str, game_title: str = "") -> Tuple[str, 
     candidates.sort(key=lambda item: (item[0], item[1].stat().st_size if item[1].exists() else 0), reverse=True)
     best = candidates[0][1]
     return str(best), best.name
-
 
 
 def _compute_dir_size_bytes(path_str: str, max_seconds: float = 2.0) -> int:
@@ -180,13 +205,6 @@ _GENERIC_PE_COMPANIES = {
 }
 
 
-def _clean_fs_path(p_str: str) -> str:
-    cleaned = str(p_str or "").strip().strip('"').strip("'").strip()
-    if not cleaned or is_unc_or_control_path(cleaned):
-        return ""
-    return cleaned
-
-
 _UNINSTALLER_EXE_RE = re.compile(r"^(?:unins\d*|uninstall.*|uninst.*)\.exe$", re.IGNORECASE)
 
 
@@ -224,7 +242,8 @@ def is_game_installed(meta: GameMeta) -> bool:
         return True
     if exe_str:
         try:
-            if Path(exe_str).is_file():
+            exe_p = Path(exe_str)
+            if exe_p.is_file() or is_macos_app_bundle(exe_p):
                 return True
         except OSError:
             pass
@@ -233,9 +252,9 @@ def is_game_installed(meta: GameMeta) -> bool:
             dp = Path(dir_str)
             if dp.is_dir():
                 if exe_str:
-                    # exe по старому пути исчез (возможно, игра обновилась в другую подпапку,
-                    # либо была удалена с остатками конфигов) — проверяем наличие .exe внутри папки
-                    return _dir_has_game_exe(dp, max_depth=2)
+                    # Старый путь к бинарнику исчез — игра ещё установлена, если в папке
+                    # остался .exe (Windows) или бандл .app (macOS).
+                    return _dir_has_game_exe(dp, max_depth=2) or _dir_has_macos_app(dp, max_depth=2)
                 with os.scandir(dp) as it:
                     for _ in it:
                         return True
@@ -320,7 +339,7 @@ def read_pe_version_info(exe_path: str) -> Dict[str, str]:
     """Читает ProductVersion / FileVersion / CompanyName из PE-ресурсов .exe на Windows через version.dll."""
     out = {"version": "", "company": "", "product": ""}
     clean_exe = _clean_fs_path(exe_path)
-    if os.name != "nt" or not clean_exe:
+    if not IS_WINDOWS or not clean_exe:
         return out
     try:
         exe_p = Path(clean_exe)

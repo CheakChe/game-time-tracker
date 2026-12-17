@@ -12,13 +12,13 @@
 from __future__ import annotations
 
 import ctypes
-import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from launcher.runtime import APP_ICON_ICO_PATH, APP_ICON_PNG_PATH, boot_log, ensure_ico_from_png
-from tracker.capture import IS_WINDOWS
+from launcher.runtime import APP_ICON_ICO_PATH, APP_ICON_PNG_PATH, SHOW_WINDOW_SIGNAL, boot_log, ensure_ico_from_png
+from launcher.status_controller import status_menu_labels
+from tracker.platform_gate import IS_WINDOWS
 
 __all__ = [
     "CMD_OPEN",
@@ -31,7 +31,7 @@ __all__ = [
 ]
 
 TRAY_WINDOW_CLASS: str = "GameTimeTrackerTrayWnd"
-TRAY_SHOW_WINDOW_MSG_NAME: str = "GameTimeTracker_ShowWindow"
+TRAY_SHOW_WINDOW_MSG_NAME: str = SHOW_WINDOW_SIGNAL
 
 CMD_OPEN: int = 1001
 CMD_TOGGLE_TRACKING: int = 1002
@@ -65,19 +65,25 @@ _TPM_LEFTALIGN = 0x0000
 _TPM_BOTTOMALIGN = 0x0020
 _TPM_RIGHTBUTTON = 0x0002
 
+_TRAY_COMMAND_BY_KIND = {
+    "open": CMD_OPEN,
+    "toggle": CMD_TOGGLE_TRACKING,
+    "quit": CMD_QUIT,
+}
+
 
 def build_tray_menu_items(tracking_running: bool) -> List[Tuple[int, str]]:
-    """Возвращает актуальный список пунктов контекстного меню системного трея."""
-    track_label = "Остановить трекинг" if tracking_running else "Запустить трекинг"
+    """Пункты контекстного меню трея. Текст берётся из status_menu_labels."""
     return [
-        (CMD_OPEN, "Открыть Game Time Tracker"),
-        (CMD_TOGGLE_TRACKING, track_label),
-        (CMD_QUIT, "Выход"),
+        (_TRAY_COMMAND_BY_KIND[kind], label)
+        for kind, label in status_menu_labels(tracking_running)
     ]
 
 
 def _build_win32_bindings() -> Dict[str, Any]:
     """Инициализирует 64-bit Win32 структуры и argtypes/restype для трея."""
+    if not IS_WINDOWS:
+        raise OSError("Системный трей Win32 доступен только в Windows.")
     from ctypes import wintypes
 
     lresult_t = ctypes.c_ssize_t
@@ -198,7 +204,10 @@ def _build_win32_bindings() -> Dict[str, Any]:
 
 
 class TrayController:
-    """Управляет иконкой приложения в системном трее Windows и контекстным меню."""
+    """Управляет иконкой приложения в системном трее Windows и контекстным меню.
+
+    Вместе с MacStatusController удовлетворяет StatusController: start, stop, is_active.
+    """
 
     def __init__(
         self,
@@ -256,7 +265,7 @@ class TrayController:
 
     def start(self) -> bool:
         """Запускает фоновый поток системного трея на Windows. Вне Windows возвращает False."""
-        if not IS_WINDOWS or sys.platform != "win32":
+        if not IS_WINDOWS:
             return False
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
@@ -273,7 +282,7 @@ class TrayController:
             hwnd = self._hwnd
             thread = self._thread
             user32 = self._user32
-        if hwnd and IS_WINDOWS and sys.platform == "win32":
+        if hwnd and IS_WINDOWS:
             try:
                 if user32 is not None:
                     user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)

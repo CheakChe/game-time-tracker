@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from tracker.io_utils import has_symlink_in_path
+from tracker.platform_gate import IS_WINDOWS
 
-from ..models import IS_WINDOWS, ScannedGame, is_safe_local_dir_path, slugify
+from ..models import ScannedGame, is_safe_local_dir_path, slugify
 from ..network import INTEGRATION_HEALTH
 from .fs_probe import (
     _compute_dir_size_bytes,

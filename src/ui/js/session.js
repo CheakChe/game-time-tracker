@@ -4,7 +4,7 @@
  */
 
 import { callApi } from "./api.js";
-import { esc, fmtDur, fmtReleaseDate, ratingColorClass, storeLabel } from "./utils.js";
+import { esc, fmtDur, fmtReleaseDate, ratingColorClass, storeLabel, trackingToggleState } from "./utils.js";
 import {
   APP_HOOKS,
   LAUNCHING_SLUGS,
@@ -74,7 +74,7 @@ function renderOverviewSubtab(container, g) {
       <div class="card">
         <div class="card-title">Детали</div>
         <div class="detail-row"><span class="detail-k">Магазин</span><span class="detail-v">${esc(storeLabel(m.store))}</span></div>
-        <div class="detail-row"><span class="detail-k">Процесс (.exe)</span><span class="detail-v u-ff-consolas-monospace">${esc(m.process_name)}</span></div>
+        <div class="detail-row"><span class="detail-k">Процесс</span><span class="detail-v u-ff-consolas-monospace">${esc(m.process_name)}</span></div>
         <div class="detail-row"><span class="detail-k">Разработчик</span><span class="detail-v">${esc(m.developer || "—")}</span></div>
         <div class="detail-row"><span class="detail-k">Дата выхода</span><span class="detail-v">${esc(fmtReleaseDate(m.release_date))}</span></div>
         <div class="detail-row"><span class="detail-k">Прохождение (HLTB)</span><span class="detail-v">${(() => {
@@ -114,6 +114,7 @@ function renderCurrentSessionView(container) {
   const gameOpts = visibleGames.map((g) => (
     `<option value="${esc(g.meta.slug)}" ${g.meta.slug === STATE.selectedSlug ? "selected" : ""}>${esc(g.meta.title)}</option>`
   )).join("");
+  const track = trackingToggleState(STATE.platform, STATE.trackingToggleLabel);
 
   const activeParentOpts = activeLabels.map((a) => (
     `<option value="${esc(a.id)}">${esc(a.label)} (${esc(a.game_title)})</option>`
@@ -208,7 +209,7 @@ function renderCurrentSessionView(container) {
       <h3 class="u-fs-17px u-fw-600 u-mb-8px">Сейчас ни одна игра не запущена</h3>
       <p class="u-c-text-dim u-maxw-440px u-m-0-auto-16px">Запустите игру из библиотеки или включите ручной трекинг — здесь появится живая статистика текущей сессии.</p>
       <div class="u-d-flex u-justify-center u-gap-10px">
-        <button class="btn btn-primary" data-action="tracking-toggle">${STATE.trackingRunning ? "Остановить трекинг" : "Запустить трекинг"}</button>
+        <button class="btn btn-primary" data-action="tracking-toggle"${track.canTrack ? "" : " disabled"}${track.title ? ` title="${esc(track.title)}"` : ""}>${esc(track.label)}</button>
         <button class="btn" data-action="nav-set" data-nav="games">Перейти к играм</button>
       </div>
     </div>

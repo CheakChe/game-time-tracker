@@ -7,7 +7,10 @@ r"""
   и встроенные иконки) для корректной работы как из исходников, так и в PyInstaller;
 - пошаговое логирование старта в launcher_boot.log и перенаправление stdout/stderr под pythonw.exe;
 - Win32 single-instance mutex, установку AppUserModelID и иконки окна (.ico из .png),
-  проверку maximized-состояния, мягкое закрытие окон через WM_CLOSE и открытие путей в ОС.
+  проверку maximized-состояния, мягкое закрытие окон через WM_CLOSE и открытие путей в ОС;
+- на macOS повторный запуск тем же сигналом `GameTimeTracker_ShowWindow` просит уже
+  открытый экземпляр показать окно и развернуть его из Dock, без записи на диск.
+  Кадр Cocoa и AppKit живут в `macos_window.py`; здесь остаётся ветка по `IS_MACOS`.
 """
 
 from __future__ import annotations
@@ -23,8 +26,22 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from tracker.capture import IS_WINDOWS
-from tracker.io_utils import LOG_MAX_BYTES, atomic_write_bytes, read_bytes_bounded, rotate_log_file
+from launcher.macos_window import (
+    activate_macos_application,
+    post_show_window_notification,
+    probe_macos_window_maximized,
+    raise_own_macos_windows,
+    set_pyobjc_import_alert,
+)
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+from tracker.io_utils import (
+    LOG_MAX_BYTES,
+    atomic_write_bytes,
+    is_unc_or_control_path,
+    read_bytes_bounded,
+    read_text_bounded,
+    rotate_log_file,
+)
 
 __all__ = [
     "APP_CONFIG_PATH",
@@ -57,13 +74,19 @@ __all__ = [
     "focus_existing_launcher_window",
     "get_webview_storage_dir",
     "init_boot_logging",
+    "is_macos_window_maximized",
     "is_win32_window_maximized",
+    "open_argv_for_path",
     "open_path_in_os",
     "resolve_runtime_paths",
     "send_win32_wm_close",
+    "SHOW_WINDOW_SIGNAL",
     "set_win32_app_id",
     "show_fatal_box",
 ]
+
+# Одно имя и для Win32 RegisterWindowMessage, и для уведомления между процессами macOS.
+SHOW_WINDOW_SIGNAL: str = "GameTimeTracker_ShowWindow"
 
 APP_VERSION: str = "1.1.0"
 IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
@@ -83,6 +106,26 @@ def _resolve_icon_path(filename: str, app_dir: Path, bundle_dir: Path) -> Path:
     return app_dir / filename
 
 
+def _is_macos_app_bundle(exe_path: Path) -> bool:
+    """True, если исполняемый файл лежит в `Something.app/Contents/MacOS`."""
+    if exe_path.suffix:
+        return False
+    parts = exe_path.parts
+    if "Contents" not in parts or "MacOS" not in parts:
+        return False
+    return any(part.endswith(".app") for part in parts)
+
+
+def _frozen_user_data_dir(exe_path: Path) -> Path:
+    """Папка данных frozen-сборки. Внутри `.app` это Application Support, чтобы не писать в бандл."""
+    if IS_MACOS and _is_macos_app_bundle(exe_path):
+        override = os.environ.get("GTT_APP_DIR", "").strip()
+        if override and not is_unc_or_control_path(override):
+            return Path(override).expanduser()
+        return Path.home() / "Library" / "Application Support" / "GameTimeTracker"
+    return exe_path.parent
+
+
 def resolve_runtime_paths(
     *,
     frozen: Optional[bool] = None,
@@ -94,16 +137,17 @@ def resolve_runtime_paths(
     Вычисляет канонические пути приложения для source- и frozen-режимов (PyInstaller).
 
     - `app_dir` (`base_dir`): каталог пользовательских данных (`games/`, `logs/`, `app_config.json`).
-      В frozen-режиме — папка, в которой лежит `.exe`.
+      В Windows frozen-режиме — папка, в которой лежит `.exe`.
+      В macOS `.app` — `~/Library/Application Support/GameTimeTracker` (не `Contents/MacOS`).
     - `bundle_dir`: каталог read-only ресурсов сборки (`src/ui/`, встроенные иконки).
       В frozen-режиме — `sys._MEIPASS` (например, `_internal/` при `--onedir`).
     """
     is_frozen = IS_FROZEN if frozen is None else bool(frozen)
     if is_frozen:
         exe_path = Path(executable if executable is not None else sys.executable).resolve()
-        app_dir = exe_path.parent
+        app_dir = _frozen_user_data_dir(exe_path)
         raw_meipass = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
-        bundle_dir = Path(raw_meipass).resolve() if raw_meipass else app_dir
+        bundle_dir = Path(raw_meipass).resolve() if raw_meipass else exe_path.parent
     else:
         src_origin = Path(source_file if source_file is not None else __file__).resolve()
         app_dir = src_origin.parent.parent.parent
@@ -155,7 +199,7 @@ def get_webview_storage_dir() -> Optional[Path]:
     Поскольку UI не использует localStorage/cookies, вынос EBWebView в LOCALAPPDATA
     не засоряет портативную папку с .exe и не раздувает бэкапы.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return None
     local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
     if not local_app_data:
@@ -296,6 +340,8 @@ def init_boot_logging() -> None:
 
 def _load_win32_user32() -> Any:
     """Загружает `user32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
+    if not IS_WINDOWS:
+        raise OSError("user32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -350,6 +396,8 @@ def _load_win32_user32() -> Any:
 
 def _load_win32_kernel32() -> Any:
     """Загружает `kernel32` через `WinDLL(..., use_last_error=True)` с явными 64-bit сигнатурами."""
+    if not IS_WINDOWS:
+        raise OSError("kernel32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -363,6 +411,8 @@ def _load_win32_kernel32() -> Any:
 
 def _load_win32_shell32() -> Any:
     """Загружает `shell32` через `WinDLL(..., use_last_error=True)` с явной сигнатурой AppUserModelID."""
+    if not IS_WINDOWS:
+        raise OSError("shell32 доступен только в Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -372,28 +422,136 @@ def _load_win32_shell32() -> Any:
     return shell32
 
 
-def show_fatal_box(title: str, message: str) -> None:
-    """Логирует критическую ошибку и на Windows показывает диалог MessageBoxW."""
+_FATAL_DIALOG_KEYS: set[str] = set()
+
+
+def _show_macos_alert(title: str, message: str) -> None:
+    """Системный диалог CoreFoundation. AppKit для него не нужен."""
+    import ctypes
+
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFUserNotificationDisplayAlert.argtypes = [
+        ctypes.c_double,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    cf.CFUserNotificationDisplayAlert.restype = ctypes.c_int32
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
+    encoding = 0x08000100
+    refs: list[int] = []
+
+    def _text(value: str) -> int:
+        ref = int(cf.CFStringCreateWithCString(None, value.encode("utf-8"), encoding) or 0)
+        if ref:
+            refs.append(ref)
+        return ref
+
+    try:
+        header = _text(title)
+        body = _text(message[:1800])
+        button = _text("OK")
+        if not header or not body or not button:
+            return
+        response = ctypes.c_ulong(0)
+        cf.CFUserNotificationDisplayAlert(
+            0.0,
+            0,
+            None,
+            None,
+            None,
+            header,
+            body,
+            button,
+            None,
+            None,
+            ctypes.byref(response),
+        )
+    finally:
+        for ref in refs:
+            cf.CFRelease(ref)
+
+
+def show_fatal_box(title: str, message: str, *, once_key: str | None = None) -> None:
+    """Логирует критическую ошибку и показывает диалог.
+
+    Windows — MessageBoxW. macOS — CFUserNotification, без AppKit: окно видно,
+    даже когда PyObjC не импортируется. `once_key` показывает диалог один раз на процесс.
+    """
     boot_log(f"FATAL {title}:\n{message}")
-    if sys.platform == "win32":
+    if once_key is not None:
+        if once_key in _FATAL_DIALOG_KEYS:
+            return
+        _FATAL_DIALOG_KEYS.add(once_key)
+    if IS_WINDOWS:
         try:
             user32 = _load_win32_user32()
             user32.MessageBoxW(0, message[:1800], title, 0x10)
         except (OSError, AttributeError):
             pass
+        return
+    if IS_MACOS:
+        try:
+            _show_macos_alert(title, message)
+        except (OSError, AttributeError, TypeError, ValueError):
+            pass
+
+
+def _is_launchable_bundle_dir(target: Path) -> bool:
+    """Каталог, который `open` запустил бы как приложение, а не показал в Finder."""
+    try:
+        if not target.is_dir():
+            return False
+        if target.name.lower().endswith(".app"):
+            return True
+        return (target / "Contents" / "Info.plist").is_file()
+    except OSError:
+        return False
+
+
+def open_argv_for_path(target: Path) -> list[str]:
+    """Аргументы открытия пути. Для бандла macOS это `open -R`: Finder, не запуск.
+
+    Путь на macOS абсолютный: имя `-Game.app` не становится флагом `open`.
+    На Windows список пустой: там используется `os.startfile`.
+    Ветка читает `IS_MACOS` и `IS_WINDOWS` из `platform_gate`.
+    """
+    if IS_MACOS:
+        # absolute(), не resolve(): симлинк `.app` остаётся собой и уходит в `-R`.
+        shown = target if target.is_absolute() else target.absolute()
+        text = str(shown)
+        if _is_launchable_bundle_dir(target):
+            return ["open", "-R", text]
+        return ["open", text]
+    if IS_WINDOWS:
+        return []
+    return ["xdg-open", str(target)]
 
 
 def open_path_in_os(target: Path) -> None:
-    """Открывает файл или папку средствами ОС (Windows Explorer / xdg-open)."""
-    if IS_WINDOWS or sys.platform == "win32":
+    """Открывает файл или папку средствами ОС (Windows Explorer / macOS Finder / xdg-open).
+
+    Каталог `.app` на macOS показывается в Finder и не запускается.
+    """
+    if IS_WINDOWS:
         os.startfile(str(target))  # type: ignore[attr-defined]
-    else:
-        subprocess.Popen(["xdg-open", str(target)])
+        return
+    subprocess.Popen(open_argv_for_path(target))
 
 
 def set_win32_app_id(app_id: str = "GameTimeTracker.Launcher.1") -> None:
     """Задаёт AppUserModelID для корректной группировки и иконки на панели задач Windows."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return
     try:
         shell32 = _load_win32_shell32()
@@ -450,7 +608,7 @@ def ensure_ico_from_png(
 
 def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> bool:
     """Устанавливает .ico-иконку окна через Win32 WM_SETICON."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return False
     if not ico_path.exists():
         ensure_ico_from_png(APP_ICON_PNG_PATH, ico_path)
@@ -481,9 +639,20 @@ def apply_win32_window_icon(title: str, ico_path: Path = APP_ICON_ICO_PATH) -> b
         return False
 
 
+def is_macos_window_maximized() -> Optional[bool]:
+    """True, если окно этого процесса развёрнуто так же, как его включает лаунчер.
+
+    Кадр Cocoa считает `macos_window.probe_macos_window_maximized`.
+    None — не macOS или AppKit не ответил: сохранённый maximized не затирается.
+    """
+    if not IS_MACOS:
+        return None
+    return probe_macos_window_maximized(boot_log)
+
+
 def is_win32_window_maximized(title: str) -> Optional[bool]:
     """Проверяет, развёрнуто ли окно лаунчера на весь экран через Win32 IsZoomed."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return None
     try:
         user32 = _load_win32_user32()
@@ -495,16 +664,25 @@ def is_win32_window_maximized(title: str) -> Optional[bool]:
     return None
 
 
+def _raise_own_macos_windows() -> bool:
+    """Аналог ShowWindow(SW_RESTORE) для своих окон. Чужой процесс этим вызовом не поднимается."""
+    if not IS_MACOS:
+        return False
+    return raise_own_macos_windows(boot_log)
+
+
 def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray: bool = True) -> bool:
-    """Активирует уже запущенное окно лаунчера (при via_tray=True пробуждает его через системный трей)."""
+    """Показывает уже запущенное окно: на Windows через трей или ShowWindow, на macOS разворачивает свои окна из Dock."""
     if not IS_WINDOWS:
+        if IS_MACOS:
+            return _raise_own_macos_windows()
         return False
     try:
         user32 = _load_win32_user32()
         if via_tray:
             tray_hwnd = user32.FindWindowW("GameTimeTrackerTrayWnd", None)
             if tray_hwnd:
-                show_msg = user32.RegisterWindowMessageW("GameTimeTracker_ShowWindow")
+                show_msg = user32.RegisterWindowMessageW(SHOW_WINDOW_SIGNAL)
                 if show_msg:
                     user32.PostMessageW(tray_hwnd, show_msg, 0, 0)
                     return True
@@ -521,6 +699,39 @@ def focus_existing_launcher_window(title: str = "Game Time Tracker", *, via_tray
     except (OSError, AttributeError):
         pass
     return False
+
+
+def _read_lock_pid(lock_path: Path) -> int:
+    """Читает pid из lock-файла. При ошибке возвращает 0 и файл не меняет."""
+    try:
+        text = read_text_bounded(lock_path, 64, errors="replace").strip()
+        return int(text) if text.isdigit() else 0
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        boot_log(f"Не удалось прочитать pid уже запущенного экземпляра: {type(exc).__name__}")
+        return 0
+
+
+def _post_show_window_notification() -> bool:
+    """Просит уже запущенную копию показать окно. На диск не пишет."""
+    return post_show_window_notification(SHOW_WINDOW_SIGNAL, boot_log)
+
+
+def _activate_macos_application(pid: int) -> None:
+    """Выводит процесс на передний план. Скрытое и свёрнутое окно поднимает сама эта копия."""
+    activate_macos_application(pid, boot_log)
+
+
+def _activate_locked_macos_instance(lock_path: Path) -> None:
+    """Просит уже запущенную копию показать окно, если второй экземпляр не получил flock."""
+    if not IS_MACOS:
+        return
+    pid = _read_lock_pid(lock_path)
+    if pid == os.getpid():
+        return
+    _post_show_window_notification()
+    if pid <= 0:
+        return
+    _activate_macos_application(pid)
 
 
 def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
@@ -549,13 +760,18 @@ def acquire_single_instance(title: str = "Game Time Tracker") -> bool:
         try:
             import fcntl
             lock_path = APP_DIR / ".launcher.lock"
-            # Lock-файл удерживается открытым через fcntl.flock; атомарная замена здесь неприменима
-            fh = open(lock_path, "w", encoding="utf-8")
+            # Lock-файл удерживается открытым через fcntl.flock; атомарная замена здесь неприменима.
+            # "a+" не обнуляет pid уже запущенной копии, если flock не получен: режим "w"
+            # стирал файл до захвата блокировки, и второе окно некого было поднимать.
+            fh = open(lock_path, "a+", encoding="utf-8")
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 fh.close()
+                _activate_locked_macos_instance(lock_path)
                 return False
+            fh.seek(0)
+            fh.truncate()
             fh.write(str(os.getpid()))
             fh.flush()
             _SINGLE_INSTANCE_HANDLE = fh
@@ -593,6 +809,22 @@ def send_win32_wm_close(pids: set[int]) -> int:
     except (OSError, AttributeError) as e:
         boot_log(f"send_win32_wm_close failed: {e}")
     return sent
+
+
+def _report_window_import_failure(detail: str, exc: BaseException) -> None:
+    """Диалог, если подъём уже запущенного окна погас из-за ImportError.
+
+    Имя модуля остаётся в boot-логе. В диалоге его нет.
+    """
+    boot_log(f"[WINDOW] {detail} {type(exc).__name__}: {exc}")
+    show_fatal_box(
+        "Game Time Tracker — окно",
+        f"{detail}\n\nЛог: {BOOT_LOG_PATH}",
+        once_key=detail,
+    )
+
+
+set_pyobjc_import_alert(_report_window_import_failure)
 
 
 # Алиасы обратной совместимости

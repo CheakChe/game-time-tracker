@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 import urllib.request
@@ -150,6 +151,10 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             self.assertIs(boot.get("ok"), True)
             live = api.get_live_state()
             self.assertIs(live.get("ok"), True)
+            from launcher.status_controller import tracking_action_label
+
+            self.assertEqual(boot.get("tracking_toggle_label"), tracking_action_label(False))
+            self.assertEqual(live.get("tracking_toggle_label"), tracking_action_label(False))
             prog = api.get_scan_progress()
             self.assertIs(prog.get("ok"), True)
             net_log = api.get_net_log()
@@ -185,6 +190,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
 
     def test_modular_ui_http_and_csp(self):
         """Этап 7: модульный UI (ui/index.html, styles.css, js/app.js), CSP-заголовок и удаление game_launcher_ui.html."""
+        import sys
         import urllib.error
         import urllib.request
         from launcher import http_server as l_http
@@ -209,6 +215,10 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                         csp = resp.headers.get("Content-Security-Policy") or ""
                         self.assertIn("default-src 'self'", csp)
                         self.assertIn("script-src 'self'", csp)
+                        if sys.platform == "darwin":
+                            self.assertIn("'unsafe-eval'", csp)
+                        else:
+                            self.assertNotIn("unsafe-eval", csp)
                         body = resp.read().decode("utf-8")
                         self.assertIn("/ui/css/tokens.css", body)
                         self.assertIn("/ui/js/app.js", body)
@@ -225,6 +235,55 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_csp_unsafe_eval_stays_out_of_windows_policy(self):
+        """Windows-сборка не получает script-src 'unsafe-eval'. Послабление только при macos=True."""
+        import ast
+
+        from launcher.http_server import UI_CONTENT_SECURITY_POLICY, build_content_security_policy
+        from tracker.platform_gate import IS_MACOS
+
+        windows = build_content_security_policy(macos=False)
+        macos = build_content_security_policy(macos=True)
+        self.assertNotIn("unsafe-eval", windows)
+        self.assertIn("script-src 'self'", windows)
+        self.assertNotIn("unsafe-inline", windows)
+        self.assertNotIn("unsafe-inline", macos)
+        self.assertEqual(macos.count("unsafe-eval"), 1)
+        self.assertIn("script-src 'self' 'unsafe-eval'", macos)
+        for directive in (
+            "default-src 'self'",
+            "img-src 'self' data:",
+            "style-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+            "form-action 'none'",
+        ):
+            self.assertIn(directive, windows)
+            self.assertIn(directive, macos)
+        for part in macos.split(";"):
+            if "unsafe-eval" in part:
+                self.assertTrue(part.strip().startswith("script-src"))
+
+        self.assertEqual(UI_CONTENT_SECURITY_POLICY, build_content_security_policy(macos=IS_MACOS))
+        src = (BASE_DIR / "src" / "launcher" / "http_server.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        wired = False
+        for node in tree.body:
+            target = node.target if isinstance(node, ast.AnnAssign) else None
+            if not isinstance(target, ast.Name) or target.id != "UI_CONTENT_SECURITY_POLICY":
+                continue
+            call = node.value
+            self.assertIsInstance(call, ast.Call)
+            self.assertIsInstance(call.func, ast.Name)
+            self.assertEqual(call.func.id, "build_content_security_policy")
+            self.assertEqual(len(call.keywords), 1)
+            keyword = call.keywords[0]
+            self.assertEqual(keyword.arg, "macos")
+            self.assertIsInstance(keyword.value, ast.Name)
+            self.assertEqual(keyword.value.id, "IS_MACOS")
+            wired = True
+        self.assertTrue(wired)
 
     def test_http_security_headers_and_early_slug_validation(self):
         """Этап 8: HTTP-сервер отдаёт Referrer-Policy/X-Frame-Options, а import_achievements_file валидирует slug заранее."""
@@ -294,6 +353,106 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 api._shutdown()
 
+
+    def test_activity_calendar_uses_real_play_when_focus_is_polled(self):
+        """Календарь и рекорд дня следуют опросу фокуса, а не захвату экрана.
+
+        UNFOCUSED и AFK входят в launched_sec и не красят клетку, пока ОС
+        отличает чистую игру. Без опроса фокуса та же хронология красится по запуску.
+        """
+        from tracker.platform_gate import SUPPORTS_FOCUS_POLLING, activity_heatmap_color
+
+        self.assertEqual(activity_heatmap_color(), "real_play" if SUPPORTS_FOCUS_POLLING else "launched")
+
+        def _cell(habits: dict, day: str) -> dict:
+            return next(cell for cell in habits["heatmap"] if cell["day"] == day)
+
+        def _read(base: Path, slug: str, focus: bool) -> tuple[dict, dict]:
+            with mock.patch("tracker.platform_gate.SUPPORTS_FOCUS_POLLING", focus):
+                api = glaunch.LauncherApi(base, 0)
+                try:
+                    per_game = api.get_analytics(slug=slug)
+                    overall = api.get_analytics()
+                finally:
+                    api._shutdown()
+            return per_game, overall
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            api = glaunch.LauncherApi(base, 0)
+            try:
+                meta, prof = api._lib.add_game(title="Hades", process_name="hades")
+                rows = (
+                    {
+                        "type": "interval",
+                        "interval_id": "away",
+                        "session_id": "s-away",
+                        "process": "hades",
+                        "state": "UNFOCUSED",
+                        "start": "2026-12-01T10:00:00",
+                        "end": "2026-12-01T12:00:00",
+                        "duration_sec": 7200.0,
+                    },
+                    {
+                        "type": "interval",
+                        "interval_id": "afk",
+                        "session_id": "s-away",
+                        "process": "hades",
+                        "state": "AFK",
+                        "start": "2026-12-01T12:00:00",
+                        "end": "2026-12-01T12:30:00",
+                        "duration_sec": 1800.0,
+                    },
+                    {
+                        "type": "interval",
+                        "interval_id": "play",
+                        "session_id": "s-play",
+                        "process": "hades",
+                        "state": "GAMEPLAY",
+                        "start": "2026-12-02T20:00:00",
+                        "end": "2026-12-02T20:10:00",
+                        "duration_sec": 600.0,
+                    },
+                )
+                Path(prof.jsonl_log_file).write_text(
+                    "".join(json.dumps(row) + "\n" for row in rows),
+                    encoding="utf-8",
+                )
+                slug = meta.slug
+            finally:
+                api._shutdown()
+
+            focused, focused_all = _read(base, slug, True)
+            launched, launched_all = _read(base, slug, False)
+
+        for payload in (focused, focused_all):
+            self.assertTrue(payload["ok"], payload)
+            habits = payload["habits"]
+            self.assertEqual(habits["heatmap_color"], "real_play")
+            self.assertEqual(habits["best_day"]["day"], "2026-12-02")
+            self.assertEqual(habits["best_day"]["real_play_sec"], 600.0)
+            away = _cell(habits, "2026-12-01")
+            play = _cell(habits, "2026-12-02")
+            self.assertEqual(away["level"], 0)
+            self.assertEqual(away["real_play_sec"], 0.0)
+            self.assertNotIn("launched_sec", away)
+            self.assertGreater(play["level"], 0)
+            self.assertEqual(play["real_play_sec"], 600.0)
+            self.assertEqual(payload["totals"]["real_play_sec"], 600.0)
+            self.assertEqual(payload["by_game"][0]["real_play_sec"], 600.0)
+
+        for payload in (launched, launched_all):
+            self.assertTrue(payload["ok"], payload)
+            habits = payload["habits"]
+            self.assertEqual(habits["heatmap_color"], "launched")
+            self.assertEqual(habits["best_day"]["day"], "2026-12-01")
+            self.assertEqual(habits["best_day"]["launched_sec"], 9000.0)
+            self.assertEqual(habits["best_day"]["real_play_sec"], 0.0)
+            away = _cell(habits, "2026-12-01")
+            self.assertGreater(away["level"], 0)
+            self.assertEqual(away["launched_sec"], 9000.0)
+            self.assertEqual(away["real_play_sec"], 0.0)
+            self.assertEqual(payload["by_game"][0]["real_play_sec"], 600.0)
 
     def test_mixins_analytics_and_strict_csp(self):
         """Backlog v2: LauncherApi собран из 4 доменных миксинов, load_jsonl_analytics декомпозирован, CSP без unsafe-inline."""
@@ -508,6 +667,91 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_macos_app_bundle_stores_user_data_outside_bundle(self):
+        """macOS .app не пишет games/ и логи в Contents/MacOS. Портативный .exe по-прежнему рядом с бинарником."""
+        import sys
+
+        import launcher.runtime as l_rt
+
+        win_exe = Path("/tmp/GameTimeTracker/GameTimeTracker.exe")
+        win_paths = l_rt.resolve_runtime_paths(frozen=True, executable=win_exe, meipass=win_exe.parent / "_internal")
+        self.assertEqual(win_paths["app_dir"], win_exe.resolve().parent)
+
+        mac_exe = Path("/Applications/GameTimeTracker.app/Contents/MacOS/GameTimeTracker")
+        mac_bundle = Path("/Applications/GameTimeTracker.app/Contents/Frameworks")
+        mac_paths = l_rt.resolve_runtime_paths(frozen=True, executable=mac_exe, meipass=mac_bundle)
+        self.assertEqual(mac_paths["bundle_dir"], mac_bundle.resolve())
+        if sys.platform == "darwin":
+            expected = Path.home() / "Library" / "Application Support" / "GameTimeTracker"
+            self.assertEqual(mac_paths["app_dir"], expected)
+            self.assertNotIn(".app", str(mac_paths["app_dir"]))
+        else:
+            # На Windows Path('/Applications/...').resolve() получает букву текущего диска.
+            self.assertEqual(mac_paths["app_dir"], mac_exe.resolve().parent)
+
+    def test_gtt_app_dir_rejects_unc(self):
+        """GTT_APP_DIR с UNC не становится папкой данных .app. Обычный путь остаётся."""
+        import launcher.runtime as l_rt
+
+        mac_exe = Path("/Applications/GameTimeTracker.app/Contents/MacOS/GameTimeTracker")
+        fallback = Path.home() / "Library" / "Application Support" / "GameTimeTracker"
+        with mock.patch.object(l_rt, "IS_MACOS", True), mock.patch.dict(
+            os.environ, {"GTT_APP_DIR": r"\\evil\share"}, clear=False
+        ):
+            self.assertEqual(l_rt._frozen_user_data_dir(mac_exe), fallback)
+        with mock.patch.object(l_rt, "IS_MACOS", True), mock.patch.dict(
+            os.environ, {"GTT_APP_DIR": "/tmp/gtt-data"}, clear=False
+        ):
+            self.assertEqual(l_rt._frozen_user_data_dir(mac_exe), Path("/tmp/gtt-data"))
+
+    def test_bundle_icon_symlink_inside_app_is_served(self):
+        """PyInstaller: симлинк Frameworks/app_icon.png → Resources отдаётся, ссылка наружу — нет."""
+        import urllib.error
+        import urllib.request
+
+        import launcher.http_server as icon_http
+        from launcher.http_server import start_local_asset_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = root / "GameTimeTracker.app"
+            frameworks = app / "Contents" / "Frameworks"
+            resources = app / "Contents" / "Resources"
+            data_dir = root / "data"
+            games = root / "games"
+            frameworks.mkdir(parents=True)
+            resources.mkdir()
+            data_dir.mkdir()
+            games.mkdir()
+            payload = b"\x89PNG\r\n\x1a\nBUNDLEICON"
+            (resources / "app_icon.png").write_bytes(payload)
+            (frameworks / "app_icon.png").symlink_to("../Resources/app_icon.png")
+            outside = root / "secret.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\nSECRET")
+            (data_dir / "app_icon.png").symlink_to(outside)
+
+            srv, port = start_local_asset_server(data_dir, games, bundle_dir=frameworks)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/app_icon.png", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), payload)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            (frameworks / "app_icon.png").unlink()
+            (frameworks / "app_icon.png").symlink_to(outside)
+            (data_dir / "app_icon.png").unlink()
+            with mock.patch.object(icon_http, "APP_ICON_PNG_PATH", data_dir / "missing.png"):
+                srv, port = start_local_asset_server(data_dir, games, bundle_dir=frameworks)
+                try:
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}/app_icon.png", timeout=3)
+                    self.assertEqual(ctx.exception.code, 403)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
     def test_release_self_check_and_packaging_version_consistency(self):
         """Проверка согласованности версий pyproject.toml <-> APP_VERSION, packaging/build_release.py и --self-check."""
@@ -1878,6 +2122,7 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         from launcher.api import LauncherApi
         from launcher import config as l_cfg
         from launcher.tracking_loop import TrackingController
+        from tracker.platform_gate import SUPPORTS_LIVE_TRACKING
 
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
             root = Path(td1)
@@ -1914,36 +2159,38 @@ class TestLauncherApiAndHttp(unittest.TestCase):
                 finally:
                     api.stop_tracking()
 
-            # 3. В TrackingController._async_loop finalize() удалённого трекера вызывается ВНЕ self._lock и в try/except
-            lock = threading.Lock()
-            ctrl = TrackingController(
-                lib=mock.MagicMock(list_games=mock.MagicMock(return_value=[])),
-                lock=lock,
-                push_log=lambda _m: None,
-                on_history_changed=lambda: None,
-            )
-            lock_state_in_finalize = []
-            stop_evt = threading.Event()
+            # 3. В TrackingController._async_loop finalize() удалённого трекера вызывается ВНЕ self._lock и в try/except.
+            # На macOS этот цикл сразу выходит: учёт запуска идёт через run_launched_time_loop.
+            if SUPPORTS_LIVE_TRACKING:
+                lock = threading.Lock()
+                ctrl = TrackingController(
+                    lib=mock.MagicMock(list_games=mock.MagicMock(return_value=[])),
+                    lock=lock,
+                    push_log=lambda _m: None,
+                    on_history_changed=lambda: None,
+                )
+                lock_state_in_finalize = []
+                stop_evt = threading.Event()
 
-            class _FakeTracker:
-                profile = mock.MagicMock(process_name="removed.exe")
-                is_fast_probe_active = False
+                class _FakeTracker:
+                    profile = mock.MagicMock(process_name="removed.exe")
+                    is_fast_probe_active = False
 
-                def finalize(self):
-                    lock_state_in_finalize.append(lock.locked())
-                    stop_evt.set()
-                    raise OSError("simulated disk error")
+                    def finalize(self):
+                        lock_state_in_finalize.append(lock.locked())
+                        stop_evt.set()
+                        raise OSError("simulated disk error")
 
-            ctrl.trackers["removed_slug"] = _FakeTracker()
-            fake_probe = mock.MagicMock()
-            fake_probe.get_foreground_info.return_value = ("", None)
-            fake_probe.get_running_process_names.return_value = set()
+                ctrl.trackers["removed_slug"] = _FakeTracker()
+                fake_probe = mock.MagicMock()
+                fake_probe.get_foreground_info.return_value = ("", None)
+                fake_probe.get_running_process_names.return_value = set()
 
-            with mock.patch("launcher.tracking_loop.WindowsSystemProbe", return_value=fake_probe):
-                asyncio.run(ctrl._async_loop(stop_evt))
+                with mock.patch("launcher.tracking_loop.WindowsSystemProbe", return_value=fake_probe):
+                    asyncio.run(ctrl._async_loop(stop_evt))
 
-            self.assertEqual(lock_state_in_finalize, [False])
-            self.assertNotIn("removed_slug", ctrl.trackers)
+                self.assertEqual(lock_state_in_finalize, [False])
+                self.assertNotIn("removed_slug", ctrl.trackers)
 
 
     def test_tracking_stop_worker_guard_death_maintenance_and_dialog_prevalidation(self):
@@ -2339,8 +2586,8 @@ class TestLauncherApiAndHttp(unittest.TestCase):
 
                 # Успешное применение кандидата обложки по URL
                 with (
-                    mock.patch("library.manager.is_safe_remote_image_url", return_value=True),
-                    mock.patch("library.manager._http_download_bytes", return_value=png_bytes),
+                    mock.patch("library.custom_media.is_safe_remote_image_url", return_value=True),
+                    mock.patch("library.custom_media._http_download_bytes", return_value=png_bytes),
                 ):
                     r_apply = api.apply_game_media_candidate("celeste", "cover", "https://cdn.example.com/hero.png")
                 self.assertTrue(r_apply.get("ok"))
@@ -2486,7 +2733,12 @@ class TestLauncherApiAndHttp(unittest.TestCase):
 
         self.assertEqual(
             normalize_app_settings(None),
-            {"close_to_tray": False, "start_minimized_to_tray": False, "autostart": False},
+            {
+                "close_to_tray": False,
+                "start_minimized_to_tray": False,
+                "autostart": False,
+                "manual_tracking_enabled": False,
+            },
         )
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2496,12 +2748,22 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             saved1 = save_app_settings({"close_to_tray": True}, config_path=cfg_path)
             self.assertEqual(
                 saved1,
-                {"close_to_tray": True, "start_minimized_to_tray": False, "autostart": False},
+                {
+                    "close_to_tray": True,
+                    "start_minimized_to_tray": False,
+                    "autostart": False,
+                    "manual_tracking_enabled": False,
+                },
             )
             saved2 = save_app_settings({"start_minimized_to_tray": True}, config_path=cfg_path)
             self.assertEqual(
                 saved2,
-                {"close_to_tray": True, "start_minimized_to_tray": True, "autostart": False},
+                {
+                    "close_to_tray": True,
+                    "start_minimized_to_tray": True,
+                    "autostart": False,
+                    "manual_tracking_enabled": False,
+                },
             )
             self.assertEqual(load_app_settings(config_path=cfg_path), saved2)
 
@@ -2855,14 +3117,15 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 api._shutdown()
 
-    def test_storage_modal_autostart_registry_path_escaped(self):
-        r"""Путь реестра HKCU\... в storage_modal.js корректно экранирован двойными обратными слэшами."""
+    def test_storage_modal_autostart_hint_is_platform_neutral(self):
+        """Подсказка автозапуска не называет реестр и одинакова на всех ОС."""
         js_src = Path("src/ui/js/storage_modal.js").read_text(encoding="utf-8")
-        expected = r"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-        self.assertIn(expected, js_src)
+        self.assertIn("Автозапуск при входе в систему активен.", js_src)
+        self.assertNotIn("HKCU", js_src)
+        self.assertNotIn("реестр", js_src.lower())
 
     def test_json_file_import_handles_utf8_bom_and_autostart_platform_guard(self):
-        """read_json_file_dialog и import_app_settings_json корректно читают UTF-8 BOM, а autostart проверяет IS_WINDOWS через or."""
+        """read_json_file_dialog и import_app_settings_json корректно читают UTF-8 BOM, а autostart без Windows не открывает реестр."""
         from launcher import LauncherApi, api_library, api_system, autostart
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2896,13 +3159,14 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             finally:
                 api._shutdown()
 
-        # 3) autostart._resolve_winreg возвращает None при IS_WINDOWS=False даже на win32
-        with mock.patch.object(autostart, "IS_WINDOWS", False), mock.patch.object(autostart.sys, "platform", "win32"):
+        # 3) autostart._resolve_winreg возвращает None при IS_WINDOWS=False
+        with mock.patch.object(autostart, "IS_WINDOWS", False):
             self.assertIsNone(autostart._resolve_winreg())
 
     def test_tray_show_preserves_maximized_window_and_focus_avoids_sw_restore(self):
         """Открытие из трея не вызывает window.restore() и не сбрасывает развёрнутое окно в маленькое; focus_existing_launcher_window использует SW_SHOW вместо SW_RESTORE для скрытого окна."""
         import importlib
+        import sys
         from unittest import mock
 
         main_mod = importlib.import_module("launcher.main")
@@ -2940,7 +3204,10 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         )
         with mock.patch.object(main_mod, "focus_existing_launcher_window", return_value=True) as focus_mock:
             tray._on_show()
-        self.assertEqual(calls, ["show", "maximize"])
+        if sys.platform == "win32":
+            self.assertEqual(calls, ["show", "maximize"])
+        else:
+            self.assertEqual(calls, ["show"])
         self.assertNotIn("restore", calls)
         focus_mock.assert_called_once_with("Game Time Tracker", via_tray=False)
 
@@ -3084,6 +3351,185 @@ class TestLauncherApiAndHttp(unittest.TestCase):
             self.assertIsNone(fake_tr._last_debug_trace_sig)
             self.assertLess(fake_tr._last_debug_trace_ts, 0.0)
 
+    def test_restore_rollback_incomplete_refreshes_launcher_caches(self):
+        """Незавершённый откат replace уже подменил games/: кэши лаунчера сбрасываются до ошибки.
+
+        Успешный откат каталога диск не меняет, и прежние суммы часов остаются.
+        """
+        from launcher.api import LauncherApi
+        from launcher.config import load_network_policy
+        from launcher.process_match import _RESOLVE_CACHE, clear_resolve_cache
+        from library import backup as backup_mod
+        from library.backup import export_backup_zip
+        from library.network import get_network_policy, set_network_policy
+
+        def _seed_stale(api: LauncherApi) -> None:
+            api._games_dirty = False
+            api._history_totals = {
+                "new_game": {"launched_sec": 7.0, "real_play_sec": 7.0, "deaths": 9},
+                "existing_game": {"launched_sec": 3.0, "real_play_sec": 3.0, "deaths": 1},
+            }
+            api._live_games_cache = [("stale",)]
+            api._live_games_cache_ts = 50.0
+            api._annotations_cache.set("new_game", (1, 1), [{"id": "stale"}])
+            api._analytics_cache.set(("new_game", "day"), (1, 1), {"hours": 1})
+            api._active_ann_base_cache.set("new_game:ann", (1, 1), 12.0)
+            _RESOLVE_CACHE.set(("stale-resolve",), (0, 0), (0.0, None), copy_result=False)
+
+        prev_pol = get_network_policy()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src_root = root / "src"
+                dst_root = root / "dst"
+                src_mgr = glib.GameLibraryManager(src_root)
+                _meta, prof = src_mgr.add_game("New Game", "new.exe")
+                Path(prof.jsonl_log_file).write_text(
+                    json.dumps({
+                        "type": "interval",
+                        "interval_id": "i1",
+                        "session_id": "s1",
+                        "process": "new.exe",
+                        "state": "GAMEPLAY",
+                        "start": "2026-04-02T12:00:00",
+                        "end": "2026-04-02T12:10:00",
+                        "duration_sec": 600.0,
+                    })
+                    + "\n"
+                    + json.dumps({
+                        "type": "event",
+                        "event_id": "ev1",
+                        "session_id": "s1",
+                        "process": "new.exe",
+                        "event": "death",
+                        "at": "2026-04-02T12:05:00",
+                        "matched": "YOU DIED",
+                    })
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (src_root / "app_config.json").write_text(
+                    json.dumps({"network": {"offline_mode": False, "ra_api_key": "from_archive"}}),
+                    encoding="utf-8",
+                )
+                archive = root / "incoming.zip"
+                exp = export_backup_zip(src_mgr.games_dir, src_root / "app_config.json", archive)
+                self.assertTrue(exp["ok"], exp)
+
+                api = LauncherApi(dst_root, asset_port=0)
+                try:
+                    api._lib.add_game("Existing Game", "existing.exe")
+                    config_path = api._config_path
+                    config_path.write_text(
+                        json.dumps({"network": {"offline_mode": True}}),
+                        encoding="utf-8",
+                    )
+                    _seed_stale(api)
+                    real_write = backup_mod.atomic_write_bytes
+
+                    def _fail_config(path, data):
+                        if Path(path).resolve() == config_path.resolve():
+                            raise OSError("нет места")
+                        real_write(path, data)
+
+                    def _fail_restore(*_args, **_kwargs):
+                        raise OSError("откат не записался")
+
+                    with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config), mock.patch.object(
+                        backup_mod, "_restore_previous_games_dir", side_effect=_fail_restore
+                    ), mock.patch(
+                        "launcher.api_system.load_network_policy", wraps=load_network_policy
+                    ) as reload_policy:
+                        stuck = api.restore_backup_zip(str(archive), "replace")
+
+                    self.assertFalse(stuck["ok"])
+                    self.assertEqual(stuck.get("code"), "restore_rollback_incomplete")
+                    self.assertIn("Каталог игр уже заменён архивом", stuck["message"])
+                    self.assertNotIn("Восстановление завершено", stuck["message"])
+                    self.assertNotIn("полностью восстановлена", stuck["message"])
+                    reload_policy.assert_called_once_with(config_path=config_path)
+                    self.assertTrue(api._games_dirty)
+                    self.assertIsNone(api._live_games_cache)
+                    self.assertEqual(api._live_games_cache_ts, 0.0)
+                    self.assertNotIn("new_game", api._annotations_cache)
+                    self.assertNotIn(("new_game", "day"), api._analytics_cache)
+                    self.assertNotIn("new_game:ann", api._active_ann_base_cache)
+                    resolve_hit, _ = _RESOLVE_CACHE.get(("stale-resolve",), (0, 0), copy_result=False)
+                    self.assertFalse(resolve_hit)
+                    self.assertIsNotNone(api._lib.get_game("new_game"))
+                    self.assertIsNone(api._lib.get_game("existing_game"))
+                    totals = api._combined_totals("new_game")
+                    self.assertEqual(totals["real_play_sec"], 600.0)
+                    self.assertEqual(totals["deaths"], 1)
+                    self.assertNotIn("existing_game", api._history_totals)
+                    boot = api.get_bootstrap()
+                    self.assertTrue(boot["ok"])
+                    card = next(g for g in boot["games"] if g["meta"]["slug"] == "new_game")
+                    self.assertEqual(card["totals"]["real_play_sec"], 600.0)
+                    self.assertEqual(card["totals"]["deaths"], 1)
+                    self.assertFalse(any(g["meta"]["slug"] == "existing_game" for g in boot["games"]))
+                finally:
+                    api._shutdown()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src_root = root / "src"
+                dst_root = root / "dst"
+                src_mgr = glib.GameLibraryManager(src_root)
+                src_mgr.add_game("New Game", "new.exe")
+                (src_root / "app_config.json").write_text(
+                    json.dumps({"network": {"offline_mode": False}}),
+                    encoding="utf-8",
+                )
+                archive = root / "incoming.zip"
+                exp = export_backup_zip(src_mgr.games_dir, src_root / "app_config.json", archive)
+                self.assertTrue(exp["ok"], exp)
+
+                api = LauncherApi(dst_root, asset_port=0)
+                try:
+                    api._lib.add_game("Existing Game", "existing.exe")
+                    config_path = api._config_path
+                    config_path.write_text(
+                        json.dumps({"network": {"offline_mode": True}}),
+                        encoding="utf-8",
+                    )
+                    config_before = config_path.read_bytes()
+                    _seed_stale(api)
+                    real_write = backup_mod.atomic_write_bytes
+
+                    def _fail_config(path, data):
+                        if Path(path).resolve() == config_path.resolve():
+                            raise OSError("нет места")
+                        real_write(path, data)
+
+                    with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config), mock.patch(
+                        "launcher.api_system.load_network_policy", wraps=load_network_policy
+                    ) as reload_policy:
+                        kept = api.restore_backup_zip(str(archive), "replace")
+
+                    self.assertFalse(kept["ok"])
+                    self.assertNotEqual(kept.get("code"), "restore_rollback_incomplete")
+                    self.assertIn("Текущие данные сохранены", kept["message"])
+                    reload_policy.assert_not_called()
+                    self.assertFalse(api._games_dirty)
+                    self.assertEqual(api._live_games_cache, [("stale",)])
+                    self.assertEqual(api._history_totals["new_game"]["deaths"], 9)
+                    self.assertIn("new_game", api._annotations_cache)
+                    resolve_hit, _ = _RESOLVE_CACHE.get(("stale-resolve",), (0, 0), copy_result=False)
+                    self.assertTrue(resolve_hit)
+                    self.assertEqual(config_path.read_bytes(), config_before)
+                    self.assertIsNotNone(api._lib.get_game("existing_game"))
+                    self.assertIsNone(api._lib.get_game("new_game"))
+                finally:
+                    api._shutdown()
+        finally:
+            clear_resolve_cache()
+            set_network_policy(
+                offline_mode=prev_pol.get("offline_mode"),
+                enabled_sources=prev_pol.get("enabled_sources"),
+                ra_api_key=prev_pol.get("ra_api_key") if isinstance(prev_pol.get("ra_api_key"), str) else "",
+            )
+
 
     def test_launcher_api_merge_games_validation_tracking_guard_and_success(self):
         """LauncherApi.merge_games валидирует slug, блокируется при трекинге и корректно переносит историю."""
@@ -3223,6 +3669,135 @@ class TestLauncherApiAndHttp(unittest.TestCase):
         sess_js = (BASE_DIR / "src" / "ui" / "js" / "session.js").read_text(encoding="utf-8")
         self.assertIn("hiddenSlugs", sess_js)
         self.assertIn("visibleGames", sess_js)
+
+    def test_manual_tracking_persistence_across_restart_and_auto_isolation(self):
+        """Ручной старт/стоп трекинга сохраняет manual_tracking_enabled и переживает перезапуск, а автотрекинг и перенос настроек его не трогают."""
+        from unittest import mock
+        from launcher.api import LauncherApi
+        from launcher.config import (
+            apply_portable_app_settings,
+            build_portable_app_settings,
+            load_app_settings,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            api = LauncherApi(root, asset_port=0)
+            try:
+                # 1. Неудачный ручной старт (нет включённых игр) не включает флаг
+                r_empty = api.start_tracking()
+                self.assertFalse(r_empty["ok"])
+                self.assertFalse(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                api._lib.add_game(title="Hollow Knight", process_name="hollow_knight.exe")
+
+                def _fake_start(auto_started=False):
+                    ctrl = api._tracker_ctrl
+                    if ctrl.running:
+                        if not auto_started and ctrl.auto_started:
+                            ctrl.auto_started = False
+                            return True, "Трекинг переведён в ручной режим."
+                        return True, "Трекинг уже запущен."
+                    ctrl.running = True
+                    ctrl.auto_started = bool(auto_started)
+                    return True, "Трекинг запущен."
+
+                def _fake_stop():
+                    ctrl = api._tracker_ctrl
+                    ctrl.running = False
+                    ctrl.auto_started = False
+                    return True, "Трекинг остановлен, данные сохранены."
+
+                with mock.patch.object(api._tracker_ctrl, "start", side_effect=_fake_start), mock.patch.object(
+                    api._tracker_ctrl, "stop", side_effect=_fake_stop
+                ):
+                    # 2. Автотрекинг (как при launch_game) не выставляет manual_tracking_enabled
+                    r_auto = api._start_tracking_internal(auto_started=True)
+                    self.assertTrue(r_auto["ok"])
+                    self.assertTrue(api._tracking_auto_started)
+                    self.assertFalse(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                    # 3. Ручное включение (перевод из авто в ручной) сохраняет manual_tracking_enabled=True
+                    r_man = api.start_tracking()
+                    self.assertTrue(r_man["ok"])
+                    self.assertFalse(api._tracking_auto_started)
+                    self.assertTrue(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                    # 4. Сохранение прочих настроек приложения и переносимый экспорт/импорт не трогают флаг
+                    with mock.patch("launcher.api_system.get_autostart_status", return_value={"supported": False, "enabled": False, "path_matches": False}):
+                        self.assertTrue(api.set_app_settings({"close_to_tray": True})["ok"])
+                    self.assertTrue(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+
+                    portable = build_portable_app_settings(config_path=api._config_path)
+                    self.assertNotIn("manual_tracking_enabled", portable["app"])
+                    apply_portable_app_settings(
+                        {"app": {"close_to_tray": False, "manual_tracking_enabled": False}},
+                        config_path=api._config_path,
+                    )
+                    self.assertTrue(load_app_settings(config_path=api._config_path)["manual_tracking_enabled"])
+            finally:
+                # 5. Штатное закрытие (_shutdown) НЕ сбрасывает manual_tracking_enabled
+                api._shutdown()
+
+            self.assertTrue(load_app_settings(config_path=root / "app_config.json")["manual_tracking_enabled"])
+
+            # 6. После перезапуска _restore_manual_tracking() восстанавливает ручной режим, а stop_tracking() сбрасывает флаг
+            api2 = LauncherApi(root, asset_port=0)
+            try:
+                def _fake_start2(auto_started=False):
+                    api2._tracker_ctrl.running = True
+                    api2._tracker_ctrl.auto_started = bool(auto_started)
+                    return True, "Трекинг запущен."
+
+                def _fake_stop2():
+                    api2._tracker_ctrl.running = False
+                    api2._tracker_ctrl.auto_started = False
+                    return True, "Трекинг остановлен, данные сохранены."
+
+                with mock.patch.object(api2._tracker_ctrl, "start", side_effect=_fake_start2), mock.patch.object(
+                    api2._tracker_ctrl, "stop", side_effect=_fake_stop2
+                ):
+                    r_restored = api2._restore_manual_tracking()
+                    self.assertTrue(r_restored["ok"])
+                    self.assertTrue(api2._tracking_running)
+                    self.assertFalse(api2._tracking_auto_started)
+
+                    r_stop = api2.stop_tracking()
+                    self.assertTrue(r_stop["ok"])
+                    self.assertFalse(load_app_settings(config_path=api2._config_path)["manual_tracking_enabled"])
+            finally:
+                api2._shutdown()
+
+    def test_dialog_path_validation_across_file_pickers(self):
+        """Все файловые диалоги LauncherApi единообразно отклоняют UNC-пути с code='unsafe_path'."""
+        from unittest import mock
+        from launcher.api import LauncherApi
+
+        unc_file = Path(r"\\evil-host\share\payload.zip")
+        unc_dir = Path(r"\\evil-host\share\backups")
+
+        with tempfile.TemporaryDirectory() as td:
+            api = LauncherApi(Path(td), asset_port=0)
+            api._window = object()
+            api._webview = object()
+            try:
+                meta, _ = api._lib.add_game(title="Test Game", process_name="test.exe")
+
+                with mock.patch("launcher.api_library.open_file_dialog", return_value=unc_file):
+                    self.assertEqual(api.pick_exe_file().get("code"), "unsafe_path")
+                    self.assertEqual(api.pick_cover_image(meta.slug).get("code"), "unsafe_path")
+                    self.assertEqual(api.pick_ocr_sample_image().get("code"), "unsafe_path")
+
+                with mock.patch("launcher.api_system.save_file_dialog", return_value=unc_file):
+                    self.assertEqual(api.export_backup_zip().get("code"), "unsafe_path")
+
+                with mock.patch("launcher.api_system.open_file_dialog", return_value=unc_file):
+                    self.assertEqual(api.pick_backup_zip().get("code"), "unsafe_path")
+
+                with mock.patch("launcher.api_system.open_folder_dialog", return_value=unc_dir):
+                    self.assertEqual(api.pick_auto_backup_dir().get("code"), "unsafe_path")
+            finally:
+                api._shutdown()
 
 if __name__ == "__main__":
     unittest.main()

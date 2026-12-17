@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from tracker.io_utils import has_symlink_in_path, loads_json_bounded, read_bytes_bounded, read_text_bounded
-from ..models import IS_WINDOWS, ScannedGame, slugify
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .fs_probe import (
     _compute_dir_size_bytes,
@@ -119,7 +120,7 @@ def _discover_epic_paths(
     manifests_dir_override: Optional[Path] = None,
     launcher_dat_override: Optional[Path] = None,
 ) -> Tuple[List[Path], List[Path]]:
-    """Находит все возможные папки Manifests и файлы LauncherInstalled.dat на Windows."""
+    """Находит папки Manifests и файлы LauncherInstalled.dat на Windows и macOS."""
     manifest_dirs: List[Path] = []
     dat_files: List[Path] = []
 
@@ -183,6 +184,14 @@ def _discover_epic_paths(
         _add_dir(la / "EpicGamesLauncher" / "Saved" / "Manifests")
         _add_dat(la / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat")
 
+    if IS_MACOS:
+        support = Path.home() / "Library" / "Application Support" / "Epic"
+        for launcher_name in ("EpicGamesLauncher", "Epic Games Launcher"):
+            data = support / launcher_name / "Data"
+            _add_dir(data / "Manifests")
+            _add_dat(data / "LauncherInstalled.dat")
+        _add_dat(support / "UnrealEngineLauncher" / "LauncherInstalled.dat")
+
     return manifest_dirs, dat_files
 
 
@@ -200,6 +209,10 @@ def _load_epic_catcache_titles(prog_data: Optional[Path] = None) -> Dict[str, st
         if os.environ.get("PROGRAMDATA"):
             candidates.append(Path(os.environ["PROGRAMDATA"]) / "Epic" / "EpicGamesLauncher" / "Data" / "Catalog" / "catcache.bin")
         candidates.append(Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Catalog\catcache.bin"))
+        if IS_MACOS:
+            support = Path.home() / "Library" / "Application Support" / "Epic"
+            for launcher_name in ("EpicGamesLauncher", "Epic Games Launcher"):
+                candidates.append(support / launcher_name / "Data" / "Catalog" / "catcache.bin")
 
     for cpath in candidates:
         if not cpath.exists() or has_symlink_in_path(cpath):

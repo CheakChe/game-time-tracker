@@ -7,13 +7,19 @@ import re
 from pathlib import Path
 from typing import List, Optional, Protocol, runtime_checkable
 
-from tracker.io_utils import has_symlink_in_path, read_text_bounded
-from ..models import IS_WINDOWS, ScannedGame
+from tracker.io_utils import has_symlink_in_path, is_unc_or_control_path, read_text_bounded
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+from ..models import ScannedGame
 
 __all__ = [
     "StoreScannerProtocol",
     "IGNORED_EXE_TOKENS",
     "IGNORED_DIRS",
+    "_clean_fs_path",
+    "_env_dir",
+    "_safe_dir",
+    "_safe_file",
+    "_first_existing_file",
     "_read_text_bounded",
     "_read_reg_str",
     "find_steam_roots",
@@ -40,6 +46,46 @@ def _read_text_bounded(path: Path, max_bytes: int = 65536, encoding: str = "utf-
     if has_symlink_in_path(path):
         raise OSError(f"Символическая ссылка запрещена: {path}")
     return read_text_bounded(path, max_bytes=max_bytes, encodings=(encoding,), errors="ignore")
+
+
+def _safe_dir(path: Path) -> bool:
+    """Каталог существует, не является симлинком и не лежит за симлинком."""
+    try:
+        return path.is_dir() and not path.is_symlink() and not has_symlink_in_path(path)
+    except OSError:
+        return False
+
+
+def _safe_file(path: Path) -> bool:
+    """Файл существует, не является симлинком и не лежит за симлинком."""
+    try:
+        return path.is_file() and not path.is_symlink() and not has_symlink_in_path(path)
+    except OSError:
+        return False
+
+
+def _first_existing_file(candidates: List[Path]) -> str:
+    """Первый безопасный файл из списка кандидатов, иначе пустая строка."""
+    for path in candidates:
+        if _safe_file(path):
+            return str(path)
+    return ""
+
+
+def _env_dir(name: str) -> str:
+    """Каталог из переменной окружения. Пустое значение, UNC и управляющие символы отбрасываются."""
+    raw = os.environ.get(name, "").strip()
+    if is_unc_or_control_path(raw):
+        return ""
+    return raw
+
+
+def _clean_fs_path(p_str: str) -> str:
+    """Убирает кавычки и отклоняет UNC-пути и управляющие символы."""
+    cleaned = str(p_str or "").strip().strip('"').strip("'").strip()
+    if not cleaned or is_unc_or_control_path(cleaned):
+        return ""
+    return cleaned
 
 
 def _read_reg_str(hive: int, subkey: str, value_name: str) -> Optional[str]:
@@ -81,6 +127,10 @@ def find_steam_roots(steam_root_override: Optional[Path] = None) -> List[Path]:
         for fallback in (Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")):
             if fallback.exists() and fallback not in roots:
                 roots.append(fallback)
+    if IS_MACOS:
+        mac_root = Path.home() / "Library" / "Application Support" / "Steam"
+        if mac_root.is_dir() and mac_root not in roots:
+            roots.append(mac_root)
     return roots
 
 
@@ -99,6 +149,15 @@ def find_gog_galaxy_db(db_path_override: Optional[Path] = None) -> List[Path]:
     default_db = Path(r"C:\ProgramData\GOG.com\Galaxy\storage\galaxy-2.0.db")
     if default_db not in candidates:
         candidates.append(default_db)
+    if IS_MACOS:
+        home_db = Path.home() / "Library" / "Application Support" / "GOG.com" / "Galaxy" / "storage" / "galaxy-2.0.db"
+        shared_variants = (
+            Path("/Users/Shared/GOG.com/Galaxy/storage/galaxy-2.0.db"),
+            Path("/Users/Shared/GOG.com/Galaxy/Storage/galaxy-2.0.db"),
+        )
+        for mac_db in (home_db, *shared_variants):
+            if mac_db not in candidates:
+                candidates.append(mac_db)
     return candidates
 
 

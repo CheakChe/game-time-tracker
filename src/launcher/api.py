@@ -45,7 +45,9 @@ from launcher.config import (
     load_network_policy,
     load_ui_prefs,
 )
+from launcher.process_match import clear_resolve_cache
 from launcher.runtime import boot_log
+from launcher.status_controller import tracking_action_label
 from launcher.tracking_loop import TrackingController, build_live_session_payload
 from library.manager import GameLibraryManager
 from library.models import GameMeta, format_size_bytes
@@ -55,7 +57,7 @@ from library.network import (
 from library.scanners import is_game_installed
 from tracker.analytics import load_annotation_detail
 from tracker.timeline_cache import load_timeline_totals_cached
-from tracker.capture import IS_WINDOWS
+from tracker.platform_gate import IS_WINDOWS, platform_capabilities
 from tracker.engine import GameTimeTracker
 from tracker.io_utils import BoundedStatCache, file_stat_sig, has_symlink_in_path, is_unc_or_control_path
 from tracker.models import GameProfile
@@ -212,6 +214,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
     def _games_dirty(self, val: bool) -> None:
         self._tracker_ctrl.games_dirty = bool(val)
         if val:
+            clear_resolve_cache()
             with self._lock:
                 self._live_games_cache = None
                 self._live_games_cache_ts = 0.0
@@ -442,6 +445,10 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
             ok, msg = self._tracker_ctrl.start(auto_started=auto_started)
         return api_from_result(ok, msg)
 
+    def _restore_manual_tracking(self) -> Dict[str, Any]:
+        """Восстанавливает ручной трекинг при старте приложения без перезаписи app_config.json."""
+        return self._start_tracking_internal(auto_started=False)
+
     def _shutdown(self) -> None:
         """Внутренний метод завершения рабочего потока при закрытии окна."""
         self._tracker_ctrl.shutdown()
@@ -452,7 +459,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
         for meta, prof in self._lib.list_games():
             with self._lock:
                 tr = self._tracker_ctrl.get_tracker(meta.slug)
-            live_st, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs)
+            live_st, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs, meta)
             comb = self._combined_totals(meta.slug)
             comb["store_playtime_sec"] = effective_store_playtime_sec(meta, comb.get("launched_sec", 0.0))
             games_payload.append({
@@ -471,11 +478,16 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
             games=games_payload,
             tracking_running=self._tracking_running,
             tracking_auto_started=self._tracking_auto_started,
+            tracking_toggle_label=tracking_action_label(
+                self._tracking_running,
+                auto_started=self._tracking_auto_started,
+            ),
             debug_enabled=self._debug_enabled,
             debug_lines=list(self._log_history),
             available_ocr=self._available_ocr,
             ui_prefs=load_ui_prefs(config_path=self._config_path),
             network_policy=get_public_network_policy(),
+            platform=platform_capabilities(),
         )
 
     def _list_games_for_live_state(self, now_mono: float) -> List[Tuple[GameMeta, GameProfile]]:
@@ -508,7 +520,7 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
         for meta, prof in self._list_games_for_live_state(now_mono):
             with self._lock:
                 tr = self._tracker_ctrl.get_tracker(meta.slug)
-            st_str, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs)
+            st_str, is_run = compute_live_game_status(prof, tr, self._tracking_running, running_procs, meta)
             states[meta.slug] = st_str
 
             comb = self._combined_totals(meta.slug)
@@ -564,6 +576,10 @@ class LauncherApi(LibraryApiMixin, LibraryScanApiMixin, TimelineApiMixin, Achiev
         return api_ok(
             tracking_running=self._tracking_running,
             tracking_auto_started=self._tracking_auto_started,
+            tracking_toggle_label=tracking_action_label(
+                self._tracking_running,
+                auto_started=self._tracking_auto_started,
+            ),
             active_labels=active_labels,
             live_sessions=live_sessions,
             states=states,

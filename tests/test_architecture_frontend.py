@@ -26,6 +26,7 @@ UI_JS_LAYER: Dict[str, int] = {
     "utils.js": 0,
     "state.js": 1,
     "ui_primitives.js": 2,
+    "ui_controls.js": 3,
     "sidebar.js": 3,
     "session.js": 3,
     "timeline.js": 3,
@@ -34,6 +35,7 @@ UI_JS_LAYER: Dict[str, int] = {
     "analytics.js": 3,
     "settings.js": 3,
     "library_modals.js": 3,
+    "library_scan_modal.js": 3,
     "storage_modal.js": 3,
     "dev_health.js": 3,
     "app.js": 4,
@@ -244,6 +246,55 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
                     unknown.append(f"{p.name}: неизвестный атрибут {attr}")
         self.assertEqual(unknown, [], "Неподдерживаемые data-dyn-* атрибуты:\n" + "\n".join(unknown))
 
+    def test_canonical_windows_copy_is_static_html(self):
+        """Подписи заданы в index.html и не переписываются из JS под конкретную ОС."""
+        html = (UI_DIR / "index.html").read_text(encoding="utf-8")
+        for phrase in (
+            "Запуск и фоновая работа",
+            "Автозапуск при входе в систему",
+            "Исполняемый файл",
+            "Имя процесса для трекера",
+        ):
+            self.assertIn(phrase, html)
+        js = "\n".join(
+            _strip_js_comments(p.read_text(encoding="utf-8"))
+            for p in UI_JS_DIR.glob("*.js")
+        )
+        for marker in (
+            "manualAddCopy",
+            "_applyPlatformSettingsCopy",
+            "appSettingsPlatformTitle",
+            "manExeLabel",
+            "manExeHint",
+            "manProcLabel",
+            "appSettingCloseToTrayText",
+            "appSettingStartMinText",
+            "appSettingAutostartText",
+            "secretStore",
+        ):
+            self.assertNotIn(marker, js)
+            self.assertNotIn(marker, html)
+        from launcher.status_controller import tracking_action_label
+
+        start_label = tracking_action_label(False)
+        stop_label = tracking_action_label(True)
+        self.assertIn(f">{start_label}</button>", html)
+        self.assertNotIn(stop_label, html)
+        self.assertNotIn(start_label, js)
+        self.assertNotIn(stop_label, js)
+        self.assertNotIn("#6ea8fe", js)
+        ui = html + "\n" + js
+        for marker in (
+            "HKCU",
+            "Windows DPAPI",
+            "DPAPI-ключ",
+            "(.exe)",
+            "Game.exe",
+            "только в Windows",
+            "текущей ОС",
+        ):
+            self.assertNotIn(marker, ui)
+
     def test_frontend_js_unit_helpers_via_node(self):
         """Юнит-проверка ключевых JS-хелперов (utils.js, state.js, applyDynamicStyles) через Node.js."""
         from pathlib import Path
@@ -258,14 +309,75 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             runner = Path(td) / "run_tests.mjs"
             runner.write_text(
                 """import assert from "node:assert/strict";
-import { esc, fmtDur, fmtBytes } from "./js/utils.js";
-import { ANALYTICS_CACHE, STATE, gameBySlug, invalidateAnalyticsCache } from "./js/state.js";
+import { esc, fmtDur, fmtBytes, storeIconSvg, storeLabel, trackingToggleState } from "./js/utils.js";
+import { ANALYTICS_CACHE, STATE, gameBySlug, getStateColor, getStateLabel, invalidateAnalyticsCache } from "./js/state.js";
 globalThis.window = { addEventListener() {} };
 const { applyDynamicStyles, buildGameContextMenuHtml, renderEmptyState, renderErrorBanner, setHidden, withBusyButton } = await import("./js/ui_primitives.js");
 
 assert.equal(esc('<script>"&'), "&lt;script&gt;&quot;&amp;");
+assert.equal(storeLabel("minecraft"), "Minecraft");
+assert.equal(storeLabel("horizon"), "Horizon");
+const manualIcon = storeIconSvg("manual");
+const minecraftIcon = storeIconSvg("minecraft");
+const horizonIcon = storeIconSvg("Horizon");
+assert.notEqual(minecraftIcon, manualIcon);
+assert.notEqual(horizonIcon, manualIcon);
+assert.notEqual(minecraftIcon, horizonIcon);
+assert.equal(storeIconSvg("MINECRAFT"), minecraftIcon);
+assert.ok(minecraftIcon.startsWith("<svg") && horizonIcon.includes("aria-hidden"));
 assert.equal(fmtDur(3665), "1ч 1м");
 assert.equal(fmtBytes(1536), "1.5 КБ");
+const macSnap = {
+  os: "macos",
+  live_tracking: false,
+  launched_tracking: true,
+  dxgi_capture: false,
+  winrt_ocr: false,
+};
+const macOff = trackingToggleState(macSnap, "Запустить трекинг");
+assert.equal(macOff.canTrack, true);
+assert.equal(macOff.fullTrack, false);
+assert.equal(macOff.label, "Запустить трекинг");
+assert.equal(macOff.title, "Захват экрана, OCR и опрос окна недоступны.");
+const macOn = trackingToggleState(macSnap, "Остановить трекинг");
+assert.equal(macOn.label, "Остановить трекинг");
+assert.equal(macOn.title, macOff.title);
+const macAuto = trackingToggleState(macSnap, "Остановить трекинг (авто)");
+assert.equal(macAuto.label, "Остановить трекинг (авто)");
+assert.equal(macAuto.canTrack, true);
+const winAuto = trackingToggleState({
+  os: "windows",
+  live_tracking: true,
+  launched_tracking: true,
+  dxgi_capture: true,
+  winrt_ocr: true,
+}, "Остановить трекинг (авто)");
+assert.equal(winAuto.fullTrack, true);
+assert.equal(winAuto.canTrack, true);
+assert.equal(winAuto.label, "Остановить трекинг (авто)");
+assert.equal(winAuto.title, "");
+const blocked = trackingToggleState({
+  os: "linux",
+  live_tracking: false,
+  launched_tracking: false,
+  dxgi_capture: false,
+  winrt_ocr: false,
+}, "Запустить трекинг");
+assert.equal(blocked.canTrack, false);
+assert.equal(blocked.fullTrack, false);
+assert.equal(blocked.label, "Запустить трекинг");
+assert.equal(blocked.title, "Захват экрана, OCR и опрос окна недоступны.");
+assert.equal(blocked.title.includes("Windows"), false);
+assert.equal(trackingToggleState(null, "Запустить трекинг").label, "Запустить трекинг");
+assert.equal(trackingToggleState(null, "Запустить трекинг").fullTrack, true);
+assert.equal(getStateLabel("FOCUSED"), "GAMEPLAY");
+assert.equal(getStateLabel("GAMEPLAY"), "GAMEPLAY");
+assert.equal(getStateColor("FOCUSED"), getStateColor("GAMEPLAY"));
+assert.equal(getStateColor("FOCUSED"), "#38d39f");
+assert.equal(STATE.platform.launched_tracking, true);
+assert.equal(STATE.platform.menu_bar, false);
+assert.equal(STATE.platform.login_item, false);
+assert.equal(STATE.platform.keychain, false);
 
 // Точечная инвалидация ANALYTICS_CACHE: сбрасывает только нужный slug и global, не трогая другие игры
 ANALYTICS_CACHE.clear();
@@ -708,6 +820,11 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         self.assertIn("tags: Array.isArray(lf.tags)", app_js)
         self.assertIn("createDefaultLibFilters", app_js)
         self.assertIn('res.config_restored || mode === "replace"', storage_js)
+        self.assertIn('res.code === "restore_rollback_incomplete"', storage_js)
+        self.assertRegex(
+            storage_js,
+            r'restore_rollback_incomplete[\s\S]{0,240}cancelBackupRestorePreview\(\)[\s\S]{0,160}closeModal\("backupModal"\)',
+        )
         self.assertIn("export_app_settings_json", storage_js)
         self.assertIn("import_app_settings_json", storage_js)
         self.assertIn('id="backupMergeApplyConfigCb"', index_html)
@@ -820,10 +937,10 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         self.assertIn("closeCustomSelect", app_js)
 
         # Кастомный select
-        prim_js = (UI_JS_DIR / "ui_primitives.js").read_text(encoding="utf-8")
+        ctrl_js = (UI_JS_DIR / "ui_controls.js").read_text(encoding="utf-8")
         comp_css = (UI_CSS_DIR / "components.css").read_text(encoding="utf-8")
-        self.assertIn("enhanceCustomSelects", prim_js)
-        self.assertIn("gtt-select-menu", prim_js)
+        self.assertIn("enhanceCustomSelects", ctrl_js)
+        self.assertIn("gtt-select-menu", ctrl_js)
         self.assertIn(".gtt-select-trigger", comp_css)
         self.assertIn(".gtt-select-menu", comp_css)
 
@@ -877,8 +994,8 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         self.assertNotIn("bar-val", tm_js)
 
         # Защита от откреплённого кастомного select при фоновом innerHTML-перерендере
-        prim_js = (UI_JS_DIR / "ui_primitives.js").read_text(encoding="utf-8")
-        self.assertIn("_openSelectState.selectEl.isConnected", prim_js)
+        ctrl_js = (UI_JS_DIR / "ui_controls.js").read_text(encoding="utf-8")
+        self.assertIn("_openSelectState.selectEl.isConnected", ctrl_js)
 
         # Модалка отзыва использует #reviewPlayStatusSelect вместо legacy-чекбокса #reviewCompletedInput
         html = (UI_DIR / "index.html").read_text(encoding="utf-8")
@@ -955,9 +1072,9 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         self.assertNotIn("Карточка MD", settings_js)
 
         # 3. Ширина триггера .gtt-select выравнивается по самой длинной опции
-        prim_js = (UI_JS_DIR / "ui_primitives.js").read_text(encoding="utf-8")
-        self.assertIn("_computeSelectIdealWidth", prim_js)
-        self.assertIn("_shouldAutoSizeSelect", prim_js)
+        ctrl_js = (UI_JS_DIR / "ui_controls.js").read_text(encoding="utf-8")
+        self.assertIn("_computeSelectIdealWidth", ctrl_js)
+        self.assertIn("_shouldAutoSizeSelect", ctrl_js)
 
         # 4. Минималистичные SVG-иконки вместо текстовых меток/Unicode в сайдбаре и модалке
         html = (UI_DIR / "index.html").read_text(encoding="utf-8")
@@ -975,8 +1092,8 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         # 6. Кастомный тёмный русский DatePicker (.gtt-date)
         comp_css = (UI_CSS_DIR / "components.css").read_text(encoding="utf-8")
         app_js = (UI_JS_DIR / "app.js").read_text(encoding="utf-8")
-        self.assertIn("enhanceCustomDateInputs", prim_js)
-        self.assertIn("closeCustomDatePicker", prim_js)
+        self.assertIn("enhanceCustomDateInputs", ctrl_js)
+        self.assertIn("closeCustomDatePicker", ctrl_js)
         self.assertIn("closeCustomDatePicker", app_js)
         self.assertIn(".gtt-date-pop", comp_css)
         self.assertIn(".gtt-date-day.is-selected", comp_css)
@@ -995,14 +1112,14 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         tokens_css = (UI_CSS_DIR / "tokens.css").read_text(encoding="utf-8")
         base_css = (UI_CSS_DIR / "base.css").read_text(encoding="utf-8")
         comp_css = (UI_CSS_DIR / "components.css").read_text(encoding="utf-8")
-        prim_js = (UI_JS_DIR / "ui_primitives.js").read_text(encoding="utf-8")
-        lm_js = (UI_JS_DIR / "library_modals.js").read_text(encoding="utf-8")
+        ctrl_js = (UI_JS_DIR / "ui_controls.js").read_text(encoding="utf-8")
+        scan_js = (UI_JS_DIR / "library_scan_modal.js").read_text(encoding="utf-8")
         html = (UI_DIR / "index.html").read_text(encoding="utf-8")
 
         # 1. Нативные select и date полностью скрыты через display: none + перехват label[for]
         self.assertRegex(comp_css, r"\.gtt-select-native\s*\{\s*display:\s*none;\s*\}")
         self.assertRegex(comp_css, r"\.gtt-date-native\s*\{\s*display:\s*none;\s*\}")
-        self.assertIn('closest("label[for]")', prim_js)
+        self.assertIn('closest("label[for]")', ctrl_js)
 
         # 2. Глобальный лимит расширения/сужения textarea
         self.assertRegex(base_css, r"textarea\s*\{[^}]*min-height:\s*76px[^}]*max-height:\s*360px")
@@ -1015,10 +1132,10 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
 
         # 4. Сканер игр: счётчик выбранных, кнопка «Снять все», детали update_reasons и статус «Актуальна»
         self.assertIn('id="scanConfirmBtn"', html)
-        self.assertIn("updateScanSelectionSummary", lm_js)
-        self.assertIn('data-mode="none"', lm_js)
-        self.assertIn("Актуальна · обновлять нечего", lm_js)
-        self.assertIn("g.update_reasons", lm_js)
+        self.assertIn("updateScanSelectionSummary", scan_js)
+        self.assertIn('data-mode="none"', scan_js)
+        self.assertIn("Актуальна · обновлять нечего", scan_js)
+        self.assertIn("g.update_reasons", scan_js)
 
         # Проверка backend annotate_scanned_games -> update_reasons
         from launcher.api_helpers import annotate_scanned_games
@@ -1172,7 +1289,7 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
 
     def test_scan_modal_lifecycle_handles_busy_codes_and_resets_confirm_button(self):
         """Регрессия зависания #scanModal: раздельные таймеры, сброс #scanConfirmBtn, обработка scan_in_progress и renderErrorBanner."""
-        lm_js = (UI_JS_DIR / "library_modals.js").read_text(encoding="utf-8")
+        lm_js = (UI_JS_DIR / "library_scan_modal.js").read_text(encoding="utf-8")
         self.assertIn("_scanModalPollTimer", lm_js)
         self.assertIn("_importBgPollTimer", lm_js)
         self.assertNotIn("_scanPollTimer", lm_js)
@@ -1180,6 +1297,83 @@ assert.deepEqual(sortAchievementsList(sample, "progress", "asc").map((x) => x.id
         self.assertIn("_showScanModalError", lm_js)
         self.assertIn("renderErrorBanner(", lm_js)
         self.assertIn('modal.classList.contains("open")', lm_js)
+
+    def test_frontend_js_module_and_function_size_limits(self):
+        """Контроль порогов декомпозиции (AGENTS.md): ES-модули src/ui/js/*.js <= 1000 строк, функции <= 250 строк."""
+        max_mod_lines = 1000
+        max_fn_lines = 250
+        violations: List[str] = []
+        fn_decl_re = re.compile(r"^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(")
+
+        for js_file in sorted(UI_JS_DIR.glob("*.js")):
+            src = js_file.read_text(encoding="utf-8")
+            lines = src.splitlines()
+            rel = js_file.relative_to(BASE_DIR)
+            if len(lines) > max_mod_lines:
+                violations.append(f"{rel}: {len(lines)} строк (лимит {max_mod_lines})")
+
+            for i, line in enumerate(lines):
+                m = fn_decl_re.match(line)
+                if not m:
+                    continue
+                fn_name = m.group(1)
+                depth = 0
+                started = False
+                end = i
+                in_str = ""
+                escaped = False
+                in_block_comment = False
+                for j in range(i, len(lines)):
+                    cur = lines[j]
+                    k = 0
+                    n_cur = len(cur)
+                    while k < n_cur:
+                        ch = cur[k]
+                        nxt = cur[k + 1] if k + 1 < n_cur else ""
+                        if in_block_comment:
+                            if ch == "*" and nxt == "/":
+                                in_block_comment = False
+                                k += 2
+                                continue
+                            k += 1
+                            continue
+                        if in_str:
+                            if escaped:
+                                escaped = False
+                            elif ch == "\\":
+                                escaped = True
+                            elif ch == in_str:
+                                in_str = ""
+                            k += 1
+                            continue
+                        if ch == "/" and nxt == "/":
+                            break
+                        if ch == "/" and nxt == "*":
+                            in_block_comment = True
+                            k += 2
+                            continue
+                        if ch in ("'", '"', "`"):
+                            in_str = ch
+                            k += 1
+                            continue
+                        if ch == "{":
+                            depth += 1
+                            started = True
+                        elif ch == "}":
+                            depth -= 1
+                            if started and depth == 0:
+                                end = j
+                                break
+                        k += 1
+                    if started and depth == 0:
+                        end = j
+                        break
+                fn_len = end - i + 1
+                if fn_len > max_fn_lines:
+                    violations.append(f"{rel}:{i + 1} {fn_name}(): {fn_len} строк (лимит {max_fn_lines})")
+
+        self.assertEqual(violations, [], "Превышены пороги размера ES-модулей/функций UI:\n" + "\n".join(violations))
+
 
 if __name__ == "__main__":
     unittest.main()

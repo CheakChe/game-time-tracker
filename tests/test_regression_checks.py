@@ -164,7 +164,9 @@ class TestDeathScreen(CoreCase):
         tracker, _, screen = self.make(ocr_only_when_cursor_visible=True)
         screen.frame = blocks()
         self.tick(tracker, 5)
-        screen.frame = blocks(0, 40)
+        # randint(0, 40) даёт std около 11.5, а окно смерти снимается со std >= 12.
+        # На другом OpenCV кадр уже «светлый», опрос гаснет до надписи.
+        screen.frame = blocks(0, 8)
         self.tick(tracker, 5)
         screen.vis = G.DEATH
         self.tick(tracker, 10)

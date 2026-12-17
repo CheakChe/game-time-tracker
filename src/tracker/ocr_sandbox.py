@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from .capture import ScreenAnalyzer, WindowsSystemProbe, cv2
+from .platform_gate import IS_WINDOWS
 from .classifier import TextStateClassifier
 from .io_utils import has_symlink_in_path, read_bytes_bounded
 from .models import GameProfile, _is_safe_template_path
@@ -85,6 +86,8 @@ def run_ocr_sandbox(
     norm_mode = str(mode or "text").strip().lower()
     if norm_mode not in ("text", "image", "window"):
         return {"ok": False, "error": f"Неизвестный режим песочницы: {norm_mode}"}
+    if norm_mode == "window" and probe is None and not IS_WINDOWS:
+        return {"ok": False, "error": "Захват активного окна доступен только в Windows."}
 
     classifier = TextStateClassifier(profile.keywords, death_enabled=profile.death_tracking_enabled, custom_states=profile.custom_states)
     ocr_text = ""

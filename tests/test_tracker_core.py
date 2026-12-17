@@ -582,6 +582,12 @@ class TestTrackerCore(unittest.TestCase):
             self.assertEqual(io_u.read_text_bounded(f_ok, 1024), "привет")
             with self.assertRaises(ValueError):
                 io_u.read_bytes_bounded(f_ok, 3)
+            prefix_file = Path(td) / "prefix.bin"
+            prefix_file.write_bytes(b"ABCD" + b"x" * 40)
+            self.assertEqual(io_u.read_bytes_bounded(prefix_file, 100, read_len=4), b"ABCD")
+            self.assertEqual(io_u.read_bytes_bounded(prefix_file, 100), b"ABCD" + b"x" * 40)
+            with self.assertRaises(ValueError):
+                io_u.read_bytes_bounded(prefix_file, 10, read_len=4)
 
         # Глубина JSON: скобки внутри строк не считаются, реальная глубина > max_depth блокируется до json.loads
         ok_obj = io_u.loads_json_bounded('{"s": "{{{{[[[["}', max_depth=4)
@@ -1473,6 +1479,54 @@ class TestTrackerCore(unittest.TestCase):
                 self.assertEqual(st4, GameState.UNFOCUSED)
             finally:
                 tr.finalize()
+
+    def test_launched_time_only_colors_heatmap_without_real_play(self):
+        """Интервал UNFOCUSED красит календарь только в режиме launched. Режим real_play его не красит."""
+        import asyncio
+        import time
+        from tracker.analytics import load_jsonl_analytics
+        from tracker.engine import GameTimeTracker
+        from tracker.models import GameProfile
+        from tracker.state import GameState
+        from tracker.system_probe import PosixProcessProbe
+
+        probe = PosixProcessProbe()
+        self.assertEqual(probe.get_foreground_info(), (None, None))
+        self.assertIsInstance(probe.get_running_process_names(), set)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jl = Path(tmp) / "timeline.jsonl"
+            prof = GameProfile(
+                process_name="horizon-launcher",
+                ocr_enabled=False,
+                jsonl_log_file=str(jl),
+            )
+            tr = GameTimeTracker(prof, probe=object(), screen=object())
+            try:
+                st = asyncio.run(tr.step(fg_proc="Finder", running_procs={"horizon-launcher"}))
+                self.assertEqual(st, GameState.UNFOCUSED)
+                time.sleep(0.3)
+            finally:
+                tr.finalize()
+
+            launched = load_jsonl_analytics([jl], heatmap_color="launched")
+            self.assertEqual(launched["habits"]["heatmap_color"], "launched")
+            self.assertGreater(launched["totals"]["launched_sec"], 0.2)
+            self.assertEqual(launched["totals"]["real_play_sec"], 0.0)
+            lit = [c for c in launched["habits"]["heatmap"] if c.get("level", 0) > 0]
+            self.assertTrue(lit)
+            self.assertGreater(lit[0]["launched_sec"], 0.0)
+            self.assertEqual(lit[0]["real_play_sec"], 0.0)
+            best = launched["habits"]["best_day"]
+            self.assertEqual(best["day"], lit[0]["day"])
+            self.assertGreater(best["launched_sec"], 0.0)
+            self.assertEqual(best["real_play_sec"], 0.0)
+
+            real = load_jsonl_analytics([jl], heatmap_color="real_play")
+            self.assertEqual(real["habits"]["heatmap_color"], "real_play")
+            self.assertGreater(real["totals"]["launched_sec"], 0.2)
+            self.assertTrue(all(c.get("level", 0) == 0 for c in real["habits"]["heatmap"]))
+            self.assertTrue(all("launched_sec" not in c for c in real["habits"]["heatmap"]))
 
 
     def test_time_accumulator_snapshot_thread_safety_and_consistency(self):

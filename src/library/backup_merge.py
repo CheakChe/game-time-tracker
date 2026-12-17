@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from tracker.io_utils import (
-    atomic_write_bytes,
     atomic_write_json,
+    atomic_write_bytes,
     has_symlink_in_path,
     invalidate_timeline_cache,
     iter_jsonl_records,
@@ -18,7 +18,7 @@ from tracker.io_utils import (
     read_bytes_bounded,
     read_json_file_bounded,
 )
-from tracker.models import sanitize_profile_dict
+from tracker.models import PROFILE_JSON_MAX_BYTES, PROFILE_JSON_MAX_DEPTH, sanitize_profile_dict
 
 from .auto_backup import normalize_auto_backup_config
 from .models import (
@@ -35,6 +35,11 @@ __all__ = [
     "normalize_app_settings",
     "extract_portable_app_config_updates",
     "sanitize_ui_pref",
+    "APP_CONFIG_JSON_MAX_BYTES",
+    "META_JSON_MAX_BYTES",
+    "META_JSON_MAX_DEPTH",
+    "GAME_JSON_MAX_BYTES",
+    "GAME_JSON_MAX_DEPTH",
     "sanitize_app_config_bytes_for_backup",
     "merge_preserved_secrets_into_config_bytes",
     "merge_portable_app_config_bytes",
@@ -49,10 +54,25 @@ __all__ = [
 ]
 
 BACKUP_MAX_ENTRY_BYTES = 64 * 1024 * 1024  # 64 МиБ на один файл
+# Тот же потолок, что у чтения лаунчера (launcher.config.CONFIG_MAX_BYTES).
+# Документ больше этого размера лаунчер видит как пустой и следующей записью затирает ключ.
+APP_CONFIG_JSON_MAX_BYTES = 2 * 1024 * 1024
+_APP_CONFIG_JSON_MAX_DEPTH = 16
+# Те же потолки, что у чтения библиотеки. Документ, который она не откроет, в каталог не пишется.
+META_JSON_MAX_BYTES = 4 * 1024 * 1024
+META_JSON_MAX_DEPTH = 24
+# annotations.json и achievements.json: GameLibraryManager._read_json_file_safe.
+# Больше или глубже читатель не открывает и увозит файл в .json.bak.
+GAME_JSON_MAX_BYTES = 16 * 1024 * 1024
+GAME_JSON_MAX_DEPTH = 32
+_CONFIG_PARSE_REFUSAL = (
+    "app_config.json не разобран: секреты не очищаются и файл не записывается"
+)
 APP_SETTINGS_DEFAULTS: Dict[str, bool] = {
     "close_to_tray": False,
     "start_minimized_to_tray": False,
     "autostart": False,
+    "manual_tracking_enabled": False,
 }
 
 
@@ -65,6 +85,9 @@ def normalize_app_settings(raw: Any) -> Dict[str, bool]:
             src.get("start_minimized_to_tray", APP_SETTINGS_DEFAULTS["start_minimized_to_tray"])
         ),
         "autostart": bool(src.get("autostart", APP_SETTINGS_DEFAULTS["autostart"])),
+        "manual_tracking_enabled": bool(
+            src.get("manual_tracking_enabled", APP_SETTINGS_DEFAULTS["manual_tracking_enabled"])
+        ),
     }
 
 
@@ -99,7 +122,7 @@ def extract_portable_app_config_updates(
             if k in raw_app:
                 app_updates[k] = bool(raw_app[k])
         if raw_app.get("autostart"):
-            warnings.append("Автозапуск Windows не переносится из файла настроек.")
+            warnings.append("Автозапуск при входе в систему не переносится из файла настроек.")
         if app_updates:
             updates["app"] = app_updates
             applied_sections.append("app")
@@ -172,14 +195,38 @@ def sanitize_ui_pref(key: str, value: Any) -> Tuple[bool, Any]:
     return False, None
 
 
-def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
-    """Очищает чувствительные API-ключи и токены из app_config.json перед упаковкой в .zip."""
+def _load_app_config_bytes(raw: bytes) -> Any:
+    """Разбирает app_config.json до лимита чтения лаунчера. Ошибка не подменяется исходными байтами."""
     try:
-        doc = loads_json_bounded(raw.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return raw
+        return loads_json_bounded(
+            raw.decode("utf-8"),
+            max_bytes=APP_CONFIG_JSON_MAX_BYTES,
+            max_depth=_APP_CONFIG_JSON_MAX_DEPTH,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(_CONFIG_PARSE_REFUSAL) from exc
+
+
+def _dump_app_config(doc: Dict[str, Any]) -> bytes:
+    """Сериализует конфиг так, чтобы лаунчер смог прочитать его тем же лимитом."""
+    pretty = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(pretty) <= APP_CONFIG_JSON_MAX_BYTES:
+        return pretty
+    compact = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(compact) <= APP_CONFIG_JSON_MAX_BYTES:
+        return compact
+    raise ValueError(_CONFIG_PARSE_REFUSAL)
+
+
+def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
+    """Очищает чувствительные API-ключи и токены из app_config.json перед упаковкой в .zip.
+
+    Непустые CONFIG_SECRET_KEYS становятся "". Если документ не разбирается
+    (глубина больше 16, битый JSON, не объект), исходные байты не возвращаются.
+    """
+    doc = _load_app_config_bytes(raw)
     if not isinstance(doc, dict):
-        return raw
+        raise ValueError(_CONFIG_PARSE_REFUSAL)
     changed = False
     out = dict(doc)
     net = doc.get("network")
@@ -210,21 +257,28 @@ def sanitize_app_config_bytes_for_backup(raw: bytes) -> bytes:
         changed = True
     if not changed:
         return raw
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+    return _dump_app_config(out)
 
 
 def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
-    """Сохраняет локальные API-ключи при восстановлении app_config.json, если в бэкапе они пусты."""
+    """Сохраняет локальные API-ключи при восстановлении app_config.json, если в бэкапе они пусты.
+
+    Локальный keychain: или dpapi: возвращается только когда во входящем значении пусто.
+    Если входящий документ не разбирается, исходные байты не возвращаются.
+    """
     if not existing_config_path.is_file():
+        loaded = _load_app_config_bytes(incoming_bytes)
+        if not isinstance(loaded, dict):
+            raise ValueError(_CONFIG_PARSE_REFUSAL)
         return incoming_bytes
     try:
-        ex_raw = read_bytes_bounded(existing_config_path, 2 * 1024 * 1024).decode("utf-8")
-        existing = loads_json_bounded(ex_raw, max_bytes=2 * 1024 * 1024, max_depth=16)
-        incoming = loads_json_bounded(incoming_bytes.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return incoming_bytes
+        ex_raw = read_bytes_bounded(existing_config_path, APP_CONFIG_JSON_MAX_BYTES).decode("utf-8")
+        existing = _load_app_config_bytes(ex_raw.encode("utf-8"))
+        incoming = _load_app_config_bytes(incoming_bytes)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(_CONFIG_PARSE_REFUSAL) from exc
     if not isinstance(existing, dict) or not isinstance(incoming, dict):
-        return incoming_bytes
+        raise ValueError(_CONFIG_PARSE_REFUSAL)
     changed = False
     out = dict(incoming)
     ex_net = existing.get("network")
@@ -258,7 +312,7 @@ def merge_preserved_secrets_into_config_bytes(existing_config_path: Path, incomi
             changed = True
     if not changed:
         return incoming_bytes
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+    return _dump_app_config(out)
 
 
 def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: bytes) -> bytes:
@@ -268,18 +322,15 @@ def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: 
     сохраняя window, секреты (включая DPAPI-блобы), target_dir и autostart получателя.
     """
     safe_incoming = sanitize_app_config_bytes_for_backup(incoming_bytes)
-    try:
-        incoming = loads_json_bounded(safe_incoming.decode("utf-8"), max_bytes=2 * 1024 * 1024, max_depth=16)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return safe_incoming
+    incoming = _load_app_config_bytes(safe_incoming)
     if not isinstance(incoming, dict):
-        return safe_incoming
+        raise ValueError(_CONFIG_PARSE_REFUSAL)
 
     existing: Dict[str, Any] = {}
     if existing_config_path.is_file():
         try:
-            ex_raw = read_bytes_bounded(existing_config_path, 2 * 1024 * 1024).decode("utf-8")
-            parsed_ex = loads_json_bounded(ex_raw, max_bytes=2 * 1024 * 1024, max_depth=16)
+            ex_raw = read_bytes_bounded(existing_config_path, APP_CONFIG_JSON_MAX_BYTES)
+            parsed_ex = _load_app_config_bytes(ex_raw)
             if isinstance(parsed_ex, dict):
                 existing = parsed_ex
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
@@ -308,7 +359,7 @@ def merge_portable_app_config_bytes(existing_config_path: Path, incoming_bytes: 
         merged_ab.update(updates["auto_backup"])
         out["auto_backup"] = normalize_auto_backup_config(merged_ab)
 
-    return json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+    return _dump_app_config(out)
 
 
 def merge_timeline_bytes(local_path: Path, incoming_bytes: bytes) -> int:
@@ -367,16 +418,54 @@ def merge_timeline_bytes(local_path: Path, incoming_bytes: bytes) -> int:
     return added
 
 
+def _loads_game_json_bytes(raw: bytes) -> Any:
+    """Разбирает JSON в пределах читателя библиотеки. Иначе None, без подмены байт."""
+    try:
+        return loads_json_bounded(
+            raw.decode("utf-8"),
+            max_bytes=GAME_JSON_MAX_BYTES,
+            max_depth=GAME_JSON_MAX_DEPTH,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _read_game_json_file(path: Path) -> Any:
+    """Локальный annotations/achievements, который библиотека смогла бы открыть. Иначе None."""
+    try:
+        raw = read_bytes_bounded(path, max_bytes=GAME_JSON_MAX_BYTES)
+    except (OSError, ValueError):
+        return None
+    return _loads_game_json_bytes(raw)
+
+
+def _write_game_json_if_readable(path: Path, data: Any) -> bool:
+    """Пишет JSON, только если результат снова укладывается в лимит читателя."""
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(payload) > GAME_JSON_MAX_BYTES:
+        return False
+    atomic_write_bytes(path, payload)
+    return True
+
+
 def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
-    """Объединяет annotations.json по id (без потери существующих локальных меток)."""
-    def _parse_list(raw: bytes) -> List[Dict]:
-        try:
-            data = loads_json_bounded(raw.decode("utf-8", errors="replace"), max_bytes=32 * 1024 * 1024, max_depth=24)
-            if isinstance(data, list):
-                return [x for x in data if isinstance(x, dict)]
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            pass
-        return []
+    """Объединяет annotations.json по id, не затирая файл, который библиотека уже открывает.
+
+    Локальный документ читается теми же 16 МиБ и глубиной 32, что `_read_json_file_safe`.
+    Ошибка разбора или размер сверх лимита оставляет байты на диске как есть.
+    """
+    if local_path.is_file():
+        local_data = _read_game_json_file(local_path)
+        if not isinstance(local_data, list):
+            return 0
+        local_list = [x for x in local_data if isinstance(x, dict)]
+    else:
+        local_list = []
+
+    incoming_data = _loads_game_json_bytes(incoming_bytes)
+    if not isinstance(incoming_data, list):
+        return 0
+    incoming_list = [x for x in incoming_data if isinstance(x, dict)]
 
     def _ann_key(item: Dict) -> str:
         aid = str(item.get("id") or "").strip()
@@ -388,9 +477,6 @@ def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
             separators=(",", ":"),
         )
 
-    local_list = _parse_list(read_bytes_bounded(local_path, max_bytes=BACKUP_MAX_ENTRY_BYTES)) if local_path.is_file() else []
-    incoming_list = _parse_list(incoming_bytes)
-
     existing_keys = {_ann_key(x) for x in local_list}
     added = 0
     for item in incoming_list:
@@ -401,37 +487,36 @@ def merge_annotations_bytes(local_path: Path, incoming_bytes: bytes) -> int:
             added += 1
 
     if added > 0 or not local_path.is_file():
-        atomic_write_json(local_path, local_list)
+        if not _write_game_json_if_readable(local_path, local_list):
+            return 0
     return added
 
 
 def merge_achievements_bytes(local_path: Path, incoming_bytes: bytes) -> int:
-    """Умно объединяет achievements.json по id/name без потери ручного прогресса, заметок и кастомных ачивок."""
-    def _parse_doc(raw: bytes) -> Optional[Dict]:
-        try:
-            data = loads_json_bounded(raw.decode("utf-8", errors="replace"), max_bytes=32 * 1024 * 1024, max_depth=24)
-            if isinstance(data, dict):
-                return data
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            pass
-        return None
+    """Умно объединяет achievements.json по id/name без потери ручного прогресса, заметок и кастомных ачивок.
 
-    incoming_doc = _parse_doc(incoming_bytes)
-    if incoming_doc is None:
+    Локальный каталог читается теми же 16 МиБ и глубиной 32, что библиотека.
+    Файл, который она открывает, из-за более тесного лимита слияния не подменяется архивом.
+    """
+    incoming_doc = _loads_game_json_bytes(incoming_bytes)
+    if not isinstance(incoming_doc, dict):
         return 0
     incoming_items = [x for x in (incoming_doc.get("items") or []) if isinstance(x, dict)]
     game_dir = local_path.parent
 
     if not local_path.is_file():
-        sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
+        try:
+            sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
+        except ValueError:
+            return 0
+        if len(sanitized) > GAME_JSON_MAX_BYTES:
+            return 0
         atomic_write_bytes(local_path, sanitized)
         return len(incoming_items)
 
-    local_doc = _parse_doc(read_bytes_bounded(local_path, max_bytes=BACKUP_MAX_ENTRY_BYTES))
-    if local_doc is None:
-        sanitized = _sanitize_imported_achievements_bytes(incoming_bytes, game_dir=game_dir)
-        atomic_write_bytes(local_path, sanitized)
-        return len(incoming_items)
+    local_doc = _read_game_json_file(local_path)
+    if not isinstance(local_doc, dict):
+        return 0
 
     local_items = [dict(x) for x in (local_doc.get("items") or []) if isinstance(x, dict)]
     by_id: Dict[str, Dict] = {}
@@ -503,19 +588,31 @@ def merge_achievements_bytes(local_path: Path, incoming_bytes: bytes) -> int:
 
     if changed:
         local_doc["items"] = local_items
-        atomic_write_json(local_path, local_doc)
+        if not _write_game_json_if_readable(local_path, local_doc):
+            return 0
     return added
 
 
 
+def _load_imported_game_json(raw: bytes, *, max_bytes: int, max_depth: int, name: str) -> Dict[str, Any]:
+    """Разбирает JSON игры до лимита чтения библиотеки. Ошибка не возвращает исходные байты."""
+    try:
+        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_bytes, max_depth=max_depth)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{name} не разобран и не записывается") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{name} не разобран и не записывается")
+    return data
+
+
 def _sanitize_imported_meta_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES) -> bytes:
     """Очищает небезопасные пути запуска/URI в импортированном meta.json (защита от LOLBin/UNC/file://)."""
-    try:
-        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes)
-    except (ValueError, UnicodeDecodeError):
-        return raw
-    if not isinstance(data, dict):
-        return raw
+    data = _load_imported_game_json(
+        raw,
+        max_bytes=min(max_entry_bytes, META_JSON_MAX_BYTES),
+        max_depth=META_JSON_MAX_DEPTH,
+        name="meta.json",
+    )
     changed = False
     exe = str(data.get("executable_path") or "").strip()
     if exe and not is_safe_local_executable_path(exe):
@@ -537,12 +634,12 @@ def _sanitize_imported_meta_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_M
 
 def _sanitize_imported_profile_bytes(raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES) -> bytes:
     """Очищает абсолютные пути логов и небезопасные template_paths/log_watch.path в импортированном profile.json."""
-    try:
-        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes)
-    except (ValueError, UnicodeDecodeError):
-        return raw
-    if not isinstance(data, dict):
-        return raw
+    data = _load_imported_game_json(
+        raw,
+        max_bytes=min(max_entry_bytes, PROFILE_JSON_MAX_BYTES),
+        max_depth=PROFILE_JSON_MAX_DEPTH,
+        name="profile.json",
+    )
     cleaned, changed = sanitize_profile_dict(data, strip_log_watch_path=False)
     if not changed:
         return raw
@@ -570,12 +667,12 @@ def _sanitize_imported_achievements_bytes(
     max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES,
 ) -> bytes:
     """Очищает несуществующие или небезопасные пути `icon_local` в импортированном achievements.json."""
-    try:
-        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=max_entry_bytes, max_depth=24)
-    except (ValueError, UnicodeDecodeError):
-        return raw
-    if not isinstance(data, dict):
-        return raw
+    data = _load_imported_game_json(
+        raw,
+        max_bytes=min(max_entry_bytes, GAME_JSON_MAX_BYTES),
+        max_depth=GAME_JSON_MAX_DEPTH,
+        name="achievements.json",
+    )
     items = data.get("items")
     if not isinstance(items, list):
         return raw
@@ -609,6 +706,22 @@ def _sanitize_imported_game_file_bytes(
         return _sanitize_imported_profile_bytes(raw, max_entry_bytes=max_entry_bytes)
     if fname == "achievements.json":
         return _sanitize_imported_achievements_bytes(raw, game_dir=None, max_entry_bytes=max_entry_bytes)
+    if fname == "annotations.json":
+        return _sanitize_imported_annotations_bytes(raw, max_entry_bytes=max_entry_bytes)
+    return raw
+
+
+def _sanitize_imported_annotations_bytes(
+    raw: bytes, *, max_entry_bytes: int = BACKUP_MAX_ENTRY_BYTES
+) -> bytes:
+    """Не записывает annotations.json, который читатель библиотеки не откроет."""
+    limit = min(max_entry_bytes, GAME_JSON_MAX_BYTES)
+    try:
+        data = loads_json_bounded(raw.decode("utf-8"), max_bytes=limit, max_depth=GAME_JSON_MAX_DEPTH)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("annotations.json не разобран и не записывается") from exc
+    if not isinstance(data, list):
+        raise ValueError("annotations.json не разобран и не записывается")
     return raw
 
 

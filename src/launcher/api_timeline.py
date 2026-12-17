@@ -18,6 +18,7 @@ from launcher.api_helpers import (
     validate_api_slug,
 )
 from tracker.analytics import load_annotation_detail, load_jsonl_analytics, load_session_detail
+from tracker.platform_gate import activity_heatmap_color
 from tracker.analytics_reports import (
     build_nested_annotations_comparison,
     build_period_summary,
@@ -234,11 +235,11 @@ class TimelineApiMixin:
                 annotations=anns,
                 exclude_tests=bool(exclude_tests),
                 custom_states_map=cs_play_map,
+                heatmap_color=activity_heatmap_color(),
             )
             data["annotations"] = anns
             data["custom_states"] = list(prof.custom_states or [])
-            data["ok"] = True
-            return self._analytics_cache.set(cache_key, cache_sig, data)
+            return self._analytics_cache.set(cache_key, cache_sig, api_ok(**data))
 
         selected_set: set[str] = set()
         for raw_s in (slugs or []):
@@ -306,6 +307,7 @@ class TimelineApiMixin:
             exclude_tests=bool(exclude_tests),
             custom_states_map=cs_play_map,
             game_key_by_path=game_key_by_path,
+            heatmap_color=activity_heatmap_color(),
         )
         data["custom_states"] = all_custom_states
         meta_by_slug: Dict[str, Any] = {m.slug: m for m, _ in games}
@@ -342,8 +344,7 @@ class TimelineApiMixin:
             {"store": k, "real_play_sec": round(v, 1)}
             for k, v in sorted(by_store.items(), key=lambda kv: kv[1], reverse=True)
         ]
-        data["ok"] = True
-        return self._analytics_cache.set(g_cache_key, g_cache_sig, data)
+        return self._analytics_cache.set(g_cache_key, g_cache_sig, api_ok(**data))
 
     @require_valid_slug()
     def add_annotation(

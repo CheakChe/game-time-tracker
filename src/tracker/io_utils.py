@@ -276,18 +276,22 @@ def append_rotating_log_line(
             pass
 
 
-def read_bytes_bounded(path: Path, max_bytes: int) -> bytes:
+def read_bytes_bounded(path: Path, max_bytes: int, *, read_len: Optional[int] = None) -> bytes:
     """
     Безопасно читает файл с жёстким лимитом размера (защита от OOM и TOCTOU).
     Бросает `ValueError`, если файл превышает `max_bytes`.
+    `read_len` возвращает только начало файла и не снимает проверку размера.
     """
     limit = max(1, int(max_bytes))
     st = path.stat()
     if st.st_size > limit:
         raise ValueError(f"Файл «{path.name}» слишком большой (лимит — {_format_limit_mb(limit)}).")
+    take = limit + 1
+    if read_len is not None:
+        take = min(limit, max(0, int(read_len)))
     with path.open("rb") as fh:
-        data = fh.read(limit + 1)
-    if len(data) > limit:
+        data = fh.read(take)
+    if read_len is None and len(data) > limit:
         raise ValueError(f"Файл «{path.name}» слишком большой (лимит — {_format_limit_mb(limit)}).")
     return data
 

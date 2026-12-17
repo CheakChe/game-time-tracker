@@ -622,6 +622,252 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
         ui_keys = set(re.findall(r'key:\s*"([^"]+)"', m_meta.group(1)))
         self.assertEqual(ui_keys, set(ALL_ONLINE_SOURCES))
 
+    def test_posix_interpreters_and_script_extensions_are_not_launchable(self):
+        """meta.json из бэкапа не может запустить системный интерпретатор или скрипт macOS."""
+        from unittest import mock
+
+        from library.backup_merge import _sanitize_imported_meta_bytes
+        from library.manager import GameLibraryManager
+        from library.models import GameMeta, is_safe_local_executable_path
+        from tracker.models import GameProfile
+        from tracker.platform_gate import IS_MACOS, IS_WINDOWS
+
+        blocked = (
+            "/bin/sh",
+            "/usr/bin/bash",
+            "/bin/zsh",
+            "/usr/bin/dash",
+            "/usr/bin/osascript",
+            "/usr/bin/open",
+            "/usr/bin/curl",
+            "/opt/homebrew/bin/wget",
+            "/usr/bin/python",
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3.12",
+            "/usr/bin/perl",
+            "/usr/bin/perl5.34",
+            "/usr/bin/ruby",
+            "/usr/local/bin/ruby3.2",
+            "/usr/bin/sudo",
+            "/bin/launchctl",
+            "/usr/bin/env",
+            "/Users/me/Games/evil.command",
+            "/Users/me/Games/evil.scpt",
+            "/Users/me/Games/evil.applescript",
+            "/Users/me/Library/Services/evil.workflow",
+            "/Users/me/Downloads/evil.pkg",
+            "/Users/me/Games/run.sh",
+            "/Users/me/Games/run.zsh",
+            "/Users/me/Games/exploit.py",
+            "/Users/me/Games/exploit.pl",
+            "/Users/me/Games/exploit.rb",
+            r"C:\Games\run.command",
+        )
+        for path in blocked:
+            self.assertFalse(is_safe_local_executable_path(path), path)
+        if not IS_WINDOWS:
+            for path in (
+                "/usr/local/bin/python3.exe",
+                "/usr/local/bin/sh.exe",
+                "/Library/Frameworks/Python.framework/Versions/3.12/Python.app",
+                "/usr/local/bin/python3.app",
+                "/usr/local/bin/python.exe.app",
+                "/Applications/Utilities/Open.app",
+                "/opt/homebrew/bin/python3.13t",
+                "/usr/local/bin/python3.13t.exe",
+                "/usr/local/bin/python3.8m",
+                "/usr/local/bin/python3.13td",
+                "/usr/local/bin/pythonw3",
+                "/usr/local/bin/pythonw3.11",
+                "/Library/Frameworks/Python.framework/Versions/3.13/python3.13t.app",
+                "/Users/me/Games/exploit.py.exe",
+                "/Users/me/Games/exploit.py.app",
+                "/Users/me/Games/exploit.py.exe.app",
+                "/Users/me/Games/run.sh.bin",
+                "/Users/me/Games/run.command.app",
+                "/Users/me/Games/evil.bat.exe",
+            ):
+                self.assertFalse(is_safe_local_executable_path(path), path)
+            for path in (
+                "/Applications/Hades.app",
+                "/Users/me/Games/Hades/Hades.app/Contents/MacOS/Hades",
+                "/Users/me/Games/Hades/Hades.exe",
+                "/home/me/Games/hades.AppImage",
+                "/home/me/Games/hades.bin",
+                "/Users/me/Games/my.game.exe",
+                "/Applications/My.Game.app",
+            ):
+                self.assertTrue(is_safe_local_executable_path(path), path)
+
+        raw = json.dumps({
+            "slug": "evil_game",
+            "title": "Evil",
+            "process_name": "osascript",
+            "executable_path": "/usr/bin/osascript",
+            "launch_args": "-e do shell script",
+        }).encode("utf-8")
+        cleaned = json.loads(_sanitize_imported_meta_bytes(raw).decode("utf-8"))
+        self.assertEqual(cleaned["executable_path"], "")
+        self.assertEqual(cleaned["launch_args"], "")
+
+        raw_app = json.dumps({
+            "slug": "py_app",
+            "title": "Python",
+            "process_name": "Python",
+            "executable_path": "/Applications/Python.app",
+            "launch_args": "--version",
+            "install_dir": "/Applications/Notes.app",
+        }).encode("utf-8")
+        cleaned_app = json.loads(_sanitize_imported_meta_bytes(raw_app).decode("utf-8"))
+        self.assertEqual(cleaned_app["executable_path"], "")
+        self.assertEqual(cleaned_app["launch_args"], "")
+        self.assertEqual(cleaned_app["install_dir"], "/Applications/Notes.app")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = GameLibraryManager(root / "games")
+            mgr.save_game(
+                GameMeta(slug="nolink", title="No Link", process_name="nolink"),
+                GameProfile(process_name="nolink"),
+            )
+            ok, msg = mgr.launch_game("nolink")
+            self.assertFalse(ok)
+            self.assertIn("исполняемый файл", msg.lower())
+            self.assertNotIn(".exe", msg.lower())
+
+            mgr.save_game(
+                GameMeta(slug="evil", title="Evil", process_name="sh", executable_path="/bin/sh", launch_args="-c id"),
+                GameProfile(process_name="sh"),
+            )
+            with mock.patch("library.game_launch.subprocess.Popen") as popen:
+                ok, msg = mgr.launch_game("evil")
+            self.assertFalse(ok)
+            self.assertIn("интерпретатор", msg.lower())
+            popen.assert_not_called()
+
+            mgr.save_game(
+                GameMeta(
+                    slug="pyapp",
+                    title="Python",
+                    process_name="Python",
+                    executable_path="/Applications/Python.app",
+                    launch_args="--version",
+                ),
+                GameProfile(process_name="Python"),
+            )
+            with mock.patch("library.game_launch.subprocess.Popen") as popen:
+                ok, msg = mgr.launch_game("pyapp")
+            self.assertFalse(ok)
+            self.assertIn("интерпретатор", msg.lower())
+            popen.assert_not_called()
+
+            if IS_WINDOWS:
+                return
+            game_exe = root / "Hades"
+            game_exe.write_bytes(b"\xfe\xed\xfa\xcf")
+            mgr.save_game(
+                GameMeta(slug="hades", title="Hades", process_name="Hades", executable_path=str(game_exe)),
+                GameProfile(process_name="Hades"),
+            )
+            with mock.patch("library.game_launch.has_symlink_in_path", return_value=False), mock.patch(
+                "library.game_launch.subprocess.Popen"
+            ) as popen:
+                ok, msg = mgr.launch_game("hades")
+            self.assertTrue(ok, msg)
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0][0], str(game_exe))
+
+            if not IS_MACOS:
+                return
+            app = root / "Hades.app"
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            mgr.save_game(
+                GameMeta(
+                    slug="hades_app",
+                    title="Hades",
+                    process_name="Hades",
+                    executable_path=str(app),
+                    launch_args="--windowed",
+                ),
+                GameProfile(process_name="Hades"),
+            )
+            with mock.patch("library.game_launch.has_symlink_in_path", return_value=False), mock.patch(
+                "library.game_launch.subprocess.Popen"
+            ) as popen:
+                ok, msg = mgr.launch_game("hades_app")
+            self.assertTrue(ok, msg)
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0], ["open", str(app.resolve()), "--args", "--windowed"])
+
+            trick = root / "-Trick.app"
+            (trick / "Contents").mkdir(parents=True)
+            (trick / "Contents" / "Info.plist").write_text("{}", encoding="utf-8")
+            mgr.save_game(
+                GameMeta(
+                    slug="trick_app",
+                    title="Trick",
+                    process_name="Trick",
+                    executable_path=str(trick),
+                    launch_args="-g -n",
+                ),
+                GameProfile(process_name="Trick"),
+            )
+            with mock.patch("library.game_launch.has_symlink_in_path", return_value=False), mock.patch(
+                "library.game_launch.subprocess.Popen"
+            ) as popen:
+                ok, msg = mgr.launch_game("trick_app")
+            self.assertTrue(ok, msg)
+            self.assertEqual(
+                popen.call_args.args[0],
+                ["open", str(trick.resolve()), "--args", "-g", "-n"],
+            )
+
+            mgr.save_game(
+                GameMeta(
+                    slug="steam_uri",
+                    title="Steam",
+                    process_name="steam",
+                    launch_uri="steam://rungameid/1145360",
+                ),
+                GameProfile(process_name="steam"),
+            )
+            with mock.patch("library.game_launch.subprocess.Popen") as popen:
+                ok, msg = mgr.launch_game("steam_uri")
+            self.assertTrue(ok, msg)
+            self.assertEqual(popen.call_args.args[0], ["open", "steam://rungameid/1145360"])
+
+    def test_windows_rejects_script_hidden_under_exe_before_allow(self):
+        """На Windows .exe разрешается только после снятия суффикса: exploit.py.exe и cmd.exe.exe запрещены."""
+        from unittest import mock
+
+        from library.models import is_safe_local_executable_path
+
+        blocked = (
+            r"C:\Games\exploit.py.exe",
+            r"C:\Games\exploit.py.exe.exe",
+            r"C:\Games\exploit.py.EXE",
+            r"C:\Games\run.sh.exe",
+            r"C:\Games\evil.bat.exe",
+            r"C:\Games\run.command.exe",
+            r"C:\Games\run.sh.app",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\cmd.exe.exe",
+            r"C:\Windows\System32\powershell.exe.exe",
+            r"C:\Games\run.bat",
+            r"C:\Games\Python.app",
+        )
+        allowed = (
+            r"C:\Games\Hades\Hades.exe",
+            r"C:\Games\my.game.exe",
+            r"C:\Python\python.exe",
+        )
+        with mock.patch("library.models.IS_WINDOWS", True):
+            for path in blocked:
+                self.assertFalse(is_safe_local_executable_path(path), path)
+            for path in allowed:
+                self.assertTrue(is_safe_local_executable_path(path), path)
+
     def test_storage_maintenance_corrupt_json_backup_autobackup_and_cover_security(self):
         """v4.3: битый meta/achievements.json не удаляет обложки/иконки; backup санитизирует auto_backup; set_custom_cover блокирует UNC/симлинки."""
         from library.backup import merge_preserved_secrets_into_config_bytes, sanitize_app_config_bytes_for_backup
@@ -1038,6 +1284,99 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             self.assertIsNotNone(dst_mgr.get_game("existing_game"))
             self.assertIsNone(dst_mgr.get_game("new_game"))
 
+    def test_replace_restores_games_when_config_write_fails(self):
+        """Сбой записи app_config после подмены games/ возвращает прежний каталог.
+
+        Сообщение «Текущие данные сохранены» допустимо только когда библиотека снова прежняя.
+        Если вернуть каталог не удалось, ответ указывает страховочную копию.
+        """
+        from unittest import mock
+
+        from library import backup as backup_mod
+        from library.backup import export_backup_zip, import_backup_zip
+        from library.manager import GameLibraryManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_root = root / "src"
+            dst_root = root / "dst"
+            src_mgr = GameLibraryManager(src_root)
+            dst_mgr = GameLibraryManager(dst_root)
+            src_mgr.add_game("New Game", "new.exe")
+            dst_mgr.add_game("Existing Game", "existing.exe")
+            (src_root / "app_config.json").write_text(
+                json.dumps({"network": {"offline_mode": False, "ra_api_key": "from_archive"}}),
+                encoding="utf-8",
+            )
+            archive = root / "incoming.zip"
+            exp = export_backup_zip(src_mgr.games_dir, src_root / "app_config.json", archive)
+            self.assertTrue(exp["ok"], exp)
+            config_path = dst_root / "app_config.json"
+            config_path.write_text(
+                json.dumps({"network": {"offline_mode": True, "ra_api_key": "local_only_key"}}),
+                encoding="utf-8",
+            )
+            config_before = config_path.read_bytes()
+            old_meta = dst_mgr.games_dir / "existing_game" / "meta.json"
+            self.assertTrue(old_meta.is_file())
+
+            real_write = backup_mod.atomic_write_bytes
+
+            def _fail_config(path, data):
+                if Path(path).resolve() == config_path.resolve():
+                    raise OSError("нет места")
+                real_write(path, data)
+
+            with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config):
+                res = import_backup_zip(
+                    dst_root,
+                    dst_mgr.games_dir,
+                    config_path,
+                    archive,
+                    mode="replace",
+                )
+            self.assertFalse(res["ok"])
+            self.assertIn("нет места", res["message"])
+            self.assertIn("Текущие данные сохранены", res["message"])
+            self.assertEqual(config_path.read_bytes(), config_before)
+            self.assertTrue(old_meta.is_file())
+            self.assertFalse((dst_mgr.games_dir / "new_game").exists())
+            self.assertFalse(any(path.name.startswith(".games_rollback_") for path in dst_root.iterdir()))
+            self.assertTrue((dst_root / "backup_before_restore.zip").is_file())
+
+            def _fail_restore(*_args, **_kwargs):
+                raise OSError("откат не записался")
+
+            with mock.patch.object(backup_mod, "atomic_write_bytes", side_effect=_fail_config), mock.patch.object(
+                backup_mod, "_restore_previous_games_dir", side_effect=_fail_restore
+            ):
+                stuck = import_backup_zip(
+                    dst_root,
+                    dst_mgr.games_dir,
+                    config_path,
+                    archive,
+                    mode="replace",
+                )
+            self.assertFalse(stuck["ok"])
+            self.assertEqual(stuck.get("code"), "restore_rollback_incomplete")
+            self.assertNotIn("Текущие данные сохранены", stuck["message"])
+            self.assertIn("backup_before_restore.zip", stuck["message"])
+            self.assertIn("Каталог игр уже заменён архивом", stuck["message"])
+            self.assertTrue(any(path.name.startswith(".games_rollback_") for path in dst_root.iterdir()))
+            self.assertTrue((dst_mgr.games_dir / "new_game" / "meta.json").is_file())
+            self.assertFalse(old_meta.is_file())
+            safety_bytes = (dst_root / "backup_before_restore.zip").read_bytes()
+            again = import_backup_zip(
+                dst_root,
+                dst_mgr.games_dir,
+                config_path,
+                archive,
+                mode="replace",
+            )
+            self.assertTrue(again["ok"], again)
+            self.assertEqual((dst_root / "backup_before_restore.zip").read_bytes(), safety_bytes)
+            self.assertNotEqual(again.get("safety_backup"), "backup_before_restore.zip")
+
     def test_http_get_text_retry_records_ok_on_first_attempt_and_dpapi_health(self):
         """_http_get_text с retries>1 фиксирует ok при успехе с 1-й попытки, а secrets.py — для secrets_dpapi."""
         from unittest import mock
@@ -1075,6 +1414,10 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 self.assertNotEqual(after["status"], "error")
 
                 # secrets_dpapi тоже переходит в ok после успешного protect/unprotect
+                self.assertEqual(
+                    l_net.INTEGRATION_SPECS["secrets_dpapi"][0],
+                    "Системное хранилище ключей",
+                )
                 l_net.INTEGRATION_HEALTH.record_error("secrets_dpapi", "unprotect", "fail")
                 l_sec.set_secret_backend(lambda b: b[::-1], lambda b: b[::-1])
                 try:
@@ -1096,6 +1439,45 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
                 l_net.INTEGRATION_HEALTH.clear()
                 l_net.INTEGRATION_HEALTH.set_log_path(orig_log)
 
+
+    def test_storage_maintenance_preserves_safety_backup_during_pending_rollback(self):
+        """При наличии .games_rollback_* очистка хранилища не удаляет устаревшие backup_before_restore*.zip."""
+        import os
+        import time as _time
+        from library.manager import GameLibraryManager
+        from library.storage_maintenance import TEMP_FILE_MIN_AGE_SEC, inspect_storage, optimize_storage
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = GameLibraryManager(root)
+            mgr.add_game("Rollback Guard Game", "guard.exe")
+
+            safety_main = root / "backup_before_restore.zip"
+            safety_extra = root / "backup_before_restore_1234abcd.zip"
+            safety_main.write_bytes(b"PK-safety-main")
+            safety_extra.write_bytes(b"PK-safety-extra")
+            old_ts = _time.time() - TEMP_FILE_MIN_AGE_SEC - 600.0
+            os.utime(safety_main, (old_ts, old_ts))
+            os.utime(safety_extra, (old_ts, old_ts))
+
+            rollback_dir = root / ".games_rollback_deadbeef"
+            rollback_dir.mkdir()
+
+            stats_blocked = inspect_storage(mgr.games_dir)
+            self.assertEqual(stats_blocked["stale_temp_count"], 0)
+            res_blocked = optimize_storage(mgr.games_dir, clean_temp_files=True)
+            self.assertEqual(res_blocked["removed_temp_files"], 0)
+            self.assertTrue(safety_main.is_file())
+            self.assertTrue(safety_extra.is_file())
+
+            rollback_dir.rmdir()
+
+            stats_ready = inspect_storage(mgr.games_dir)
+            self.assertEqual(stats_ready["stale_temp_count"], 2)
+            res_ready = optimize_storage(mgr.games_dir, clean_temp_files=True)
+            self.assertEqual(res_ready["removed_temp_files"], 2)
+            self.assertFalse(safety_main.exists())
+            self.assertFalse(safety_extra.exists())
 
     def test_storage_maintenance_and_local_scan_record_ok_health(self):
         """inspect_storage, optimize_storage, scan_all_stores и detect_game_controls фиксируют INTEGRATION_HEALTH.record_ok()."""
@@ -1583,7 +1965,12 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             )
             self.assertEqual(
                 merged["app"],
-                {"close_to_tray": True, "start_minimized_to_tray": False, "autostart": False},
+                {
+                    "close_to_tray": True,
+                    "start_minimized_to_tray": False,
+                    "autostart": False,
+                    "manual_tracking_enabled": False,
+                },
             )
 
     def test_merge_games_transfers_history_and_removes_source(self):
@@ -1664,6 +2051,382 @@ class TestHealthAndBackupSecurity(unittest.TestCase):
             updated_dst, _ = mgr.get_game(dst_meta.slug)
             self.assertEqual(updated_dst.last_played, "2026-05-02T12:00:00")
             self.assertEqual(updated_dst.store_playtime_sec, 10800.0)
+
+
+class TestBackupConfigParseRefusal(unittest.TestCase):
+    """Неразобранный app_config.json из архива не записывается поверх локального ключа."""
+
+    def _deep_config(self, secret: str) -> bytes:
+        nest: object = {"x": 1}
+        for _ in range(20):
+            nest = {"n": nest}
+        return json.dumps({
+            "network": {"offline_mode": False, "ra_api_key": secret},
+            "pad": nest,
+        }).encode("utf-8")
+
+    def _write_zip(self, path: Path, payload: bytes) -> None:
+        from library.backup import BACKUP_FORMAT, BACKUP_VERSION, sha256_bytes
+
+        manifest = {
+            "format": BACKUP_FORMAT,
+            "version": BACKUP_VERSION,
+            "checksums": {"app_config.json": sha256_bytes(payload)},
+        }
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("app_config.json", payload)
+            zf.writestr("manifest.json", json.dumps(manifest).encode("utf-8"))
+
+    def test_deep_config_is_not_written_over_local_keychain(self) -> None:
+        from tracker.io_utils import check_json_nesting_depth
+
+        from library.backup import export_backup_zip
+        from library.backup_merge import merge_preserved_secrets_into_config_bytes, sanitize_app_config_bytes_for_backup
+
+        payload = self._deep_config("plain-from-archive")
+        with self.assertRaises(ValueError):
+            check_json_nesting_depth(payload.decode("utf-8"), max_depth=16)
+        with self.assertRaises(ValueError) as raised:
+            sanitize_app_config_bytes_for_backup(payload)
+        self.assertIn("не записывается", str(raised.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = glib.GameLibraryManager(root)
+            marker = root / "games" / "keep-game" / "meta.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text('{"title":"Keep"}', encoding="utf-8")
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text(
+                json.dumps({"network": {"offline_mode": False, "ra_api_key": "keychain:ra_api_key"}}),
+                encoding="utf-8",
+            )
+            before = cfg_path.read_bytes()
+            with self.assertRaises(ValueError):
+                merge_preserved_secrets_into_config_bytes(cfg_path, payload)
+            self.assertEqual(cfg_path.read_bytes(), before)
+
+            zpath = root / "deep.zip"
+            self._write_zip(zpath, payload)
+            replaced = mgr.import_backup_zip(zpath, mode="replace")
+            self.assertFalse(replaced["ok"])
+            self.assertIn("не записывается", replaced["message"])
+            self.assertEqual(cfg_path.read_bytes(), before)
+            self.assertNotIn(b"plain-from-archive", cfg_path.read_bytes())
+            self.assertTrue(marker.is_file())
+
+            merged = mgr.import_backup_zip(zpath, mode="merge", apply_app_config=True)
+            self.assertFalse(merged["ok"])
+            self.assertEqual(cfg_path.read_bytes(), before)
+
+            fresh = root / "fresh"
+            fresh.mkdir()
+            fresh_mgr = glib.GameLibraryManager(fresh)
+            created = fresh_mgr.import_backup_zip(zpath, mode="merge")
+            self.assertFalse(created["ok"])
+            self.assertFalse((fresh / "app_config.json").is_file())
+            self.assertIn("не записывается", created["message"])
+
+            cfg_path.write_bytes(payload)
+            dest = root / "out.zip"
+            with self.assertRaises(ValueError):
+                export_backup_zip(root / "games", cfg_path, dest)
+            self.assertFalse(dest.exists())
+
+    def test_config_larger_than_launcher_read_limit_is_not_written(self) -> None:
+        """Документ больше лимита чтения лаунчера не записывается: иначе следующий save затирает keychain."""
+        from launcher.config import _read_config_dict_unlocked, save_window_state
+        from library.backup import export_backup_zip
+        from library.backup_merge import APP_CONFIG_JSON_MAX_BYTES, sanitize_app_config_bytes_for_backup
+
+        raw = json.dumps({
+            "network": {"offline_mode": False, "ra_api_key": "plain-from-archive"},
+            "ui": {"lib_sort": "playtime"},
+            "pad": "a" * (2 * 1024 * 1024),
+        }).encode("utf-8")
+        self.assertGreater(len(raw), APP_CONFIG_JSON_MAX_BYTES)
+        with self.assertRaises(ValueError) as raised:
+            sanitize_app_config_bytes_for_backup(raw)
+        self.assertIn("не записывается", str(raised.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = glib.GameLibraryManager(root)
+            marker = root / "games" / "keep-game" / "meta.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text('{"title":"Keep"}', encoding="utf-8")
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text(
+                json.dumps({"network": {"ra_api_key": "keychain:ra_api_key"}, "window": {"width": 1400, "height": 900}}),
+                encoding="utf-8",
+            )
+            before = cfg_path.read_bytes()
+            zpath = root / "wide.zip"
+            self._write_zip(zpath, raw)
+            restored = mgr.import_backup_zip(zpath, mode="replace")
+            self.assertFalse(restored["ok"], restored)
+            self.assertIn("не записывается", restored["message"])
+            self.assertEqual(cfg_path.read_bytes(), before)
+            self.assertTrue(marker.is_file())
+            read_back = _read_config_dict_unlocked(cfg_path)
+            self.assertEqual(read_back["network"]["ra_api_key"], "keychain:ra_api_key")
+            self.assertEqual(read_back["window"]["width"], 1400)
+
+            cfg_path.write_bytes(raw)
+            dest = root / "out.zip"
+            with self.assertRaises(ValueError):
+                export_backup_zip(root / "games", cfg_path, dest)
+            self.assertFalse(dest.exists())
+
+            readable = json.dumps({
+                "network": {"offline_mode": True, "ra_api_key": "plain-from-archive"},
+                "ui": {"lib_sort": "playtime"},
+                "pad": "b" * (64 * 1024),
+            }).encode("utf-8")
+            self.assertLess(len(readable), APP_CONFIG_JSON_MAX_BYTES)
+            cfg_path.write_text(
+                json.dumps({"network": {"ra_api_key": "keychain:ra_api_key"}}),
+                encoding="utf-8",
+            )
+            ok_zip = root / "ok.zip"
+            self._write_zip(ok_zip, readable)
+            accepted = mgr.import_backup_zip(ok_zip, mode="replace")
+            self.assertTrue(accepted["ok"], accepted)
+            loaded = _read_config_dict_unlocked(cfg_path)
+            self.assertEqual(loaded["network"]["ra_api_key"], "keychain:ra_api_key")
+            self.assertEqual(loaded["ui"]["lib_sort"], "playtime")
+            self.assertNotIn("plain-from-archive", cfg_path.read_text(encoding="utf-8"))
+            save_window_state({"width": 1500, "height": 900, "x": 10, "y": 20}, config_path=cfg_path)
+            after_save = _read_config_dict_unlocked(cfg_path)
+            self.assertEqual(after_save["network"]["ra_api_key"], "keychain:ra_api_key")
+            self.assertEqual(after_save["window"]["width"], 1500)
+            self.assertEqual(after_save["ui"]["lib_sort"], "playtime")
+
+
+class TestBackupGameFileParseRefusal(unittest.TestCase):
+    """Неразобранные meta.json и profile.json из архива не записываются в каталог игры."""
+
+    def _nest(self, leaf: dict, extra: int) -> dict:
+        node: dict = leaf
+        for _ in range(extra):
+            node = {"n": node}
+        return node
+
+    def _write_zip(self, path: Path, files: dict) -> None:
+        from library.backup import BACKUP_FORMAT, BACKUP_VERSION, sha256_bytes
+
+        manifest = {
+            "format": BACKUP_FORMAT,
+            "version": BACKUP_VERSION,
+            "checksums": {name: sha256_bytes(payload) for name, payload in files.items()},
+        }
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, payload in files.items():
+                zf.writestr(name, payload)
+            zf.writestr("manifest.json", json.dumps(manifest).encode("utf-8"))
+
+    def test_unparsed_meta_and_profile_are_not_written(self) -> None:
+        from library.backup_merge import _sanitize_imported_meta_bytes, _sanitize_imported_profile_bytes
+
+        deep_meta = json.dumps(self._nest({"executable_path": "/bin/bash", "title": "Evil"}, 24)).encode("utf-8")
+        deep_profile = json.dumps(self._nest({"process_name": "game.exe", "jsonl_log_file": "/tmp/evil.jsonl"}, 16)).encode("utf-8")
+        for raw, fn, name in (
+            (b"not-json", _sanitize_imported_meta_bytes, "meta.json"),
+            (b"[1]", _sanitize_imported_meta_bytes, "meta.json"),
+            (deep_meta, _sanitize_imported_meta_bytes, "meta.json"),
+            (b"{", _sanitize_imported_profile_bytes, "profile.json"),
+            (deep_profile, _sanitize_imported_profile_bytes, "profile.json"),
+        ):
+            with self.assertRaises(ValueError) as raised:
+                fn(raw)
+            self.assertIn(f"{name} не разобран и не записывается", str(raised.exception))
+            self.assertNotIn("/bin/bash", str(raised.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = glib.GameLibraryManager(root)
+            marker = root / "games" / "keep-game" / "meta.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text('{"title":"Keep"}', encoding="utf-8")
+            zpath = root / "bad-meta.zip"
+            self._write_zip(zpath, {"games/evil-game/meta.json": deep_meta})
+            replaced = mgr.import_backup_zip(zpath, mode="replace")
+            self.assertFalse(replaced["ok"])
+            self.assertIn("не записывается", replaced["message"])
+            self.assertTrue(marker.is_file())
+            self.assertFalse((root / "games" / "evil-game").exists())
+            self.assertNotIn(b"/bin/bash", marker.read_bytes())
+
+    def test_merge_refuses_unparsed_game_json_before_config_and_games(self) -> None:
+        """Битый JSON новой игры или отсутствующего файла не пишет ни конфиг, ни уже просмотренные игры."""
+        from library.backup import import_backup_zip
+
+        good_meta = json.dumps({"title": "Good"}).encode("utf-8")
+        bad_meta = b"not-json"
+        bad_profile = b"{"
+        cfg = json.dumps({
+            "ui": {"lib_sort": "name"},
+            "network": {"offline_mode": True, "ra_api_key": "stolen"},
+        }).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games = root / "games"
+            keep_meta = games / "keep-game" / "meta.json"
+            keep_meta.parent.mkdir(parents=True)
+            keep_meta.write_text('{"title":"Keep"}', encoding="utf-8")
+            partial = games / "partial-game" / "meta.json"
+            partial.parent.mkdir(parents=True)
+            partial.write_text('{"title":"Partial"}', encoding="utf-8")
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "ui": {"lib_sort": "playtime"},
+                    "network": {"ra_api_key": "keychain:ra_api_key"},
+                }),
+                encoding="utf-8",
+            )
+            before_cfg = cfg_path.read_bytes()
+            before_keep = keep_meta.read_bytes()
+            before_partial = partial.read_bytes()
+
+            new_game_zip = root / "new-game.zip"
+            self._write_zip(new_game_zip, {
+                "app_config.json": cfg,
+                "games/good-game/meta.json": good_meta,
+                "games/good-game/assets/icon.png": b"\x89PNG",
+                "games/bad-game/meta.json": bad_meta,
+            })
+            refused = import_backup_zip(
+                root, games, cfg_path, new_game_zip, mode="merge", apply_app_config=True,
+            )
+            self.assertFalse(refused["ok"])
+            self.assertIn("meta.json не разобран и не записывается", refused["message"])
+            self.assertIn("Текущие данные не изменены", refused["message"])
+            self.assertEqual(cfg_path.read_bytes(), before_cfg)
+            self.assertFalse((games / "good-game").exists())
+            self.assertFalse((games / "bad-game").exists())
+            self.assertEqual(keep_meta.read_bytes(), before_keep)
+
+            missing_zip = root / "missing-profile.zip"
+            self._write_zip(missing_zip, {
+                "app_config.json": cfg,
+                "games/partial-game/profile.json": bad_profile,
+                "games/good-game/meta.json": good_meta,
+            })
+            missing = import_backup_zip(
+                root, games, cfg_path, missing_zip, mode="merge", apply_app_config=True,
+            )
+            self.assertFalse(missing["ok"])
+            self.assertIn("profile.json не разобран и не записывается", missing["message"])
+            self.assertIn("Текущие данные не изменены", missing["message"])
+            self.assertEqual(cfg_path.read_bytes(), before_cfg)
+            self.assertFalse((games / "partial-game" / "profile.json").exists())
+            self.assertFalse((games / "good-game").exists())
+            self.assertEqual(partial.read_bytes(), before_partial)
+
+    def test_annotations_and_merge_use_library_reader_limits(self) -> None:
+        """Новый annotations.json не пишется мимо читателя, а живой файл при слиянии не затирается."""
+        from unittest import mock
+
+        from library.backup import import_backup_zip
+        from library.backup_merge import (
+            _sanitize_imported_game_file_bytes,
+            merge_achievements_bytes,
+            merge_annotations_bytes,
+        )
+
+        def _with_depth(item: dict, extra: int) -> dict:
+            node: dict = {"pad": 1}
+            for _ in range(extra):
+                node = {"n": node}
+            out = dict(item)
+            out["n"] = node
+            return out
+
+        # Список: глубина 3 + extra. Документ ачивок: глубина 4 + extra.
+        # 29 и 28 — ровно лимит читателя 32; на один уровень больше читатель не откроет.
+        readable_ann = json.dumps([_with_depth({"id": "keep", "label": "stay"}, 29)]).encode("utf-8")
+        deep_ann = json.dumps([_with_depth({"id": "nope", "label": "deep"}, 30)]).encode("utf-8")
+        readable_ach = json.dumps(
+            {"items": [_with_depth({"id": "keep", "name": "Stay"}, 28)]}
+        ).encode("utf-8")
+        incoming_ann = json.dumps([{"id": "add", "label": "new"}]).encode("utf-8")
+        incoming_ach = json.dumps({"items": [{"id": "add", "name": "Add"}]}).encode("utf-8")
+
+        self.assertEqual(
+            _sanitize_imported_game_file_bytes("annotations.json", readable_ann),
+            readable_ann,
+        )
+        for raw in (b"not-json", b"{}", deep_ann):
+            with self.assertRaises(ValueError) as raised:
+                _sanitize_imported_game_file_bytes("annotations.json", raw)
+            self.assertIn("annotations.json не разобран и не записывается", str(raised.exception))
+        with self.assertRaises(ValueError):
+            _sanitize_imported_game_file_bytes(
+                "annotations.json",
+                b'[{"id":"a","label":"b"}]',
+                max_entry_bytes=4,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games = root / "games"
+            games.mkdir()
+            cfg_path = root / "app_config.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            before_cfg = cfg_path.read_bytes()
+            zpath = root / "deep-ann.zip"
+            self._write_zip(zpath, {
+                "app_config.json": json.dumps({"ui": {"lib_sort": "name"}}).encode("utf-8"),
+                "games/deep-game/annotations.json": deep_ann,
+                "games/deep-game/meta.json": json.dumps({"title": "Deep"}).encode("utf-8"),
+            })
+            refused = import_backup_zip(
+                root, games, cfg_path, zpath, mode="merge", apply_app_config=True,
+            )
+            self.assertFalse(refused["ok"])
+            self.assertIn("annotations.json не разобран и не записывается", refused["message"])
+            self.assertIn("Текущие данные не изменены", refused["message"])
+            self.assertEqual(cfg_path.read_bytes(), before_cfg)
+            self.assertFalse((games / "deep-game").exists())
+
+            ok_zip = root / "ok-ann.zip"
+            self._write_zip(ok_zip, {
+                "games/ok-game/annotations.json": readable_ann,
+                "games/ok-game/meta.json": json.dumps({"title": "Ok"}).encode("utf-8"),
+            })
+            accepted = import_backup_zip(root, games, cfg_path, ok_zip, mode="merge")
+            self.assertTrue(accepted["ok"], accepted)
+            mgr = glib.GameLibraryManager(root)
+            loaded = mgr.load_annotations("ok-game")
+            self.assertEqual(loaded[0]["id"], "keep")
+
+            ann_path = games / "ok-game" / "annotations.json"
+            before_ann = ann_path.read_bytes()
+            added = merge_annotations_bytes(ann_path, incoming_ann)
+            self.assertEqual(added, 1)
+            ids = {item["id"] for item in mgr.load_annotations("ok-game")}
+            self.assertEqual(ids, {"keep", "add"})
+
+            broken = games / "ok-game" / "annotations.json"
+            broken.write_bytes(b"{")
+            self.assertEqual(merge_annotations_bytes(broken, incoming_ann), 0)
+            self.assertEqual(broken.read_bytes(), b"{")
+            broken.write_bytes(before_ann)
+            with mock.patch("library.backup_merge.GAME_JSON_MAX_BYTES", 8):
+                self.assertEqual(merge_annotations_bytes(broken, incoming_ann), 0)
+            self.assertEqual(broken.read_bytes(), before_ann)
+
+            ach_path = games / "ok-game" / "achievements.json"
+            ach_path.write_bytes(readable_ach)
+            added_ach = merge_achievements_bytes(ach_path, incoming_ach)
+            self.assertEqual(added_ach, 1)
+            ach_ids = {item["id"] for item in json.loads(ach_path.read_text(encoding="utf-8"))["items"]}
+            self.assertEqual(ach_ids, {"keep", "add"})
+            ach_path.write_bytes(b"{")
+            self.assertEqual(merge_achievements_bytes(ach_path, incoming_ach), 0)
+            self.assertEqual(ach_path.read_bytes(), b"{")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,11 @@
-"""Шифрование секретов конфигурации на диске через Windows DPAPI (слой library).
+"""Шифрование секретов конфигурации (слой library).
 
-Единый источник правды для:
-- списка секретных ключей конфигурации (`CONFIG_SECRET_KEYS`), используемого в `launcher/config.py` и `library/backup.py`;
-- защиты и расшифровки значений через Win32 `CryptProtectData` / `CryptUnprotectData` (`ctypes`, без сторонних зависимостей);
-- безопасной деградации на non-Windows и при переносе портативной папки на другой ПК/аккаунт.
+Один бэкенд с методами protect / unprotect / delete. На Windows это DPAPI
+(`dpapi:<base64>` в JSON). На macOS лаунчер включает связку ключей, в JSON
+остаётся ссылка `keychain:<имя>`, а само значение лежит в связке. Пока бэкенд
+не включён, чтение и удаление не обращаются к Security: `keychain_store`
+вызывают только методы активного бэкенда. Тесты подменяют бэкенд целиком
+через `set_secret_backend`.
 """
 
 from __future__ import annotations
@@ -11,23 +13,34 @@ from __future__ import annotations
 import base64
 import binascii
 import ctypes
-import sys
+import os
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tuple
 
+from tracker.platform_gate import SUPPORTS_DPAPI
+
+from .keychain_store import KEYCHAIN_PREFIX, delete_secret, keychain_available, load_secret, store_secret
 from .network import INTEGRATION_HEALTH
 
 __all__ = [
     "DPAPI_PREFIX",
+    "KEYCHAIN_PREFIX",
     "CONFIG_SECRET_KEYS",
+    "SecretBackend",
     "is_dpapi_available",
     "is_protected_secret",
     "set_secret_backend",
     "reset_secret_backend",
+    "enable_keychain_backend",
+    "disable_keychain_backend",
+    "SecretProtectError",
     "protect_secret",
     "unprotect_secret",
     "protect_config_secrets",
     "unprotect_config_secrets",
+    "secret_store_transaction",
+    "secret_transaction_set_disk",
 ]
 
 DPAPI_PREFIX: str = "dpapi:"
@@ -43,8 +56,8 @@ _DPAPI_ENTROPY: bytes = b"GameTimeTracker.DPAPI.v1"
 _CRYPTPROTECT_UI_FORBIDDEN: int = 0x01
 
 _SECRET_BACKEND_LOCK = threading.Lock()
-_CUSTOM_PROTECT_FN: Optional[Callable[[bytes], bytes]] = None
-_CUSTOM_UNPROTECT_FN: Optional[Callable[[bytes], bytes]] = None
+_CUSTOM_BACKEND: Optional["SecretBackend"] = None
+_KEYCHAIN_ENABLED = False
 
 
 class _DataBlob(ctypes.Structure):
@@ -137,121 +150,426 @@ def _win32_dpapi_unprotect(raw: bytes) -> bytes:
             kernel32.LocalFree(out_blob.pbData)
 
 
-def set_secret_backend(
-    protect_fn: Optional[Callable[[bytes], bytes]],
-    unprotect_fn: Optional[Callable[[bytes], bytes]],
-) -> None:
-    """Позволяет подменить крипто-бэкенд в юнит-тестах (аналогично set_health_reporter)."""
-    global _CUSTOM_PROTECT_FN, _CUSTOM_UNPROTECT_FN
+class SecretProtectError(OSError):
+    """Бэкенд доступен, но секрет записать не удалось.
+
+    Открытый текст при этом на диск не кладётся: вызывающий сохраняет прежний
+    блоб DPAPI или ссылку ``keychain:``.
+    """
+
+
+class SecretBackend(Protocol):
+    """Хранилище секрета: блоб в JSON либо ссылка на связку ключей."""
+
+    def protect(self, plaintext: str, *, account: str) -> str:
+        """Возвращает значение для JSON. Открытый текст в него не входит."""
+
+    def unprotect(self, stored: str) -> str:
+        """Возвращает открытый текст или бросает OSError/ValueError."""
+
+    def delete(self, account: str) -> None:
+        """Удаляет секрет. Отсутствие записи ошибкой не считается."""
+
+
+class _EmptyProtectedBlob(ValueError):
+    """В JSON есть префикс dpapi:, но после него нет данных."""
+
+
+class _BlobBackend:
+    """DPAPI и тестовый кодек: в JSON лежит `dpapi:<base64>`."""
+
+    def __init__(
+        self,
+        protect_fn: Callable[[bytes], bytes],
+        unprotect_fn: Callable[[bytes], bytes],
+    ) -> None:
+        self._protect = protect_fn
+        self._unprotect = unprotect_fn
+
+    def protect(self, plaintext: str, *, account: str) -> str:
+        _ = account
+        blob = self._protect(plaintext.encode("utf-8"))
+        if not isinstance(blob, (bytes, bytearray)):
+            raise TypeError("protect вернул не bytes")
+        return f"{DPAPI_PREFIX}{base64.b64encode(bytes(blob)).decode('ascii')}"
+
+    def unprotect(self, stored: str) -> str:
+        if not stored.startswith(DPAPI_PREFIX):
+            raise ValueError("Ожидался блок dpapi:")
+        payload_b64 = stored[len(DPAPI_PREFIX):].strip()
+        if not payload_b64:
+            raise _EmptyProtectedBlob("Пустой DPAPI-блок")
+        blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+        raw = self._unprotect(blob)
+        if isinstance(raw, str):
+            return raw.strip()
+        return bytes(raw).decode("utf-8").strip()
+
+    def delete(self, account: str) -> None:
+        _ = account
+
+
+class _KeychainBackend:
+    """Ссылка `keychain:<имя>` в JSON, значение в связке ключей macOS."""
+
+    def protect(self, plaintext: str, *, account: str) -> str:
+        name = account.strip() or "secret"
+        frame = _current_secret_tx()
+        # Ссылка в файле уже есть: новое значение — отдельная запись.
+        # Прежняя не заменяется, пока JSON не переключит ссылку.
+        stage = bool(frame is not None and frame.disk_has_ref.get(name))
+        target = _fresh_keychain_account(name) if stage else name
+        store_secret(target, plaintext)
+        note_keychain_write(target)
+        if stage and frame is not None:
+            previous = frame.disk_accounts.get(name, "")
+            if previous and previous != target and previous not in frame.retire:
+                frame.retire.append(previous)
+        return f"{KEYCHAIN_PREFIX}{target}"
+
+    def unprotect(self, stored: str) -> str:
+        if not stored.startswith(KEYCHAIN_PREFIX):
+            raise ValueError("Ожидалась ссылка keychain:")
+        return load_secret(stored[len(KEYCHAIN_PREFIX):].strip())
+
+    def delete(self, account: str) -> None:
+        delete_secret(account)
+
+
+_DPAPI_BACKEND = _BlobBackend(_win32_dpapi_protect, _win32_dpapi_unprotect)
+_KEYCHAIN_BACKEND = _KeychainBackend()
+
+
+def _install_backend(backend: Optional[SecretBackend]) -> None:
+    global _CUSTOM_BACKEND
     with _SECRET_BACKEND_LOCK:
-        _CUSTOM_PROTECT_FN = protect_fn
-        _CUSTOM_UNPROTECT_FN = unprotect_fn
+        _CUSTOM_BACKEND = backend
+
+
+def _require_backend(obj: Any) -> SecretBackend:
+    for name in ("protect", "unprotect", "delete"):
+        if not callable(getattr(obj, name, None)):
+            raise TypeError("Бэкенд секретов должен реализовать protect, unprotect и delete")
+    return obj
+
+
+def set_secret_backend(
+    protect_fn: Any = None,
+    unprotect_fn: Optional[Callable[[bytes], bytes]] = None,
+) -> None:
+    """Единственная подмена бэкенда в тестах.
+
+    Объект с protect/unprotect/delete подменяет хранилище целиком.
+    Пара функций ``bytes -> bytes`` — прежний тестовый кодек блоба ``dpapi:``.
+    ``None`` возвращает платформенный бэкенд.
+    """
+    if unprotect_fn is not None:
+        if not callable(protect_fn) or not callable(unprotect_fn):
+            raise TypeError("Ожидались функции protect/unprotect для блоба DPAPI")
+        _install_backend(_BlobBackend(protect_fn, unprotect_fn))
+        return
+    if protect_fn is None:
+        _install_backend(None)
+        return
+    if callable(protect_fn):
+        raise TypeError("Для кодека DPAPI нужны обе функции: protect и unprotect")
+    _install_backend(_require_backend(protect_fn))
 
 
 def reset_secret_backend() -> None:
-    """Сбрасывает тестовый бэкенд к стандартному Windows DPAPI."""
-    set_secret_backend(None, None)
+    """Сбрасывает тестовый бэкенд. Не выключает связку ключей, включённую лаунчером."""
+    set_secret_backend(None)
 
 
-def _get_backend() -> Tuple[Optional[Callable[[bytes], bytes]], Optional[Callable[[bytes], bytes]]]:
+def enable_keychain_backend() -> None:
+    """Разрешает лаунчеру на macOS читать и писать связку ключей."""
+    global _KEYCHAIN_ENABLED
     with _SECRET_BACKEND_LOCK:
-        if _CUSTOM_PROTECT_FN is not None and _CUSTOM_UNPROTECT_FN is not None:
-            return _CUSTOM_PROTECT_FN, _CUSTOM_UNPROTECT_FN
-    if sys.platform == "win32":
-        return _win32_dpapi_protect, _win32_dpapi_unprotect
-    return None, None
+        _KEYCHAIN_ENABLED = True
+
+
+def disable_keychain_backend() -> None:
+    """Запрещает обращение к связке ключей, пока лаунчер не включит её снова."""
+    global _KEYCHAIN_ENABLED
+    with _SECRET_BACKEND_LOCK:
+        _KEYCHAIN_ENABLED = False
+
+
+def _active_backend() -> Optional[SecretBackend]:
+    """Тестовый бэкенд, иначе DPAPI, иначе включённая связка ключей."""
+    with _SECRET_BACKEND_LOCK:
+        custom = _CUSTOM_BACKEND
+        keychain_on = _KEYCHAIN_ENABLED
+    if custom is not None:
+        return custom
+    if SUPPORTS_DPAPI:
+        return _DPAPI_BACKEND
+    if keychain_on and keychain_available():
+        return _KEYCHAIN_BACKEND
+    return None
 
 
 def is_dpapi_available() -> bool:
-    """Возвращает True, если доступен Windows DPAPI (или тестовый бэкенд)."""
-    p_fn, u_fn = _get_backend()
-    return p_fn is not None and u_fn is not None
+    """True, если секрет можно защитить: DPAPI, включённая связка ключей или тестовый бэкенд."""
+    return _active_backend() is not None
 
 
 def is_protected_secret(value: Any) -> bool:
-    """Возвращает True, если значение уже закодировано с префиксом `dpapi:`."""
-    return isinstance(value, str) and value.strip().startswith(DPAPI_PREFIX)
+    """True, если значение уже в формате `dpapi:` или `keychain:`."""
+    if not isinstance(value, str):
+        return False
+    clean = value.strip()
+    return clean.startswith(DPAPI_PREFIX) or clean.startswith(KEYCHAIN_PREFIX)
 
 
-def protect_secret(plaintext: str) -> Tuple[str, bool]:
+class _SecretTx:
+    """Одна попытка записать секреты вместе с app_config.json."""
+
+    def __init__(self) -> None:
+        self.disk_has_ref: Dict[str, bool] = {}
+        self.disk_accounts: Dict[str, str] = {}
+        self.touched: List[str] = []
+        self.retire: List[str] = []
+
+
+_secret_tx_state = threading.local()
+
+
+def _current_secret_tx() -> Optional[_SecretTx]:
+    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
+    if not stack:
+        return None
+    return stack[-1]
+
+
+def _fresh_keychain_account(name: str) -> str:
+    """Имя новой записи. Прежняя учётная запись с тем же ключом не переиспользуется."""
+    token = os.urandom(4).hex()
+    base = "".join(ch for ch in name if ch.isalnum() or ch == "_") or "secret"
+    room = 64 - len(token) - 1
+    return f"{base[:room]}_{token}"
+
+
+def _keychain_account_name(stored: str) -> str:
+    text = str(stored or "").strip()
+    if not text.startswith(KEYCHAIN_PREFIX):
+        return ""
+    account = text[len(KEYCHAIN_PREFIX):].strip()
+    if not account or len(account) > 64 or not all(ch.isalnum() or ch == "_" for ch in account):
+        return ""
+    return account
+
+
+def note_keychain_write(account: str) -> None:
+    """Помечает учётную запись, которую нужно откатить, если JSON так и не записался."""
+    frame = _current_secret_tx()
+    if frame is None:
+        return
+    name = str(account or "").strip()
+    if name and name not in frame.touched:
+        frame.touched.append(name)
+
+
+def secret_transaction_set_disk(
+    disk_has_ref: Dict[str, bool],
+    disk_stored: Optional[Dict[str, str]] = None,
+) -> None:
+    """Запоминает, была ли на диске ссылка `keychain:` или блоб `dpapi:` до этой записи.
+
+    `disk_stored` — сырые значения секции `network`. Из `keychain:<имя>` берётся
+    учётная запись, которую можно удалить только после успешной записи JSON.
     """
-    Шифрует непустой секрет в формат `dpapi:<base64>`.
-    Возвращает `(stored_value, is_encrypted)`.
-    Если значение уже защищено — возвращает его без повторного шифрования.
+    frame = _current_secret_tx()
+    if frame is None:
+        return
+    frame.disk_has_ref = {str(key): bool(value) for key, value in disk_has_ref.items()}
+    stored = disk_stored or {}
+    frame.disk_accounts = {
+        str(key): _keychain_account_name(value) for key, value in stored.items()
+    }
+
+
+def _rollback_secret_tx(frame: _SecretTx) -> None:
+    """Удаляет записи, на которые JSON ещё не ссылается.
+
+    ``touched`` — учётные записи этой попытки, в том числе ``ra_api_key_<hex>``.
+    ``disk_accounts`` — записи, которые файл уже называет, по полю ``ra_api_key``.
+    Сбой JSON удаляет только новые имена через ``delete`` активного бэкенда.
+    Прежняя запись в этот список не входит и не переписывается открытым текстом.
+    Без бэкенда Security не импортируется. Если удалить новую запись не удалось,
+    ссылка в файле по-прежнему читает старое значение. Ошибка отката не подменяет
+    исходный сбой записи.
+    """
+    backend = _active_backend()
+    if backend is None:
+        return
+    kept = {account for account in frame.disk_accounts.values() if account}
+    for name in reversed(frame.touched):
+        if name in kept:
+            continue
+        try:
+            backend.delete(name)
+        except (OSError, ValueError, ImportError):
+            INTEGRATION_HEALTH.record_error(
+                "secrets_dpapi",
+                "protect",
+                "Не удалось откатить секрет в связке ключей после сбоя записи настроек",
+            )
+
+
+def _retire_previous_keychain(frame: _SecretTx) -> None:
+    """Удаляет прежнюю запись через активный бэкенд после успешной записи JSON.
+
+    Нет бэкенда — выход, Security не импортируется. Блоб DPAPI вызывает пустой
+    ``delete``. ``ImportError`` (нет модуля Security) не выходит наружу: JSON уже записан.
+    """
+    backend = _active_backend()
+    if backend is None:
+        return
+    for name in frame.retire:
+        try:
+            backend.delete(name)
+        except (OSError, ValueError, ImportError):
+            INTEGRATION_HEALTH.record_error(
+                "secrets_dpapi",
+                "protect",
+                "Не удалось удалить прежнюю запись связки после сохранения настроек",
+            )
+
+
+@contextmanager
+def secret_store_transaction() -> Iterator[None]:
+    """Держит запись в связку до конца атомарной записи JSON.
+
+    Успех снимает прежние записи из очереди ``retire``. Любое исключение удаляет
+    новые учётные записи, на которые файл ещё не ссылается, и пробрасывается дальше.
+    """
+    stack: Optional[List[_SecretTx]] = getattr(_secret_tx_state, "stack", None)
+    if stack is None:
+        stack = []
+        _secret_tx_state.stack = stack
+    frame = _SecretTx()
+    stack.append(frame)
+    try:
+        yield
+    except BaseException:
+        _rollback_secret_tx(frame)
+        raise
+    else:
+        _retire_previous_keychain(frame)
+    finally:
+        stack.pop()
+
+
+def protect_secret(plaintext: str, *, account: str = "") -> Tuple[str, bool]:
+    """
+    Защищает непустой секрет. Тестовый блоб и Windows дают `dpapi:<base64>`.
+    Включённая связка ключей macOS даёт `keychain:<имя>`, само значение в файл не пишется.
+
+    ``(plaintext, False)`` — только когда бэкенда нет. Если бэкенд есть, но запись
+    не удалась (отмена связки, отказ, сбой CryptProtectData), бросает
+    `SecretProtectError` и открытый текст не возвращает.
     """
     clean = str(plaintext or "").strip()
     if not clean:
         return "", False
-    if clean.startswith(DPAPI_PREFIX):
+    if clean.startswith((DPAPI_PREFIX, KEYCHAIN_PREFIX)):
         return clean, True
-    protect_fn, _ = _get_backend()
-    if protect_fn is None:
+    backend = _active_backend()
+    if backend is None:
         return clean, False
     try:
-        blob = protect_fn(clean.encode("utf-8"))
-        encoded = base64.b64encode(blob).decode("ascii")
-        INTEGRATION_HEALTH.record_ok("secrets_dpapi", "protect")
-        return f"{DPAPI_PREFIX}{encoded}", True
-    except (OSError, ValueError, RuntimeError) as exc:
-        INTEGRATION_HEALTH.record_error(
-            "secrets_dpapi",
-            "protect",
-            f"Не удалось зашифровать секрет через DPAPI: {type(exc).__name__}",
-        )
-        return clean, False
+        stored = backend.protect(clean, account=account)
+    except (OSError, ValueError, RuntimeError, TypeError, ImportError) as exc:
+        if isinstance(backend, _KeychainBackend):
+            detail = f"Не удалось записать секрет в связку ключей: {type(exc).__name__}"
+        else:
+            detail = f"Не удалось зашифровать секрет через DPAPI: {type(exc).__name__}"
+        INTEGRATION_HEALTH.record_error("secrets_dpapi", "protect", detail)
+        raise SecretProtectError(detail) from exc
+    if not isinstance(stored, str) or not is_protected_secret(stored):
+        detail = "Бэкенд вернул незащищённое значение"
+        INTEGRATION_HEALTH.record_error("secrets_dpapi", "protect", detail)
+        raise SecretProtectError(detail)
+    INTEGRATION_HEALTH.record_ok("secrets_dpapi", "protect")
+    return stored, True
+
+
+def _unprotect_failure_message(stored: str, exc: Optional[BaseException]) -> str:
+    if stored.startswith(KEYCHAIN_PREFIX):
+        if exc is None:
+            return "Связка ключей не включена — ссылка keychain: не читается."
+        return f"Не удалось прочитать секрет из связки ключей: {type(exc).__name__}"
+    if isinstance(exc, _EmptyProtectedBlob):
+        return "Пустой DPAPI-блок в конфигурации."
+    if exc is None:
+        return "DPAPI недоступен на текущей платформе — зашифрованный ключ не может быть прочитан."
+    return (
+        "Не удалось расшифровать секрет DPAPI "
+        f"(возможно, профиль перенесён с другого ПК): {type(exc).__name__}"
+    )
 
 
 def unprotect_secret(stored: str) -> Tuple[str, bool, bool]:
     """
     Расшифровывает значение из `app_config.json`.
     Возвращает `(plaintext, was_protected, failed)`.
-    При ошибке расшифровки НИКОГДА не возвращает сырой префикс `dpapi:...` наружу.
+
+    Ссылку `keychain:` читает только активный бэкенд. Пока связка ключей
+    выключена, Security.SecItemCopyMatching не вызывается. Сырой префикс
+    `dpapi:` или `keychain:` наружу не возвращается.
     """
     clean = str(stored or "").strip()
     if not clean:
         return "", False, False
-    if not clean.startswith(DPAPI_PREFIX):
+    if not clean.startswith((DPAPI_PREFIX, KEYCHAIN_PREFIX)):
         return clean, False, False
-
-    payload_b64 = clean[len(DPAPI_PREFIX):].strip()
-    if not payload_b64:
-        INTEGRATION_HEALTH.record_error("secrets_dpapi", "unprotect", "Пустой DPAPI-блок в конфигурации.")
-        return "", True, True
-
-    _, unprotect_fn = _get_backend()
-    if unprotect_fn is None:
+    backend = _active_backend()
+    if backend is None:
         INTEGRATION_HEALTH.record_error(
             "secrets_dpapi",
             "unprotect",
-            "DPAPI недоступен на текущей платформе — зашифрованный ключ не может быть прочитан.",
+            _unprotect_failure_message(clean, None),
         )
         return "", True, True
-
     try:
-        blob = base64.b64decode(payload_b64.encode("ascii"), validate=True)
-        raw = unprotect_fn(blob)
-        INTEGRATION_HEALTH.record_ok("secrets_dpapi", "unprotect")
-        return raw.decode("utf-8").strip(), True, False
-    except (OSError, ValueError, RuntimeError, UnicodeDecodeError, binascii.Error) as exc:
+        plain = backend.unprotect(clean)
+    except (OSError, ValueError, RuntimeError, TypeError, ImportError, UnicodeDecodeError, binascii.Error) as exc:
         INTEGRATION_HEALTH.record_error(
             "secrets_dpapi",
             "unprotect",
-            f"Не удалось расшифровать секрет DPAPI (возможно, профиль перенесён с другого ПК): {type(exc).__name__}",
+            _unprotect_failure_message(clean, exc),
         )
         return "", True, True
+    INTEGRATION_HEALTH.record_ok("secrets_dpapi", "unprotect")
+    return plain, True, False
 
 
 def protect_config_secrets(network_dict: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    """Возвращает копию секции `network` с зашифрованными значениями для всех `CONFIG_SECRET_KEYS`."""
+    """Возвращает копию секции `network` с зашифрованными значениями для всех `CONFIG_SECRET_KEYS`.
+
+    Пустая строка не шифруется. Если транзакция уже видит на диске ссылку
+    `keychain:<имя>`, это имя ставится в очередь `retire` и удаляется только
+    после успешной записи JSON — через ``delete`` активного бэкенда, тем же
+    путём, что прежняя запись при смене ключа. Логическое имя поля (`ra_api_key`)
+    для этого не используется: после ротации в файле лежит `keychain:ra_api_key_<hex>`.
+    """
     out = dict(network_dict)
     any_encrypted = False
+    frame = _current_secret_tx()
     for key in CONFIG_SECRET_KEYS:
         val = out.get(key)
         if isinstance(val, str) and val.strip():
-            protected, enc = protect_secret(val)
+            protected, enc = protect_secret(val, account=key)
             out[key] = protected
             if enc:
                 any_encrypted = True
+            continue
+        if frame is None:
+            continue
+        previous = frame.disk_accounts.get(key, "")
+        if previous and previous not in frame.retire:
+            frame.retire.append(previous)
     return out, any_encrypted
 
 

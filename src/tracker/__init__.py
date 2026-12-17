@@ -31,8 +31,8 @@ from .debug_log import (
     build_debug_trace_signature,
     format_tier_debug_line,
 )
+from .platform_gate import IS_WINDOWS
 from .capture import (
-    IS_WINDOWS,
     ScreenAnalyzer,
     WindowsSystemProbe,
     _report_dxgi_ocr_health,

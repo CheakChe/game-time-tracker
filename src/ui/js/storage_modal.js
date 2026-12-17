@@ -134,7 +134,15 @@ async function confirmRestoreBackupZip() {
         onError: showToast,
         fallbackError: "Не удалось восстановить бэкап",
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.code === "restore_rollback_incomplete") {
+          cancelBackupRestorePreview();
+          closeModal("backupModal");
+          STATE._uiPrefsLoaded = false;
+          await APP_HOOKS.bootstrap();
+        }
+        return;
+      }
       closeModal("backupModal");
       cancelBackupRestorePreview();
       if (res.config_restored || mode === "replace") {
@@ -189,21 +197,28 @@ async function refreshAppSettingsModal() {
   const autoCb = document.getElementById("appSettingAutostartCb");
   const hintEl = document.getElementById("appSettingsAutostartHint");
 
-  if (closeCb) closeCb.checked = !!cfg.close_to_tray;
-  if (startMinCb) startMinCb.checked = !!cfg.start_minimized_to_tray;
+  const trayOk = res.tray_supported !== false;
+  if (closeCb) {
+    closeCb.checked = !!cfg.close_to_tray;
+    closeCb.disabled = !trayOk;
+  }
+  if (startMinCb) {
+    startMinCb.checked = !!cfg.start_minimized_to_tray;
+    startMinCb.disabled = !trayOk;
+  }
   if (autoCb) {
     autoCb.checked = !!cfg.autostart;
     autoCb.disabled = !res.autostart_supported;
   }
   if (hintEl) {
     if (!res.autostart_supported) {
-      hintEl.textContent = "Автозапуск и системный трей Windows недоступны в текущей ОС.";
+      hintEl.textContent = "Автозапуск при входе в систему недоступен.";
     } else if (res.autostart_registered && !res.autostart_path_matches) {
-      hintEl.textContent = "Автозапуск включён в реестре, но указывает на другой путь — нажмите «Сохранить», чтобы обновить команду.";
+      hintEl.textContent = "Автозапуск включён, но указывает на другой путь — нажмите «Сохранить», чтобы обновить команду.";
     } else if (res.autostart_registered) {
-      hintEl.textContent = "Автозапуск активен (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).";
+      hintEl.textContent = "Автозапуск при входе в систему активен.";
     } else {
-      hintEl.textContent = "При сворачивании в трей открыть окно или выйти можно через иконку в области уведомлений.";
+      hintEl.textContent = "При сворачивании открыть окно или выйти можно через иконку приложения.";
     }
   }
 }

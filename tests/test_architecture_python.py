@@ -642,6 +642,54 @@ class TestPythonArchitectureInvariants(unittest.TestCase):
         self.assertEqual(raw_urlopen_violations, [], f"Сырой _monitored_urlopen в провайдерах: {raw_urlopen_violations}")
         self.assertEqual(raw_sqlite_violations, [], f"Сырой sqlite3.connect (используйте open_sqlite_readonly): {raw_sqlite_violations}")
 
+    def test_store_scanners_import_only_shared_modules(self):
+        """Сканеры магазинов не импортируют соседние сканеры и берут общий код из base.py / fs_probe.py."""
+        shared = {"base", "fs_probe"}
+        scanner_files = (
+            "ea.py",
+            "emulators.py",
+            "epic.py",
+            "gog.py",
+            "horizon.py",
+            "itch.py",
+            "minecraft.py",
+            "steam.py",
+            "ubisoft.py",
+            "xbox.py",
+        )
+        path_helpers = {"_safe_dir", "_safe_file", "_first_existing_file"}
+        root = SRC_DIR / "library" / "scanners"
+        violations: List[str] = []
+        for name in scanner_files:
+            tree = ast.parse((root / name).read_text(encoding="utf-8"), filename=name)
+            defined = {
+                node.name
+                for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            owned = sorted(path_helpers & defined)
+            if owned:
+                violations.append(f"{name}: проверки пути должны жить в base.py ({', '.join(owned)})")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    target = node.module or ""
+                    if target not in shared:
+                        violations.append(f"{name}:{node.lineno}: from .{target}")
+        base_tree = ast.parse((root / "base.py").read_text(encoding="utf-8"), filename="base.py")
+        base_defined = {
+            node.name
+            for node in base_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        missing = sorted(path_helpers - base_defined)
+        if missing:
+            violations.append(f"base.py: нет {', '.join(missing)}")
+        self.assertEqual(
+            violations,
+            [],
+            "Горизонтальные импорты сканеров:\n" + "\n".join(violations),
+        )
+
 
 
     def test_all_integration_health_keys_registered_in_specs(self):
@@ -892,6 +940,152 @@ class TestPythonArchitectureInvariants(unittest.TestCase):
                 _scan_stmts(node.body)
 
         self.assertEqual(issues, [], "Нарушения гигиены импортов в tests/ (ruff F401/F811/F841):\n" + "\n".join(issues))
+
+
+_PLATFORM_NAMES = frozenset({"darwin", "win32"})
+
+
+def _assigns_platform_name(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value in _PLATFORM_NAMES
+    )
+
+
+def _compares_platform_name(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Compare):
+        return False
+    constants: List[ast.AST] = []
+    if isinstance(node.left, ast.Constant):
+        constants.append(node.left)
+    constants.extend(item for item in node.comparators if isinstance(item, ast.Constant))
+    for item in node.comparators:
+        if isinstance(item, (ast.Tuple, ast.List, ast.Set)):
+            constants.extend(elt for elt in item.elts if isinstance(elt, ast.Constant))
+    return any(isinstance(item, ast.Constant) and item.value in _PLATFORM_NAMES for item in constants)
+
+
+class PlatformGateTests(unittest.TestCase):
+    def test_windows_only_modules_stay_unimported_off_windows(self) -> None:
+        import sys
+
+        from tracker.platform_gate import (
+            IS_MACOS,
+            IS_WINDOWS,
+            SUPPORTS_FOCUS_POLLING,
+            SUPPORTS_LIVE_TRACKING,
+            SUPPORTS_NATIVE_WINDOW,
+            activity_heatmap_color,
+            import_windows_module,
+            platform_capabilities,
+        )
+
+        caps = platform_capabilities()
+        if sys.platform == "win32":
+            self.assertTrue(IS_WINDOWS)
+            self.assertTrue(SUPPORTS_LIVE_TRACKING)
+            self.assertTrue(SUPPORTS_FOCUS_POLLING)
+            self.assertEqual(activity_heatmap_color(), "real_play")
+            self.assertTrue(caps["live_tracking"])
+            self.assertTrue(caps["focus_polling"])
+            self.assertTrue(caps["native_window"])
+            self.assertEqual(caps["os"], "windows")
+            return
+
+        self.assertFalse(IS_WINDOWS)
+        self.assertFalse(SUPPORTS_LIVE_TRACKING)
+        self.assertIsNone(import_windows_module("dxcam"))
+        self.assertIsNone(import_windows_module("winrt.windows.media.ocr"))
+        self.assertFalse(caps["system_tray"])
+        self.assertFalse(caps["autostart"])
+        self.assertFalse(caps["dxgi_capture"])
+        self.assertFalse(caps["winrt_ocr"])
+        self.assertFalse(caps["dpapi"])
+        if sys.platform == "darwin":
+            self.assertTrue(IS_MACOS)
+            self.assertTrue(SUPPORTS_FOCUS_POLLING)
+            self.assertEqual(activity_heatmap_color(), "real_play")
+            self.assertTrue(caps["focus_polling"])
+            self.assertTrue(SUPPORTS_NATIVE_WINDOW)
+            self.assertEqual(caps["os"], "macos")
+        else:
+            self.assertFalse(IS_MACOS)
+            self.assertFalse(SUPPORTS_FOCUS_POLLING)
+            self.assertEqual(activity_heatmap_color(), "launched")
+            self.assertFalse(caps["focus_polling"])
+            self.assertFalse(SUPPORTS_NATIVE_WINDOW)
+
+    def test_os_checks_come_from_platform_gate(self) -> None:
+        """src/ и packaging/ не сравнивают sys.platform и не импортируют IS_WINDOWS через capture или models."""
+        issues: List[str] = []
+        transitive = {"tracker.capture", ".capture", "library.models", ".models", "..models"}
+        py_files = sorted(SRC_DIR.rglob("*.py")) + sorted((BASE_DIR / "packaging").rglob("*.py"))
+        for py_file in py_files:
+            rel = py_file.relative_to(BASE_DIR).as_posix()
+            in_src = rel.startswith("src/")
+            gate_rel = "src/tracker/platform_gate.py"
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if rel != gate_rel and isinstance(node, ast.Attribute) and node.attr == "platform":
+                    value = node.value
+                    if isinstance(value, ast.Name) and value.id == "sys":
+                        issues.append(f"{rel}:{node.lineno}: sys.platform")
+                if rel != gate_rel and _assigns_platform_name(node):
+                    issues.append(f"{rel}:{node.lineno}: имя ОС записано строкой")
+                if rel != gate_rel and _compares_platform_name(node):
+                    issues.append(f"{rel}:{node.lineno}: имя ОС собрано сравнением")
+                if not in_src:
+                    continue
+                if isinstance(node, ast.Compare) and isinstance(node.left, ast.Attribute):
+                    left = node.left
+                    if (
+                        left.attr == "name"
+                        and isinstance(left.value, ast.Name)
+                        and left.value.id == "os"
+                    ):
+                        issues.append(f"{rel}:{node.lineno}: os.name")
+                if isinstance(node, ast.ImportFrom) and node.module in transitive:
+                    for alias in node.names:
+                        if alias.name == "IS_WINDOWS":
+                            issues.append(f"{rel}:{node.lineno}: IS_WINDOWS из {node.module}")
+        api_system = (SRC_DIR / "launcher" / "api_system.py").read_text(encoding="utf-8")
+        if "SUPPORTS_SYSTEM_TRAY or IS_MACOS" in api_system:
+            issues.append("launcher/api_system.py: tray_supported должен использовать SUPPORTS_MENU_BAR")
+        self.assertEqual(
+            issues,
+            [],
+            "Проверки ОС должны идти через tracker.platform_gate:\n" + "\n".join(issues),
+        )
+
+    def test_macos_probe_stays_in_tracker_and_cocoa_geometry_leaves_runtime(self) -> None:
+        """Низкоуровневый опрос macOS — в tracker, кадр Cocoa — не в runtime.py."""
+        probe = (SRC_DIR / "tracker" / "macos_probe.py").read_text(encoding="utf-8")
+        bridge = (SRC_DIR / "launcher" / "macos_presence.py").read_text(encoding="utf-8")
+        runtime = (SRC_DIR / "launcher" / "runtime.py").read_text(encoding="utf-8")
+        window = (SRC_DIR / "launcher" / "macos_window.py").read_text(encoding="utf-8")
+        self.assertIn("IOHIDManagerCreate", probe)
+        self.assertNotIn("import launcher", probe)
+        self.assertNotIn("ctypes", bridge)
+        self.assertIn("set_presence_log", bridge)
+        self.assertNotIn("def _cocoa_rect_parts", runtime)
+        self.assertIn("def probe_macos_window_maximized", window)
+        self.assertIn("def is_macos_window_maximized", runtime)
+
+
+    def test_get_analytics_impl_uses_api_ok_helper(self):
+        """Регрессия единообразия ответов: _get_analytics_impl возвращает результат через api_ok(**data), без сырого data['ok'] = True."""
+        src = (SRC_DIR / "launcher" / "api_timeline.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="api_timeline.py")
+        found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_get_analytics_impl":
+                found = True
+                body_src = ast.unparse(node)
+                self.assertNotIn("data['ok'] = True", body_src)
+                self.assertNotIn('data["ok"] = True', body_src)
+                self.assertIn("api_ok(**data)", body_src)
+        self.assertTrue(found, "Метод _get_analytics_impl не найден в src/launcher/api_timeline.py")
 
 
 if __name__ == "__main__":

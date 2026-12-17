@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import sys
 import urllib.parse
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -13,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from tracker.analytics_reports import PLAY_STATUS_LABELS_RU as _PLAY_STATUS_LABELS_RU
 from tracker.io_utils import is_unc_or_control_path
+from tracker.platform_gate import IS_WINDOWS
 
 __all__ = [
     "IS_WINDOWS",
@@ -34,6 +34,8 @@ __all__ = [
     "format_size_bytes",
     "ALLOWED_EXECUTABLE_EXTS",
     "FORBIDDEN_WINDOWS_EXECUTABLES",
+    "FORBIDDEN_POSIX_EXECUTABLES",
+    "FORBIDDEN_POSIX_SCRIPT_EXTS",
     "is_safe_launch_uri",
     "is_safe_local_executable_path",
     "is_safe_local_dir_path",
@@ -42,8 +44,6 @@ __all__ = [
     "GameMeta",
     "ScannedGame",
 ]
-
-IS_WINDOWS = sys.platform == "win32"
 
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
@@ -238,7 +238,8 @@ def is_launch_uri_compatible_with_store(uri: str, store: str) -> bool:
     return scheme in STORE_LAUNCH_URI_SCHEMES[st]
 
 
-ALLOWED_EXECUTABLE_EXTS = {".exe", ".com", ".appimage", ".sh", ".bin"}
+# Известные бинарные расширения. .sh сюда не входит: на POSIX это скрипт оболочки.
+ALLOWED_EXECUTABLE_EXTS = {".exe", ".com", ".appimage", ".bin"}
 FORBIDDEN_WINDOWS_EXECUTABLES = frozenset({
     "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
     "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
@@ -246,26 +247,106 @@ FORBIDDEN_WINDOWS_EXECUTABLES = frozenset({
     "reg.exe", "regedit.exe", "sc.exe", "net.exe", "net1.exe",
     "schtasks.exe", "taskkill.exe", "wmic.exe", "forfiles.exe", "pcalua.exe", "hh.exe",
 })
+# Системные интерпретаторы и LOLBins POSIX/macOS. Сравнение по basename, без каталога.
+# env закрывает обход вида `/usr/bin/env python3` через launch_args.
+FORBIDDEN_POSIX_EXECUTABLES = frozenset({
+    "sh", "bash", "zsh", "dash",
+    "osascript", "open", "curl", "wget",
+    "python", "python2", "python3", "pythonw", "pythonw2", "pythonw3",
+    "perl", "ruby",
+    "sudo", "launchctl",
+    "env",
+})
+FORBIDDEN_POSIX_SCRIPT_EXTS = frozenset({
+    ".command", ".scpt", ".scptd", ".applescript", ".workflow", ".pkg",
+    ".sh", ".bash", ".zsh", ".py", ".pyw", ".pl", ".rb",
+})
+_WINDOWS_SCRIPT_EXTS = frozenset({
+    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".pif", ".lnk",
+})
+_POSIX_BINARY_SUFFIXES = (".exe", ".com", ".bin", ".appimage", ".app")
+# python3.12, python3.13t, pythonw3.11, perl5.34, ruby3.2.
+# Хвост d/m/dm/t/td — отладочная, pymalloc и free-threaded сборки CPython.
+_POSIX_VERSIONED_INTERPRETER_RE = re.compile(
+    r"^(?:pythonw?[23]?(?:\.\d+)+(?:dm|td|d|m|t)?|perl\d+(?:\.\d+)*|ruby\d+(?:\.\d+)*)$"
+)
 
 
 def _is_unc_or_control_path(raw_path: str) -> bool:
     return is_unc_or_control_path(raw_path)
 
 
+def _strip_binary_suffix(name: str) -> Optional[str]:
+    """Снимает один бинарный суффикс. ``None``, если снимать нечего."""
+    for ext in _POSIX_BINARY_SUFFIXES:
+        if name.endswith(ext) and len(name) > len(ext):
+            return name[: -len(ext)]
+    return None
+
+
+def _posix_interpreter_basename(basename: str) -> str:
+    """Имя без бинарных суффиксов: ``python3.exe`` и ``Python.app`` не обходят запрет ``python``.
+
+    Суффиксы снимаются по кругу, поэтому ``python.exe.app`` тоже схлопывается в ``python``.
+    ``Hades.app`` становится ``hades`` и в запретный список не попадает.
+    Расширение скрипта проверяется уже по этому имени: ``exploit.py.exe`` остаётся ``exploit.py``.
+    """
+    name = basename.lower()
+    while True:
+        stripped = _strip_binary_suffix(name)
+        if stripped is None:
+            return name
+        name = stripped
+
+
+def _forbidden_windows_executable_name(basename: str) -> bool:
+    """Имя из ``FORBIDDEN_WINDOWS_EXECUTABLES``, в том числе под лишним суффиксом.
+
+    ``cmd.exe`` сравнивается как есть. ``cmd.exe.exe`` снимает внешний ``.exe``
+    и снова попадает в список.
+    """
+    name = basename.lower()
+    while name:
+        if name in FORBIDDEN_WINDOWS_EXECUTABLES:
+            return True
+        stripped = _strip_binary_suffix(name)
+        if stripped is None:
+            return False
+        name = stripped
+    return False
+
+
 def is_safe_local_executable_path(exe_path: str) -> bool:
-    """Проверяет, что путь к исполняемому файлу игры локальный (не UNC), не системный LOLBin и с безопасным расширением."""
+    """Проверяет, что путь к исполняемому файлу игры локальный, не LOLBin и не скрипт.
+
+    На Windows разрешён только ``.exe``, кроме ``FORBIDDEN_WINDOWS_EXECUTABLES``.
+    Имя из этого списка запрещено и под лишним бинарным суффиксом (``cmd.exe.exe``).
+    На POSIX/macOS дополнительно запрещены системные интерпретаторы
+    (``sh``, ``python3``, ``osascript``, ``open`` и остальные из ``FORBIDDEN_POSIX_EXECUTABLES``,
+    включая версии вроде ``python3.12``, ``python3.13t`` и ``pythonw3.11``) и расширения скриптов
+    (``.command``, ``.scpt``, ``.sh``, ``.py`` и остальные из ``FORBIDDEN_POSIX_SCRIPT_EXTS``).
+    Бандл ``.app`` игры и бинарник без расширения остаются допустимыми.
+    Суффиксы ``.exe``, ``.app``, ``.bin`` и ``.appimage`` снимаются по кругу до разрешения
+    ``.exe`` на Windows и до проверки интерпретатора на POSIX: ``Python.app`` и
+    ``python.exe.app`` запрещены, скрытое расширение скрипта (``exploit.py.exe``,
+    ``run.sh.app``, ``evil.bat.exe``) тоже.
+    """
     s = str(exe_path or "").strip()
     if _is_unc_or_control_path(s):
         return False
     basename = re.split(r"[/\\]+", s)[-1].strip().lower()
-    if not basename or basename in FORBIDDEN_WINDOWS_EXECUTABLES:
+    if not basename or _forbidden_windows_executable_name(basename):
         return False
-    # На Windows разрешаем только .exe (блокируем .bat/.cmd/.ps1/.vbs/.js/.hta/.lnk и системные интерпретаторы)
+    ext = Path(basename).suffix.lower()
+    if ext in _WINDOWS_SCRIPT_EXTS or ext in FORBIDDEN_POSIX_SCRIPT_EXTS:
+        return False
+    interpreter = _posix_interpreter_basename(basename)
+    hidden_ext = Path(interpreter).suffix.lower()
+    if hidden_ext in _WINDOWS_SCRIPT_EXTS or hidden_ext in FORBIDDEN_POSIX_SCRIPT_EXTS:
+        return False
     if IS_WINDOWS:
         return basename.endswith(".exe")
-    # На POSIX разрешаем .exe (для тестов/Wine) или файлы без опасных скриптов Windows
-    ext = Path(basename).suffix.lower()
-    if ext in (".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".pif", ".lnk"):
+    if interpreter in FORBIDDEN_POSIX_EXECUTABLES or _POSIX_VERSIONED_INTERPRETER_RE.fullmatch(interpreter):
         return False
     return True
 
@@ -339,7 +420,7 @@ class GameMeta:
     slug: str
     title: str
     process_name: str
-    store: str = "manual"           # steam | epic | gog | manual
+    store: str = "manual"           # steam | epic | gog | minecraft | horizon | manual
     app_id: str = ""                # Steam appid / Epic AppName / GOG gameID
     install_dir: str = ""
     executable_path: str = ""

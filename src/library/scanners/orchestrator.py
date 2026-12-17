@@ -11,7 +11,9 @@ from .ea import EaStoreScanner
 from .emulators import EmulatorRomScanner
 from .epic import EpicStoreScanner
 from .gog import GogStoreScanner
+from .horizon import HorizonStoreScanner
 from .itch import ItchStoreScanner
+from .minecraft import MinecraftStoreScanner
 from .steam import SteamStoreScanner
 from .ubisoft import UbisoftStoreScanner
 from .xbox import XboxStoreScanner
@@ -31,6 +33,8 @@ STORE_SCANNERS: Tuple[StoreScannerProtocol, ...] = (
     UbisoftStoreScanner(),
     EaStoreScanner(),
     ItchStoreScanner(),
+    MinecraftStoreScanner(),
+    HorizonStoreScanner(),
     EmulatorRomScanner(),
 )
 

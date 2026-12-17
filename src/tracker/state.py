@@ -7,6 +7,7 @@ from enum import Enum
 __all__ = [
     "GameState",
     "_BUILTIN_STATE_VALUES",
+    "as_play_state",
     "state_str",
 ]
 
@@ -14,6 +15,7 @@ __all__ = [
 class GameState(str, Enum):
     NOT_RUNNING = "NOT_RUNNING"
     UNFOCUSED = "UNFOCUSED"
+    FOCUSED = "FOCUSED"  # старые интервалы переднего плана; новые пишутся как GAMEPLAY
     AFK = "AFK"
     CUTSCENE = "CUTSCENE"
     LOADING = "LOADING"
@@ -26,6 +28,13 @@ class GameState(str, Enum):
 
 
 _BUILTIN_STATE_VALUES = {s.value for s in GameState}
+
+
+def as_play_state(state: str) -> str:
+    """Считает прежнюю метку FOCUSED геймплеем. Новые интервалы так не пишутся."""
+    if state == GameState.FOCUSED.value:
+        return GameState.GAMEPLAY.value
+    return state
 
 
 def state_str(state) -> str:

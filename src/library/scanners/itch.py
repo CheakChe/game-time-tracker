@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from tracker.io_utils import has_symlink_in_path, open_sqlite_readonly
+from tracker.platform_gate import IS_WINDOWS
 
-from ..models import IS_WINDOWS, ScannedGame, slugify
+from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .fs_probe import (
     _compute_dir_size_bytes,

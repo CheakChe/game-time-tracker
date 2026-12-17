@@ -277,11 +277,16 @@ class TestAchievementsAndManager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             mgr = glib.GameLibraryManager(Path(td))
             meta, prof = mgr.add_game("Test Game", "test.exe")
-            with mock.patch("library.manager.atomic_write_json", wraps=lib_manager.atomic_write_json) as m_awj:
+            real_write = lib_manager.atomic_write_json
+            with (
+                mock.patch("library.manager.atomic_write_json", wraps=real_write) as m_awj,
+                mock.patch("library.achievement_store.atomic_write_json", wraps=real_write) as m_ach,
+            ):
                 mgr.save_game(meta, prof)
                 mgr.save_annotations(meta.slug, [{"id": "a1", "label": "Boss"}])
                 mgr.save_achievements(meta.slug, {"items": []})
-                self.assertEqual(m_awj.call_count, 4)
+                self.assertEqual(m_awj.call_count, 3)
+                self.assertEqual(m_ach.call_count, 1)
 
             # set_custom_cover отклоняет не-изображение и чистит старое расширение при замене
             bad_img = Path(td) / "fake.jpg"

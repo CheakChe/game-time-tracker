@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import os
-import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -15,18 +14,24 @@ except ImportError:
     psutil = None
 
 from .input_patterns import KEY_TOKEN_TO_VK, InputSample
+from .platform_gate import IS_WINDOWS
 
 __all__ = [
     "IS_WINDOWS",
     "psutil",
+    "HOST_PROCESS_NAMES",
+    "HOST_RUNTIME_SUFFIXES",
     "clamp_region",
     "find_monitor_for_bounds",
     "is_gamepad_active_sample",
     "extract_gamepad_roles",
     "WindowsSystemProbe",
+    "PosixProcessProbe",
+    "iter_matching_processes",
+    "process_names_match",
+    "runtime_markers_for_name",
+    "runtime_markers_match",
 ]
-
-IS_WINDOWS = sys.platform == "win32"
 
 
 def clamp_region(
@@ -616,5 +621,219 @@ class WindowsSystemProbe:
         if not self._user32.GetCursorInfo(ctypes.byref(ci)):
             return False
         return bool(ci.flags & self.CURSOR_SHOWING)
+
+
+# java и javaw несут игру в .jar, dotnet — в .dll. Голое имя хоста совпадением не является.
+_HOST_RUNTIME_SUFFIX = {
+    "java": ".jar",
+    "javaw": ".jar",
+    "dotnet": ".dll",
+}
+HOST_PROCESS_NAMES = frozenset(_HOST_RUNTIME_SUFFIX)
+# Значения той же таблицы: матчинг, cmdline и усечение comm не держат свой литерал .jar/.dll.
+HOST_RUNTIME_SUFFIXES = tuple(dict.fromkeys(_HOST_RUNTIME_SUFFIX.values()))
+
+
+def _runtime_suffix(name_low: str) -> str:
+    """Суффикс jar/dll хост-процесса. У обычного имени пусто: процесс виден по имени."""
+    return _HOST_RUNTIME_SUFFIX.get(name_low, "")
+
+
+def _marker_text(name: object) -> str:
+    return str(name or "").strip().lower()
+
+
+def _path_runtime_marker(name: str) -> bool:
+    """Хвост пути jar/dll (`1.20.1/client.jar`), а не голое имя файла."""
+    low = _marker_text(name)
+    return "/" in low and low.endswith(HOST_RUNTIME_SUFFIXES)
+
+
+def _bare_runtime_name(name: str) -> bool:
+    low = _marker_text(name)
+    return bool(low) and "/" not in low and low.endswith(HOST_RUNTIME_SUFFIXES)
+
+
+def _normalized_names(names: object) -> set[str]:
+    if isinstance(names, str) or not isinstance(names, (set, list, tuple, frozenset)):
+        return set()
+    found: set[str] = set()
+    for item in names:
+        low = _marker_text(item)
+        if low:
+            found.add(low)
+    return found
+
+
+def runtime_markers_match(wanted: object, observed: object) -> bool:
+    """jar/dll совпадают по хвосту пути, если он есть у обеих сторон.
+
+    Голое имя (`client.jar`) участвует, только когда у профиля или у процесса
+    хвоста пути нет. Две версии с одним basename не делят один java/dotnet.
+    """
+    names = _normalized_names(wanted)
+    markers = _normalized_names(observed)
+    path_names = {name for name in names if _path_runtime_marker(name)}
+    path_markers = {name for name in markers if _path_runtime_marker(name)}
+    if path_names and path_markers:
+        return not path_names.isdisjoint(path_markers)
+    bare_names = {name for name in names if _bare_runtime_name(name)}
+    bare_markers = {name for name in markers if _bare_runtime_name(name)}
+    return not bare_names.isdisjoint(bare_markers)
+
+
+def process_names_match(wanted: object, observed: object) -> bool:
+    """Имя процесса или jar/dll. Хвост пути важнее общего basename.
+
+    Обычное имя (`horizon-launcher`, `game.exe`) сравнивается как есть.
+    `java`, `javaw` и `dotnet` — хосты: голое имя совпадением не является
+    и не проверяется раньше хвоста пути. Дальше решает `runtime_markers_match`.
+    """
+    names = _normalized_names(wanted)
+    running = _normalized_names(observed)
+    if not names or not running:
+        return False
+    plain = {
+        name for name in names
+        if not name.endswith(HOST_RUNTIME_SUFFIXES) and not _runtime_suffix(name)
+    }
+    if not plain.isdisjoint(running):
+        return True
+    return runtime_markers_match(names, running)
+
+
+def iter_matching_processes(names: set[str]) -> list[object]:
+    """psutil-процессы, чьё имя или jar/dll из cmdline java/dotnet входит в names.
+
+    Общая для всех ОС: «Закрыть игру» не создаёт PosixProcessProbe.
+    java, javaw и dotnet не выбираются по голому имени хоста: смотрится cmdline.
+    Если и у профиля, и у этого процесса есть хвост пути, голое имя
+    jar/dll процесс не выбирает. Чужая версия с тем же client.jar не закрывается.
+    """
+    if psutil is None:
+        return []
+    wanted = {str(name or "").strip().lower() for name in names if str(name or "").strip()}
+    if not wanted:
+        return []
+    matched: list[object] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            raw_name = str(proc.info.get("name") or "")
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+        low = raw_name.strip().lower()
+        if low and low in wanted and not _runtime_suffix(low):
+            matched.append(proc)
+            continue
+        if not _runtime_suffix(low):
+            continue
+        try:
+            cmdline = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+        if runtime_markers_match(wanted, runtime_markers_for_name(low, cmdline)):
+            matched.append(proc)
+    return matched
+
+
+def runtime_markers_for_name(process_name: str, cmdline: object) -> set[str]:
+    """Имена jar/dll из cmdline именно этого процесса. Для прочих имён пусто.
+
+    В журнал и на диск не пишутся: сравнение только с именами профиля в RAM.
+    """
+    suffix = _runtime_suffix(str(process_name or "").strip().lower())
+    if not suffix:
+        return set()
+    return _runtime_markers_in_cmdline(cmdline, suffix)
+
+
+def _classpath_pieces(token: str) -> list[str]:
+    """Куски classpath: разделитель `:` или `;`, двоеточие диска Windows не режет путь."""
+    text = str(token or "").strip().strip('"').strip("'")
+    if "=" in text:
+        text = text.rsplit("=", 1)[-1]
+    parts: list[str] = []
+    start = 0
+    for index, ch in enumerate(text):
+        drive = ch == ":" and index == start + 1 and text[start:start + 1].isalpha()
+        if ch == ";" or (ch == ":" and not drive):
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return [part for part in parts if part]
+
+
+def _path_markers(path: str, suffix: str) -> set[str]:
+    """Basename и хвосты пути. `versions/1.20.1/client.jar` даёт и `client.jar`, и `1.20.1/client.jar`."""
+    parts = [part for part in path.replace("\\", "/").split("/") if part not in {"", ".", ".."}]
+    if not parts or not parts[-1].lower().endswith(suffix):
+        return set()
+    found: set[str] = set()
+    acc = ""
+    for part in reversed(parts):
+        low = part.lower()
+        acc = low if not acc else f"{low}/{acc}"
+        found.add(acc)
+    return found
+
+
+def _runtime_markers_in_cmdline(cmdline: object, suffix: str) -> set[str]:
+    """Имена jar/dll из командной строки и каталог, в котором они лежат.
+
+    Голый basename общий у двух версий (`client.jar`). Хвост пути их различает.
+    В журнал и на диск не пишутся.
+    """
+    if not isinstance(cmdline, (list, tuple)) or suffix not in HOST_RUNTIME_SUFFIXES:
+        return set()
+    found: set[str] = set()
+    for part in cmdline:
+        for piece in _classpath_pieces(str(part)):
+            found.update(_path_markers(piece, suffix))
+    return found
+
+
+class PosixProcessProbe:
+    """Список запущенных процессов без захвата экрана (macOS и Linux)."""
+
+    def get_running_process_names(self) -> set[str]:
+        if psutil is None:
+            return set()
+        names: set[str] = set()
+        for proc in psutil.process_iter(["name"]):
+            try:
+                name = str(proc.info.get("name") or "")
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            low = name.lower()
+            if low:
+                names.add(low)
+            if not _runtime_suffix(low):
+                continue
+            try:
+                cmdline = proc.cmdline()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+            names.update(runtime_markers_for_name(low, cmdline))
+        return names
+
+    def iter_matching_processes(self, names: set[str]) -> list[object]:
+        """Тот же отбор, что у модульной iter_matching_processes."""
+        return iter_matching_processes(names)
+
+    def is_process_running(self, process_name: str) -> bool:
+        return str(process_name or "").lower() in self.get_running_process_names()
+
+    def get_foreground_info(self) -> Tuple[Optional[str], Optional[Tuple[int, int, int, int]]]:
+        """Фокус окна на этих ОС не читаем: запущенная игра учитывается и в фоне."""
+        return None, None
+
+    def get_foreground_window_meta(self) -> Dict[str, object]:
+        return {}
+
+    def get_monitors_with_names(self) -> List[Tuple[str, Tuple[int, int, int, int]]]:
+        return []
+
+    def clear_latched_tokens(self) -> None:
+        return None
 
 
