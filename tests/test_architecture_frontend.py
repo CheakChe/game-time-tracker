@@ -307,12 +307,22 @@ class TestFrontendArchitectureInvariants(unittest.TestCase):
             runner = Path(td) / "run_tests.mjs"
             runner.write_text(
                 """import assert from "node:assert/strict";
-import { esc, fmtDur, fmtBytes, trackingToggleState } from "./js/utils.js";
+import { esc, fmtDur, fmtBytes, storeIconSvg, storeLabel, trackingToggleState } from "./js/utils.js";
 import { ANALYTICS_CACHE, STATE, gameBySlug, getStateColor, getStateLabel, invalidateAnalyticsCache } from "./js/state.js";
 globalThis.window = { addEventListener() {} };
 const { applyDynamicStyles, buildGameContextMenuHtml, renderEmptyState, renderErrorBanner, setHidden, withBusyButton } = await import("./js/ui_primitives.js");
 
 assert.equal(esc('<script>"&'), "&lt;script&gt;&quot;&amp;");
+assert.equal(storeLabel("minecraft"), "Minecraft");
+assert.equal(storeLabel("horizon"), "Horizon");
+const manualIcon = storeIconSvg("manual");
+const minecraftIcon = storeIconSvg("minecraft");
+const horizonIcon = storeIconSvg("Horizon");
+assert.notEqual(minecraftIcon, manualIcon);
+assert.notEqual(horizonIcon, manualIcon);
+assert.notEqual(minecraftIcon, horizonIcon);
+assert.equal(storeIconSvg("MINECRAFT"), minecraftIcon);
+assert.ok(minecraftIcon.startsWith("<svg") && horizonIcon.includes("aria-hidden"));
 assert.equal(fmtDur(3665), "1ч 1м");
 assert.equal(fmtBytes(1536), "1.5 КБ");
 const macSnap = {

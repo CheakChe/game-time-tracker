@@ -28,6 +28,7 @@ from .macos_bundle import (
     _guess_macos_app,
     is_macos_app_bundle,
     macos_bundle_executable,
+    macos_bundle_version,
     macos_launch_process_names,
 )
 
@@ -39,6 +40,7 @@ __all__ = [
     "guess_game_executable",
     "_guess_macos_app",
     "macos_bundle_executable",
+    "macos_bundle_version",
     "macos_launch_process_names",
     "_compute_dir_size_bytes",
     "_guess_last_updated_from_fs",

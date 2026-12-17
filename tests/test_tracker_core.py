@@ -582,6 +582,12 @@ class TestTrackerCore(unittest.TestCase):
             self.assertEqual(io_u.read_text_bounded(f_ok, 1024), "привет")
             with self.assertRaises(ValueError):
                 io_u.read_bytes_bounded(f_ok, 3)
+            prefix_file = Path(td) / "prefix.bin"
+            prefix_file.write_bytes(b"ABCD" + b"x" * 40)
+            self.assertEqual(io_u.read_bytes_bounded(prefix_file, 100, read_len=4), b"ABCD")
+            self.assertEqual(io_u.read_bytes_bounded(prefix_file, 100), b"ABCD" + b"x" * 40)
+            with self.assertRaises(ValueError):
+                io_u.read_bytes_bounded(prefix_file, 10, read_len=4)
 
         # Глубина JSON: скобки внутри строк не считаются, реальная глубина > max_depth блокируется до json.loads
         ok_obj = io_u.loads_json_bounded('{"s": "{{{{[[[["}', max_depth=4)

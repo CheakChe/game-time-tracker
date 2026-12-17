@@ -253,7 +253,8 @@ def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
 
         if unreadable_keys:
             boot_log(
-                f"[CONFIG] Не удалось расшифровать DPAPI-секреты ({', '.join(unreadable_keys)}); "
+                f"[CONFIG] Не удалось расшифровать секреты системного хранилища ключей "
+                f"({', '.join(unreadable_keys)}); "
                 f"исходный файл {config_path.name} оставлен без изменений."
             )
         elif needs_migration:
@@ -271,14 +272,16 @@ def load_network_policy(config_path: Path = APP_CONFIG_PATH) -> Dict[str, Any]:
                         data["network"] = migrated_net
                         write_config_atomic(config_path, data)
                         ra_protected = is_protected_secret(migrated_net.get("ra_api_key"))
-                        boot_log(f"[CONFIG] Секреты в {config_path.name} мигрированы в формат DPAPI.")
+                        boot_log(
+                            f"[CONFIG] Секреты в {config_path.name} мигрированы в системное хранилище ключей."
+                        )
             except SecretProtectError as e:
                 boot_log(
                     f"[CONFIG] Не удалось защитить секреты при чтении {config_path.name}: {e}. "
                     "Файл оставлен без изменений."
                 )
             except (OSError, TypeError, ValueError) as e:
-                boot_log(f"[CONFIG] Не удалось мигрировать секреты в DPAPI: {e}")
+                boot_log(f"[CONFIG] Не удалось мигрировать секреты в системное хранилище ключей: {e}")
 
     _set_secret_status(protected=ra_protected, unreadable=ra_unreadable)
     return set_network_policy(

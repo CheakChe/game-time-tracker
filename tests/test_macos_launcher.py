@@ -2249,6 +2249,50 @@ class MacosFrozenRuntimeTests(unittest.TestCase):
         self.assertEqual(shown, [True])
         tray.start.assert_not_called()
 
+    def test_menu_install_schedules_call_after_once(self) -> None:
+        """loaded и shown оба подписаны, но строка меню ставится на главный поток один раз."""
+        import importlib
+        import types
+
+        main_mod = importlib.import_module("launcher.main")
+        calls: list = []
+
+        class _Event:
+            def __init__(self) -> None:
+                self.handlers: list = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+        class _AppHelper:
+            @staticmethod
+            def callAfter(fn) -> None:
+                calls.append(fn)
+
+        pyobjc = types.ModuleType("PyObjCTools")
+        pyobjc.AppHelper = _AppHelper
+        loaded = _Event()
+        shown = _Event()
+        window = types.SimpleNamespace(
+            events=types.SimpleNamespace(loaded=loaded, shown=shown),
+            show=lambda: None,
+        )
+        tray = mock.Mock()
+        tray.start.return_value = True
+        logs: list[str] = []
+        with (
+            mock.patch.dict(sys.modules, {"PyObjCTools": pyobjc}),
+            mock.patch.object(main_mod, "boot_log", side_effect=logs.append),
+        ):
+            main_mod.bind_mac_status_on_window_events(window, tray, start_hidden=False)
+            loaded.handlers[0]()
+            shown.handlers[0]()
+            self.assertEqual(len(calls), 1)
+            calls[0]()
+        tray.start.assert_called_once()
+        self.assertEqual(logs, ["MacStatusController started=True"])
+
     def test_macos_fatal_box_uses_corefoundation_alert_once(self) -> None:
         from launcher import runtime as rt
 

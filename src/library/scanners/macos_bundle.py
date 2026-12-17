@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import List, Optional, Set, Tuple
 
-from tracker.io_utils import has_symlink_in_path
+from tracker.io_utils import has_symlink_in_path, read_bytes_bounded
 from tracker.system_probe import HOST_PROCESS_NAMES, HOST_RUNTIME_SUFFIXES
 
 from .base import IGNORED_DIRS, IGNORED_EXE_TOKENS, _clean_fs_path
@@ -24,6 +24,7 @@ __all__ = [
     "is_macos_app_bundle",
     "MAC_COMM_LIMITS",
     "macos_bundle_executable",
+    "macos_bundle_version",
     "macos_comm_aliases",
     "macos_launch_process_names",
     "stored_name_needs_macos_resolve",
@@ -109,46 +110,59 @@ def macos_comm_aliases(name: str) -> List[str]:
     return found
 
 
-def _read_bytes_capped(path: Path, read_len: int, *, max_size: int) -> bytes:
-    """Читает начало файла, если он не симлинк и не больше max_size."""
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return b""
-    if size <= 0 or size > max_size or has_symlink_in_path(path):
+def _read_bounded_prefix(path: Path, read_len: int, *, max_size: int) -> bytes:
+    """Начало файла через read_bytes_bounded. Симлинк и ошибка лимита — пустые байты."""
+    if has_symlink_in_path(path):
         return b""
     try:
-        with path.open("rb") as fh:
-            return fh.read(read_len)
-    except OSError:
+        return read_bytes_bounded(path, max_size, read_len=read_len)
+    except (OSError, ValueError):
         return b""
+
+
+def _plist_dict(plist_path: Path) -> dict:
+    """Info.plist как словарь. Битый, пустой или слишком большой файл — пустой словарь."""
+    raw = _read_bounded_prefix(plist_path, 512_000, max_size=512_000)
+    if not raw:
+        return {}
+    try:
+        data = plistlib.loads(raw)
+    except (plistlib.InvalidFileException, ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _plist_bundle_fields(plist_path: Path) -> Tuple[str, str]:
     """Возвращает (CFBundleExecutable, CFBundleName) либо пустые строки."""
-    raw = _read_bytes_capped(plist_path, 512_000, max_size=512_000)
-    if not raw:
-        return "", ""
-    try:
-        data = plistlib.loads(raw)
-    except (plistlib.InvalidFileException, ValueError, TypeError):
-        return "", ""
-    if not isinstance(data, dict):
-        return "", ""
+    data = _plist_dict(plist_path)
     executable = str(data.get("CFBundleExecutable") or "").strip()
     bundle_name = str(data.get("CFBundleName") or "").strip()
     return executable, bundle_name
 
 
+def macos_bundle_version(bundle: Path) -> str:
+    """Короткая версия бандла: CFBundleShortVersionString, иначе CFBundleVersion."""
+    try:
+        if bundle.is_symlink() or not bundle.is_dir() or has_symlink_in_path(bundle):
+            return ""
+    except OSError:
+        return ""
+    data = _plist_dict(bundle / "Contents" / "Info.plist")
+    short = str(data.get("CFBundleShortVersionString") or "").strip()
+    if short:
+        return short[:48]
+    return str(data.get("CFBundleVersion") or "").strip()[:48]
+
+
 def _is_macho_file(path: Path) -> bool:
     """Первые байты файла — Mach-O или universal binary."""
-    raw = _read_bytes_capped(path, 4, max_size=256 * 1024 * 1024)
+    raw = _read_bounded_prefix(path, 4, max_size=256 * 1024 * 1024)
     return raw in _MACHO_MAGICS
 
 
 def _non_launcher_dll(script: Path) -> str:
     """Dll, которую shell-скрипт запускает через dotnet. Лаунчерные dll пропускаются."""
-    raw = _read_bytes_capped(script, 16_000, max_size=64_000)
+    raw = _read_bounded_prefix(script, 16_000, max_size=64_000)
     if not raw:
         return ""
     text = raw.decode("utf-8", errors="ignore")

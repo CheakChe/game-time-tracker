@@ -872,6 +872,74 @@ class KeychainSecretTests(unittest.TestCase):
             l_cfg._set_secret_status(protected=False, unreadable=False)
             INTEGRATION_HEALTH.clear()
 
+    def test_secret_boot_log_names_system_key_store(self) -> None:
+        """Журнал миграции и ошибки секретов не называет DPAPI."""
+        import json
+
+        import launcher.config as l_cfg
+        import library.secrets as sec
+        from library.network import INTEGRATION_HEALTH, get_network_policy, set_network_policy
+
+        def _protect(raw: bytes) -> bytes:
+            return b"DP:" + raw
+
+        def _unprotect(blob: bytes) -> bytes:
+            if not blob.startswith(b"DP:"):
+                raise OSError("foreign")
+            return blob[3:]
+
+        previous = get_network_policy()
+        sec.set_secret_backend(_protect, _unprotect)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "app_config.json"
+                logs: list[str] = []
+
+                def _capture(line: str) -> None:
+                    logs.append(line)
+
+                cfg_path.write_text(
+                    json.dumps({"network": {"offline_mode": False, "ra_api_key": "PLAIN_KEY"}}),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(l_cfg, "boot_log", side_effect=_capture):
+                    l_cfg.load_network_policy(config_path=cfg_path)
+                self.assertTrue(any("мигрированы в системное хранилище ключей" in line for line in logs))
+                self.assertFalse(any("DPAPI" in line for line in logs))
+
+                logs.clear()
+                cfg_path.write_text(
+                    json.dumps({"network": {"offline_mode": False, "ra_api_key": "PLAIN_KEY"}}),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(l_cfg, "boot_log", side_effect=_capture), mock.patch.object(
+                    l_cfg, "write_config_atomic", side_effect=OSError("disk")
+                ):
+                    l_cfg.load_network_policy(config_path=cfg_path)
+                self.assertTrue(any("мигрировать секреты в системное хранилище ключей" in line for line in logs))
+                self.assertFalse(any("DPAPI" in line for line in logs))
+
+                logs.clear()
+                cfg_path.write_text(
+                    json.dumps({"network": {"offline_mode": False, "ra_api_key": "dpapi:Zm9yZWlnbg=="}}),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(l_cfg, "boot_log", side_effect=_capture):
+                    l_cfg.load_network_policy(config_path=cfg_path)
+                self.assertTrue(
+                    any("расшифровать секреты системного хранилища ключей" in line for line in logs)
+                )
+                self.assertFalse(any("DPAPI" in line for line in logs))
+        finally:
+            sec.reset_secret_backend()
+            set_network_policy(
+                offline_mode=previous.get("offline_mode"),
+                enabled_sources=previous.get("enabled_sources"),
+                ra_api_key=previous.get("ra_api_key", ""),
+            )
+            l_cfg._set_secret_status(protected=False, unreadable=False)
+            INTEGRATION_HEALTH.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

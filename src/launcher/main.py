@@ -494,10 +494,17 @@ def bind_mac_status_on_window_events(window: Any, tray: Any, *, start_hidden: bo
     """Подписывает loaded/shown на создание строки меню.
 
     Импорт PyObjCTools меню не создаёт: его создаёт `tray.start()` на главном потоке.
-    Если AppHelper не импортировался, пользователь видит диалог, а скрытое окно открывается.
+    События loaded и shown оба зовут один обработчик, но постановка на главный поток
+    выполняется один раз. Если AppHelper не импортировался, пользователь видит диалог,
+    а скрытое окно открывается.
     """
+    scheduled = False
 
     def _install() -> None:
+        nonlocal scheduled
+        if scheduled:
+            return
+        scheduled = True
         try:
             from PyObjCTools import AppHelper
         except ImportError as exc:

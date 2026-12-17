@@ -920,6 +920,102 @@ class TestScannersAndMetadata(unittest.TestCase):
             popen.assert_called_once_with(["open", str(bundle.resolve())])
 
 
+    def test_gog_galaxy_installed_fills_disk_fields_without_exe_stub(self):
+        """Galaxy на macOS берёт размер, версию и дату с диска и не подставляет .exe."""
+        import plistlib
+        import re
+        from unittest import mock
+        from library.scanners.gog import _scan_gog_galaxy_installed
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            played = home / "Hollow"
+            played.mkdir()
+            payload = played / "payload.bin"
+            payload.write_bytes(b"x" * 1000)
+            (played / "goggame-77.info").write_text(
+                json.dumps({"version": "1.5.78.11833", "gameId": "77"}),
+                encoding="utf-8",
+            )
+            app = played / "Hollow Knight.app"
+            macos = app / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            plist_path = app / "Contents" / "Info.plist"
+            plist_path.write_bytes(plistlib.dumps({
+                "CFBundleExecutable": "hollow",
+                "CFBundleName": "Hollow Knight",
+                "CFBundleShortVersionString": "9.9.9",
+            }))
+            macho = macos / "hollow"
+            macho.write_bytes(b"\xfe\xed\xfa\xcf" + b"m" * 64)
+
+            plist_only = home / "PlistOnly"
+            plist_app = plist_only / "Plist Game.app"
+            (plist_app / "Contents").mkdir(parents=True)
+            (plist_app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleShortVersionString": "2.1.0",
+                "CFBundleExecutable": "plistgame",
+            }))
+
+            missing = home / "Missing"
+            missing.mkdir()
+
+            dbp = home / "galaxy-2.0.db"
+            conn = sqlite3.connect(dbp)
+            conn.execute("CREATE TABLE LimitedDetails (productId INTEGER, title TEXT)")
+            conn.execute("CREATE TABLE InstalledBaseProducts (productId INTEGER, installationPath TEXT)")
+            conn.executemany(
+                "INSERT INTO LimitedDetails VALUES (?, ?)",
+                [(77, "Hollow Knight"), (88, "Plist Game"), (99, "Lost Title")],
+            )
+            conn.executemany(
+                "INSERT INTO InstalledBaseProducts VALUES (?, ?)",
+                [(77, str(played)), (88, str(plist_only)), (99, str(missing))],
+            )
+            conn.commit()
+            conn.close()
+
+            expected_size = (
+                payload.stat().st_size
+                + (played / "goggame-77.info").stat().st_size
+                + plist_path.stat().st_size
+                + macho.stat().st_size
+            )
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", True),
+                mock.patch("library.scanners.gog.IS_MACOS", True),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            ):
+                games = _scan_gog_galaxy_installed(dbp)
+            by_id = {game.app_id: game for game in games}
+            hollow = by_id["77"]
+            self.assertEqual(hollow.process_name, "hollow")
+            self.assertEqual(hollow.size_bytes, expected_size)
+            self.assertEqual(hollow.version, "1.5.78.11833")
+            self.assertRegex(hollow.last_updated, r"^\d{4}-\d{2}-\d{2}$")
+            self.assertNotIn(".exe", hollow.process_name)
+
+            plist_game = by_id["88"]
+            self.assertEqual(plist_game.version, "2.1.0")
+            self.assertTrue(plist_game.executable_path.endswith("Plist Game.app"))
+            self.assertFalse(plist_game.process_name.lower().endswith(".exe"))
+
+            lost = by_id["99"]
+            self.assertEqual(lost.process_name, "lost_title.app")
+            self.assertEqual(lost.size_bytes, 0)
+            self.assertEqual(lost.version, "")
+            self.assertRegex(lost.last_updated, re.compile(r"^\d{4}-\d{2}-\d{2}$"))
+
+            with (
+                mock.patch("library.scanners.fs_probe.IS_MACOS", False),
+                mock.patch("library.scanners.gog.IS_MACOS", False),
+                mock.patch("library.scanners.macos_bundle.has_symlink_in_path", return_value=False),
+            ):
+                windows_stub = _scan_gog_galaxy_installed(dbp)
+            lost_win = next(game for game in windows_stub if game.app_id == "99")
+            self.assertEqual(lost_win.process_name, "lost_title.exe")
+
+
     def test_guess_game_executable_resolves_macos_bundle(self):
         """На macOS общий резолв предпочитает бандл .app, без macOS остаётся .exe."""
         from unittest import mock

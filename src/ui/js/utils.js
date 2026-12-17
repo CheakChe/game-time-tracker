@@ -164,6 +164,12 @@ function storeIconSvg(store) {
   if (s === "gog") {
     return `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 16.2a6.2 6.2 0 1 1 5.64-8.8h-2.4a3.9 3.9 0 1 0 .54 3.6H12v-2h6.12a6.2 6.2 0 0 1-6.12 7.2z"/></svg>`;
   }
+  if (s === "minecraft") {
+    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path opacity=".55" d="M12 1.8 21 7v10.2L12 22.2 3 17.2V7L12 1.8z"/><path d="M12 1.8 21 7 12 12.2 3 7 12 1.8z"/></svg>`;
+  }
+  if (s === "horizon") {
+    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 13.2a5.2 5.2 0 0 1 10 0H7z"/><path d="M3 12.5h18v2.3H3z"/></svg>`;
+  }
   return `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-6v2h3v2H7v-2h3v-2H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm1 2v8h14V7H5z"/></svg>`;
 }
 

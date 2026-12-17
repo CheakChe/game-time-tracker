@@ -9,12 +9,20 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from tracker.io_utils import loads_json_bounded, open_sqlite_readonly
-from tracker.platform_gate import IS_WINDOWS
+from tracker.platform_gate import IS_MACOS, IS_WINDOWS
 
 from ..models import ScannedGame, slugify
 from ..network import INTEGRATION_HEALTH
 from .base import find_gog_galaxy_db
-from .fs_probe import guess_game_executable
+from .fs_probe import (
+    _clean_version_string,
+    _compute_dir_size_bytes,
+    _guess_last_updated_from_fs,
+    _guess_version_from_path,
+    _read_local_marker_info,
+    guess_game_executable,
+    macos_bundle_version,
+)
 
 __all__ = [
     "GogStoreScanner",
@@ -152,6 +160,28 @@ def _gog_installed_rows(conn: sqlite3.Connection, tables: Dict[str, str]) -> Lis
     return rows
 
 
+def _gog_process_fallback(title: str) -> str:
+    """Имя процесса, если бинарник не найден: бандл на macOS, иначе .exe."""
+    slug = slugify(title)
+    if IS_MACOS:
+        return f"{slug}.app"
+    return f"{slug}.exe"
+
+
+def _gog_install_snapshot(install_dir: str, exe_path: str) -> Tuple[int, str, str]:
+    """Размер, версия и дата с диска: маркеры GOG, сегмент пути, затем версия бандла."""
+    size_bytes = _compute_dir_size_bytes(install_dir, max_seconds=1.5) if install_dir else 0
+    last_updated = _guess_last_updated_from_fs(exe_path, install_dir)
+    version = ""
+    if install_dir:
+        version = str(_read_local_marker_info(install_dir).get("version") or "")
+    if not version:
+        version = _guess_version_from_path(exe_path, install_dir)
+    if not version and exe_path:
+        version = _clean_version_string(macos_bundle_version(Path(exe_path)))
+    return size_bytes, version, last_updated
+
+
 def _scan_gog_galaxy_installed(db_path_override: Optional[Path] = None) -> List[ScannedGame]:
     """Сканирует установленные игры GOG Galaxy по таблице InstalledBaseProducts."""
     playtimes = _load_gog_galaxy_playtimes(db_path_override)
@@ -186,7 +216,8 @@ def _scan_gog_galaxy_installed(db_path_override: Optional[Path] = None) -> List[
             if install_dir:
                 exe_path, proc_name = guess_game_executable(install_dir, title)
             if not proc_name:
-                proc_name = f"{slugify(title)}.exe"
+                proc_name = _gog_process_fallback(title)
+            size_bytes, version, last_updated = _gog_install_snapshot(install_dir, exe_path)
             games.append(
                 ScannedGame(
                     title=title,
@@ -196,9 +227,9 @@ def _scan_gog_galaxy_installed(db_path_override: Optional[Path] = None) -> List[
                     executable_path=exe_path,
                     process_name=proc_name,
                     launch_uri=f"goggalaxy://openGameView/{game_id}",
-                    size_bytes=0,
-                    version="",
-                    last_updated="",
+                    size_bytes=size_bytes,
+                    version=version,
+                    last_updated=last_updated,
                     store_playtime_sec=float(playtimes.get(f"gog_{game_id}".lower()) or playtimes.get(game_id.lower()) or 0.0),
                 )
             )
@@ -252,7 +283,7 @@ def _scan_gog_registry(db_path_override: Optional[Path] = None) -> List[ScannedG
                                 if not proc_name and install_dir:
                                     exe_path, proc_name = guess_game_executable(install_dir, title)
                                 if not proc_name:
-                                    proc_name = f"{slugify(title)}.exe"
+                                    proc_name = _gog_process_fallback(title)
                                 games.append(
                                     ScannedGame(
                                         title=title,
