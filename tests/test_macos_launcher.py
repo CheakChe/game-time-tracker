@@ -240,6 +240,96 @@ class MacosLockTests(unittest.TestCase):
             self.assertFalse(on_appkit_main_thread(fallback=True))
             self.assertFalse(on_appkit_main_thread(fallback=False))
 
+    def test_appkit_hop_is_one_function(self) -> None:
+        """Разворот окна и снятие иконки не повторяют проверку «главный поток, иначе callAfter»."""
+        import inspect
+
+        import launcher.macos_status as status
+        import launcher.macos_window as window
+
+        hop = inspect.getsource(window.run_on_appkit_main_thread)
+        self.assertIn("AppHelper.callAfter", hop)
+        for fn in (window.raise_own_macos_windows, status._remove_status_item):
+            source = inspect.getsource(fn)
+            self.assertIn("run_on_appkit_main_thread", source)
+            body = source.replace("run_on_appkit_main_thread", "")
+            self.assertNotIn("AppHelper", body)
+            self.assertNotIn("callAfter", body)
+            self.assertNotIn("on_appkit_main_thread", body)
+
+    def test_raise_off_main_thread_schedules_restore(self) -> None:
+        """С чужого потока разворот только ставится в очередь и до callAfter окна не трогает."""
+        import types
+
+        from launcher.macos_window import raise_own_macos_windows
+
+        calls: list[str] = []
+        scheduled: list[tuple] = []
+
+        class _Thread:
+            @staticmethod
+            def isMainThread() -> bool:
+                return False
+
+        class _Mini:
+            def isMiniaturized(self) -> bool:
+                return True
+
+            def deminiaturize_(self, _sender) -> None:
+                calls.append("demini")
+
+        class _App:
+            def windows(self):
+                return [_Mini()]
+
+        foundation = types.ModuleType("Foundation")
+        foundation.NSThread = _Thread
+        appkit = types.ModuleType("AppKit")
+        appkit.NSApp = _App()
+
+        def _call_after(fn, *args) -> None:
+            scheduled.append((fn, args))
+
+        tools = types.ModuleType("PyObjCTools")
+        tools.AppHelper = types.SimpleNamespace(callAfter=_call_after)
+        with mock.patch.dict(sys.modules, {"Foundation": foundation, "AppKit": appkit, "PyObjCTools": tools}):
+            self.assertTrue(raise_own_macos_windows(lambda _msg: None))
+            self.assertEqual(calls, [])
+            self.assertEqual(len(scheduled), 1)
+            fn, args = scheduled[0]
+            self.assertEqual(fn.__name__, "_raise_own_macos_windows_now")
+            self.assertTrue(fn(*args))
+        self.assertEqual(calls, ["demini"])
+
+    def test_raise_schedule_import_error_shows_dialog(self) -> None:
+        """Нет AppHelper на чужом потоке — разворот не идёт сразу, диалог без имени модуля."""
+        import types
+
+        from launcher import runtime as rt
+        from launcher.macos_window import raise_own_macos_windows
+
+        class _Thread:
+            @staticmethod
+            def isMainThread() -> bool:
+                return False
+
+        foundation = types.ModuleType("Foundation")
+        foundation.NSThread = _Thread
+        detail = "Свёрнутое окно не развёрнуто: вызов с главного потока недоступен."
+        rt._FATAL_DIALOG_KEYS.discard(detail)
+        logged: list[str] = []
+        with (
+            mock.patch.dict(sys.modules, {"Foundation": foundation, "PyObjCTools": types.ModuleType("PyObjCTools")}),
+            mock.patch("launcher.runtime.show_fatal_box") as fatal,
+        ):
+            self.assertFalse(raise_own_macos_windows(logged.append))
+        self.assertTrue(any("запланировать разворот" in line for line in logged))
+        fatal.assert_called_once()
+        text = fatal.call_args.args[1]
+        self.assertIn("главного потока", text)
+        self.assertNotIn("AppHelper", text)
+        self.assertNotIn("PyObjC", text)
+
     def test_show_signal_uses_the_same_open_path_as_the_menu(self) -> None:
         """Сигнал повторного запуска вызывает window.show(), как пункт «Открыть», и не вызывает restore()."""
         from launcher.macos_status import MacStatusController

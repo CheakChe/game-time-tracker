@@ -301,22 +301,35 @@ def _probe_maximized_on_main(appkit: Any, log: _Log) -> Optional[bool]:
     return False if saw_window else None
 
 
-def run_on_appkit_main_thread(action: Callable[[], None], log: _Log) -> None:
+def run_on_appkit_main_thread(
+    action: Callable[..., Any],
+    log: _Log,
+    *args: Any,
+    fallback: bool = True,
+    schedule_error: str = "Кадр окна не передан на главный поток",
+    on_import_error: Callable[[BaseException], None] | None = None,
+) -> Any:
     """Выполняет действие на главном потоке AppKit. Уже на нём — сразу.
 
-    pywebview вызывает обработчики `moved` и `resized` с нового потока.
-    С того потока AppKit не трогаем: `callAfter` переносит чтение кадра.
-    Foundation недоступен — действие выполняется сразу, тесты остаются синхронными.
+    Это единственный переход «поток главный, иначе `AppHelper.callAfter`»:
+    кадр окна, разворот своих окон и снятие иконки меню идут сюда.
+    С чужого потока `callAfter` ставит вызов в очередь, и функция возвращает True.
+    Сбой постановки пишет `schedule_error` и возвращает False.
+    `fallback` — ответ, когда Foundation недоступен: подъём окна передаёт True,
+    снятие иконки меню — False.
     """
-    if on_appkit_main_thread(fallback=True):
-        action()
-        return
+    if on_appkit_main_thread(fallback=fallback):
+        return action(*args)
     try:
         from PyObjCTools import AppHelper
 
-        AppHelper.callAfter(action)
+        AppHelper.callAfter(action, *args)
     except (ImportError, OSError, AttributeError, TypeError) as exc:
-        log(f"Кадр окна не передан на главный поток: {type(exc).__name__}")
+        log(f"{schedule_error}: {type(exc).__name__}")
+        if isinstance(exc, ImportError) and on_import_error is not None:
+            on_import_error(exc)
+        return False
+    return True
 
 
 def refit_macos_content_window(log: _Log) -> bool:
@@ -386,7 +399,7 @@ def on_appkit_main_thread(*, fallback: bool) -> bool:
 
     fallback — ответ, когда Foundation недоступен. Подъём своего окна передаёт True:
     до импорта AppKit вызов идёт с потока, который окно и создаёт. Снятие иконки меню
-    передаёт False и уходит в callAfter, не трогая NSStatusItem с чужого потока.
+    передаёт False: `run_on_appkit_main_thread` тогда не трогает NSStatusItem с чужого потока.
     """
     # Уже загруженный Foundation — в том числе двойник из теста. Повторный import
     # не нужен. Подменённый AppKit без файла ломает настоящий import PyObjC.
@@ -437,18 +450,21 @@ def _raise_own_macos_windows_now(log: _Log) -> bool:
 
 def raise_own_macos_windows(log: _Log) -> bool:
     """Аналог ShowWindow(SW_RESTORE) для своих окон. Чужой процесс этим вызовом не поднимается."""
-    if on_appkit_main_thread(fallback=True):
-        return _raise_own_macos_windows_now(log)
-    try:
-        from PyObjCTools import AppHelper
 
-        AppHelper.callAfter(_raise_own_macos_windows_now, log)
-        return True
-    except (ImportError, OSError, AttributeError, TypeError) as exc:
-        log(f"Не удалось запланировать разворот окна из Dock: {type(exc).__name__}")
-        if isinstance(exc, ImportError):
-            _alert_missing_pyobjc("Свёрнутое окно не развёрнуто: вызов с главного потока недоступен.", exc)
-        return False
+    def _alert(exc: BaseException) -> None:
+        _alert_missing_pyobjc(
+            "Свёрнутое окно не развёрнуто: вызов с главного потока недоступен.",
+            exc,
+        )
+
+    result = run_on_appkit_main_thread(
+        _raise_own_macos_windows_now,
+        log,
+        log,
+        schedule_error="Не удалось запланировать разворот окна из Dock",
+        on_import_error=_alert,
+    )
+    return bool(result)
 
 
 def post_show_window_notification(signal: str, log: _Log) -> bool:

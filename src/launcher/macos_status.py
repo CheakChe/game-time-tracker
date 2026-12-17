@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
-from launcher.macos_window import on_appkit_main_thread
+from launcher.macos_window import run_on_appkit_main_thread
 from launcher.runtime import BOOT_LOG_PATH, SHOW_WINDOW_SIGNAL, boot_log, show_fatal_box
 from launcher.status_controller import status_menu_labels
 from tracker.platform_gate import IS_MACOS
@@ -199,8 +199,8 @@ class MacStatusController:
     def stop(self) -> None:
         """Убирает иконку. Повторный вызов ничего не делает.
 
-        Снятие NSStatusItem идёт на главном потоке AppKit. Прямой вызов не с него
-        нестабилен: если поток уже главный — снимаем сразу, иначе через callAfter.
+        Снятие NSStatusItem идёт на главном потоке AppKit через
+        `run_on_appkit_main_thread`: уже на нём — сразу, иначе вызов только ставится в очередь.
         """
         item = self._item
         delegate = self._delegate
@@ -260,7 +260,7 @@ def _unbind_show_observer(delegate: object) -> None:
 
 
 def _remove_status_item(item: object) -> None:
-    """Снимает NSStatusItem. Вне главного потока AppKit — только через callAfter."""
+    """Снимает NSStatusItem. Вне главного потока AppKit вызов только ставится в очередь."""
 
     def _do_remove() -> None:
         try:
@@ -270,19 +270,18 @@ def _remove_status_item(item: object) -> None:
         except (ImportError, OSError, AttributeError, TypeError) as exc:
             boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")
 
-    if on_appkit_main_thread(fallback=False):
-        _do_remove()
-        return
-    try:
-        from PyObjCTools import AppHelper
+    def _alert(_exc: BaseException) -> None:
+        show_fatal_box(
+            "Game Time Tracker — строка меню",
+            "Иконка строки меню не снята.\n\n"
+            f"Лог: {BOOT_LOG_PATH}",
+            once_key="menu-remove",
+        )
 
-        AppHelper.callAfter(_do_remove)
-    except (ImportError, OSError, AttributeError, TypeError) as exc:
-        boot_log(f"[MENU] Не удалось убрать иконку строки меню: {type(exc).__name__}")
-        if isinstance(exc, ImportError):
-            show_fatal_box(
-                "Game Time Tracker — строка меню",
-                "Иконка строки меню не снята.\n\n"
-                f"Лог: {BOOT_LOG_PATH}",
-                once_key="menu-remove",
-            )
+    run_on_appkit_main_thread(
+        _do_remove,
+        boot_log,
+        fallback=False,
+        schedule_error="[MENU] Не удалось убрать иконку строки меню",
+        on_import_error=_alert,
+    )
