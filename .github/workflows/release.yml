@@ -1,4 +1,4 @@
-name: Release Portable Windows and macOS DMG
+name: Release
 
 on:
   push:

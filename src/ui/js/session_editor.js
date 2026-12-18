@@ -2,7 +2,7 @@
  * Слой 3 (Feature — Визуальный редактор-дорожка сессии):
  * Интерактивная шкала интервалов сессии с масштабированием, перетягиванием границ
  * без сдвига чужих таймстемпов, вставкой состояний в пустые (UNFOCUSED) промежутки,
- * разрезанием/удалением блоков и стеком Undo (Ctrl+Z).
+ * разрезанием/удалением блоков, навигацией с клавиатуры (←/→) и стеком Undo (Ctrl+Z).
  */
 
 import { callApi } from "./api.js";
@@ -35,7 +35,10 @@ const _BUILTIN_EDIT_STATES = [
 
 const _MIN_SEG_MS = 1000;
 const _MAX_UNDO = 40;
-const _MAX_ZOOM = 40;
+const _MIN_MAX_ZOOM = 40;
+const _TARGET_MAX_PX_PER_SEC = 40;
+const _MAX_TRACK_PX = 400000;
+const _RULER_STEPS_SEC = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
 
 const _ed = {
   slug: "",
@@ -169,16 +172,59 @@ function _buildSavePayload() {
   return out;
 }
 
+function _getViewportBaseWidth() {
+  const vpEl = document.getElementById("seViewport");
+  return Math.max(320, vpEl ? vpEl.clientWidth - 20 : 740);
+}
+
+function _computeMaxZoom(spanMs) {
+  const vpWidth = _getViewportBaseWidth();
+  const spanSec = Math.max(1, spanMs / 1000);
+  const desiredTrackPx = Math.min(_MAX_TRACK_PX, spanSec * _TARGET_MAX_PX_PER_SEC);
+  return Math.max(_MIN_MAX_ZOOM, Math.ceil(desiredTrackPx / vpWidth));
+}
+
+function _getTrackPixelWidth() {
+  const wrapEl = document.getElementById("seTrackWrap");
+  const w = wrapEl ? wrapEl.clientWidth : 0;
+  return w > 0 ? w : Math.max(320, _getViewportBaseWidth() * _ed.zoom);
+}
+
 function _renderRuler(spanMs) {
   const rulerEl = document.getElementById("seRuler");
   if (!rulerEl || spanMs <= 0) return;
-  const tickCount = Math.max(4, Math.min(24, Math.round(6 * _ed.zoom)));
-  const withSec = (spanMs / tickCount) < 120000;
+  const vpEl = document.getElementById("seViewport");
+  const trackPx = _getTrackPixelWidth();
+  const spanSec = Math.max(1, spanMs / 1000);
+  const pxPerSec = trackPx / spanSec;
+
+  let stepSec = _RULER_STEPS_SEC[_RULER_STEPS_SEC.length - 1];
+  for (const cand of _RULER_STEPS_SEC) {
+    if (cand * pxPerSec >= 90) {
+      stepSec = cand;
+      break;
+    }
+  }
+  const stepMs = stepSec * 1000;
+  const withSec = stepSec < 60;
+
+  const vpW = vpEl ? vpEl.clientWidth : trackPx;
+  const scrollL = vpEl ? vpEl.scrollLeft : 0;
+  const visStartRatio = Math.max(0, (scrollL - vpW) / trackPx);
+  const visEndRatio = Math.min(1, (scrollL + vpW * 2) / trackPx);
+  const visStartMs = _ed.viewStartMs + visStartRatio * spanMs;
+  const visEndMs = _ed.viewStartMs + visEndRatio * spanMs;
+
+  const firstTick = Math.ceil(visStartMs / stepMs) * stepMs;
   const ticks = [];
-  for (let i = 0; i <= tickCount; i++) {
-    const pct = (i / tickCount) * 100;
-    const ts = _ed.viewStartMs + (spanMs * i) / tickCount;
-    ticks.push(`<span class="se-ruler-tick" data-dyn-left="${pct.toFixed(3)}%">${esc(_fmtClock(ts, withSec))}</span>`);
+  for (let ts = firstTick; ts <= visEndMs; ts += stepMs) {
+    if (ts < _ed.viewStartMs || ts > _ed.viewEndMs) continue;
+    const pct = ((ts - _ed.viewStartMs) / spanMs) * 100;
+    ticks.push(`<span class="se-ruler-tick" data-dyn-left="${pct.toFixed(4)}%">${esc(_fmtClock(ts, withSec))}</span>`);
+  }
+  if (!ticks.length) {
+    ticks.push(`<span class="se-ruler-tick" data-dyn-left="0%">${esc(_fmtClock(_ed.viewStartMs, true))}</span>`);
+    ticks.push(`<span class="se-ruler-tick" data-dyn-left="100%">${esc(_fmtClock(_ed.viewEndMs, true))}</span>`);
   }
   rulerEl.innerHTML = ticks.join("");
 }
@@ -220,17 +266,21 @@ function _renderTrack() {
   if (!wrapEl || !laneEl) return;
   const spanMs = Math.max(_MIN_SEG_MS, _ed.viewEndMs - _ed.viewStartMs);
   setElStyle(wrapEl, "width", `${Math.round(_ed.zoom * 100)}%`);
+  const trackPx = _getTrackPixelWidth();
   _renderRuler(spanMs);
 
   const blocksHtml = _ed.segments.map((seg, idx) => {
     const leftPct = ((seg.startMs - _ed.viewStartMs) / spanMs) * 100;
-    const widthPct = Math.max(0.25, ((seg.endMs - seg.startMs) / spanMs) * 100);
+    const widthPct = ((seg.endMs - seg.startMs) / spanMs) * 100;
+    const segPx = (widthPct / 100) * trackPx;
     const col = getStateColor(seg.state, _ed.customStates);
     const lbl = getStateLabel(seg.state, _ed.customStates);
     const durSec = (seg.endMs - seg.startMs) / 1000;
     const isSel = idx === _ed.selectedIdx;
+    const narrowCls = segPx < 24 ? " is-narrow" : "";
+    const tinyCls = segPx < 14 ? " is-tiny" : "";
     return `
-      <div class="se-seg${isSel ? " is-selected" : ""}" data-seg-idx="${idx}" data-dyn-left="${leftPct.toFixed(4)}%" data-dyn-w="${widthPct.toFixed(4)}%" data-dyn-bg="${esc(col)}" title="${esc(lbl)} (${_fmtClock(seg.startMs)}–${_fmtClock(seg.endMs)}, ${fmtDur(durSec)})">
+      <div class="se-seg${isSel ? " is-selected" : ""}${narrowCls}${tinyCls}" data-seg-idx="${idx}" data-dyn-left="${leftPct.toFixed(4)}%" data-dyn-w="${widthPct.toFixed(4)}%" data-dyn-bg="${esc(col)}" title="${esc(lbl)} (${_fmtClock(seg.startMs)}–${_fmtClock(seg.endMs)}, ${fmtDur(durSec)})">
         <div class="se-handle se-handle-l" data-seg-idx="${idx}" data-handle="left"></div>
         <span class="se-seg-label">${esc(lbl)}</span>
         <div class="se-handle se-handle-r" data-seg-idx="${idx}" data-handle="right"></div>
@@ -240,7 +290,7 @@ function _renderTrack() {
   let gapHtml = "";
   if (_ed.selectedGap) {
     const gLeft = ((_ed.selectedGap.startMs - _ed.viewStartMs) / spanMs) * 100;
-    const gWidth = Math.max(0.4, ((_ed.selectedGap.endMs - _ed.selectedGap.startMs) / spanMs) * 100);
+    const gWidth = ((_ed.selectedGap.endMs - _ed.selectedGap.startMs) / spanMs) * 100;
     gapHtml = `<div class="se-gap-marker" data-dyn-left="${gLeft.toFixed(4)}%" data-dyn-w="${gWidth.toFixed(4)}%"></div>`;
   }
 
@@ -299,9 +349,97 @@ function _renderInspector() {
   setHidden(hintBox, false);
 }
 
-function _setZoom(nextZoom) {
-  _ed.zoom = Math.max(1, Math.min(_MAX_ZOOM, Number(nextZoom) || 1));
+function _scrollSelectionIntoView() {
+  const vpEl = document.getElementById("seViewport");
+  if (!vpEl) return;
+  const spanMs = Math.max(_MIN_SEG_MS, _ed.viewEndMs - _ed.viewStartMs);
+  let targetMs = NaN;
+  if (_ed.selectedIdx >= 0 && _ed.selectedIdx < _ed.segments.length) {
+    const seg = _ed.segments[_ed.selectedIdx];
+    targetMs = (seg.startMs + seg.endMs) / 2;
+  } else if (_ed.selectedGap) {
+    targetMs = (_ed.selectedGap.startMs + _ed.selectedGap.endMs) / 2;
+  }
+  if (!Number.isFinite(targetMs)) return;
+  const trackPx = _getTrackPixelWidth();
+  const centerPx = ((targetMs - _ed.viewStartMs) / spanMs) * trackPx;
+  const pad = Math.min(80, vpEl.clientWidth * 0.2);
+  if (centerPx < vpEl.scrollLeft + pad || centerPx > vpEl.scrollLeft + vpEl.clientWidth - pad) {
+    vpEl.scrollLeft = Math.max(0, Math.round(centerPx - vpEl.clientWidth / 2));
+    _renderRuler(spanMs);
+  }
+}
+
+function _stepSelection(delta) {
+  if (!_ed.segments.length) return;
+  if (_ed.selectedIdx >= 0 && _ed.selectedIdx < _ed.segments.length) {
+    const nextIdx = Math.max(0, Math.min(_ed.segments.length - 1, _ed.selectedIdx + delta));
+    if (nextIdx === _ed.selectedIdx) {
+      _scrollSelectionIntoView();
+      return;
+    }
+    _ed.selectedIdx = nextIdx;
+    _ed.selectedGap = null;
+  } else if (_ed.selectedGap) {
+    let targetIdx = delta < 0 ? 0 : _ed.segments.length - 1;
+    if (delta < 0) {
+      for (let i = _ed.segments.length - 1; i >= 0; i--) {
+        if (_ed.segments[i].endMs <= _ed.selectedGap.startMs) {
+          targetIdx = i;
+          break;
+        }
+      }
+    } else {
+      for (let i = 0; i < _ed.segments.length; i++) {
+        if (_ed.segments[i].startMs >= _ed.selectedGap.endMs) {
+          targetIdx = i;
+          break;
+        }
+      }
+    }
+    _ed.selectedIdx = targetIdx;
+    _ed.selectedGap = null;
+  } else {
+    _ed.selectedIdx = delta < 0 ? _ed.segments.length - 1 : 0;
+    _ed.selectedGap = null;
+  }
   _renderTrack();
+  _scrollSelectionIntoView();
+}
+
+function _setZoom(nextZoom, anchorClientX = null) {
+  const spanMs = Math.max(_MIN_SEG_MS, _ed.viewEndMs - _ed.viewStartMs);
+  const maxZoom = _computeMaxZoom(spanMs);
+  const clamped = Math.max(1, Math.min(maxZoom, Number(nextZoom) || 1));
+
+  const vpEl = document.getElementById("seViewport");
+  const oldTrackPx = _getTrackPixelWidth();
+  let anchorOffsetPx = vpEl ? vpEl.clientWidth / 2 : 0;
+  let anchorRatio = 0;
+
+  if (vpEl && oldTrackPx > 0) {
+    if (anchorClientX !== null) {
+      const vpRect = vpEl.getBoundingClientRect();
+      anchorOffsetPx = Math.max(0, Math.min(vpEl.clientWidth, anchorClientX - vpRect.left));
+      anchorRatio = (vpEl.scrollLeft + anchorOffsetPx) / oldTrackPx;
+    } else if (_ed.selectedIdx >= 0 && _ed.selectedIdx < _ed.segments.length) {
+      const seg = _ed.segments[_ed.selectedIdx];
+      anchorRatio = ((seg.startMs + seg.endMs) / 2 - _ed.viewStartMs) / spanMs;
+    } else if (_ed.selectedGap) {
+      anchorRatio = ((_ed.selectedGap.startMs + _ed.selectedGap.endMs) / 2 - _ed.viewStartMs) / spanMs;
+    } else {
+      anchorRatio = (vpEl.scrollLeft + anchorOffsetPx) / oldTrackPx;
+    }
+  }
+
+  _ed.zoom = clamped;
+  _renderTrack();
+
+  if (vpEl && clamped > 1) {
+    const newTrackPx = _getTrackPixelWidth();
+    vpEl.scrollLeft = Math.max(0, Math.round(anchorRatio * newTrackPx - anchorOffsetPx));
+    _renderRuler(spanMs);
+  }
 }
 
 function _undo() {
@@ -587,10 +725,24 @@ function openSessionEditorModal(sessionPayload) {
 }
 
 let _eventsBound = false;
+let _rulerScrollBound = false;
+function _bindViewportScroll() {
+  if (_rulerScrollBound || typeof document === "undefined") return;
+  const vp = document.getElementById("seViewport");
+  if (!vp) return;
+  _rulerScrollBound = true;
+  vp.addEventListener("scroll", () => {
+    const spanMs = Math.max(_MIN_SEG_MS, _ed.viewEndMs - _ed.viewStartMs);
+    if (spanMs > 0) _renderRuler(spanMs);
+  }, { passive: true });
+}
+
 function _bindEditorPointerEvents() {
   if (_eventsBound || typeof document === "undefined") return;
   _eventsBound = true;
+  _bindViewportScroll();
   document.addEventListener("mousedown", (e) => {
+    _bindViewportScroll();
     if (e.target && e.target.closest && e.target.closest("#seLane")) {
       _onLaneMouseDown(e);
     }
@@ -600,9 +752,10 @@ function _bindEditorPointerEvents() {
   document.addEventListener("wheel", (e) => {
     const vp = e.target && e.target.closest && e.target.closest("#seViewport");
     if (!vp || !e.ctrlKey) return;
+    _bindViewportScroll();
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.35 : 1 / 1.35;
-    _setZoom(_ed.zoom * factor);
+    _setZoom(_ed.zoom * factor, e.clientX);
   }, { passive: false });
   window.addEventListener("keydown", (e) => {
     const modal = document.getElementById("sessionEditorModal");
@@ -611,6 +764,27 @@ function _bindEditorPointerEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
       e.preventDefault();
       _undo();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      _stepSelection(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      _stepSelection(1);
+    } else if (e.key === "Home" && _ed.segments.length) {
+      e.preventDefault();
+      _ed.selectedIdx = 0;
+      _ed.selectedGap = null;
+      _renderTrack();
+      _scrollSelectionIntoView();
+    } else if (e.key === "End" && _ed.segments.length) {
+      e.preventDefault();
+      _ed.selectedIdx = _ed.segments.length - 1;
+      _ed.selectedGap = null;
+      _renderTrack();
+      _scrollSelectionIntoView();
     }
   });
 }
