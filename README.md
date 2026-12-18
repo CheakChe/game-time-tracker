@@ -21,7 +21,7 @@ A desktop game launcher and real-gameplay time tracker for Windows 10/11 and mac
 
 ## Installing a Release
 
-Download the archive or disk image from the [Releases](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FCheakChe%2Fgame-time-tracker%2Freleases) page:
+Download the archive or disk image from the [Releases](https://github.com/CheakChe/game-time-tracker/releases) page:
 
 - **Windows:** Extract `GameTimeTracker-vX.Y.Z-win64-portable.zip` to any folder and run `GameTimeTracker.exe`. All user data (`games/`, `logs/`, `app_config.json`) is stored alongside the executable.
 - **macOS:** Open `GameTimeTracker-vX.Y.Z-macos-x86_64.dmg` and drag `GameTimeTracker.app` to `/Applications`. The release build targets `x86_64` and runs on Apple Silicon via Rosetta. Because the app is not signed with an Apple Developer certificate or notarized, right-click the app and select **Open** on first launch.
