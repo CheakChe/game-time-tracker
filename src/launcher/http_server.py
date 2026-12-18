@@ -253,6 +253,8 @@ def start_local_asset_server(
         def do_HEAD(self):
             try:
                 self._handle_get(head_only=True)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                return
             except Exception as e:
                 INTEGRATION_HEALTH.record_error(
                     "local_http",
@@ -269,6 +271,8 @@ def start_local_asset_server(
         def do_GET(self):
             try:
                 self._handle_get(head_only=False)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                return
             except Exception as e:
                 INTEGRATION_HEALTH.record_error(
                     "local_http",

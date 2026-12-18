@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -23,8 +24,10 @@ from typing import Tuple
 
 __all__ = [
     "DIST_APP_NAME",
+    "FORBIDDEN_RUNTIME_ENTRIES",
     "ROOT_DIR",
     "SPEC_PATH",
+    "assert_no_runtime_artifacts",
     "build_portable_zip",
     "compute_sha256",
     "parse_semver",
@@ -42,6 +45,7 @@ SPEC_PATH = ROOT_DIR / "packaging" / "game_time_tracker.spec"
 BUILD_DIR = ROOT_DIR / "build"
 DIST_DIR = ROOT_DIR / "dist"
 DIST_APP_NAME = "GameTimeTracker"
+FORBIDDEN_RUNTIME_ENTRIES = frozenset({"logs", "games", "app_config.json"})
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
 
@@ -145,10 +149,45 @@ def compute_sha256(file_path: Path) -> str:
     return h.hexdigest()
 
 
+def assert_no_runtime_artifacts(app_dir: Path) -> None:
+    """Проверяет, что в каталоге сборки нет пользовательских/runtime-артефактов (logs, games, app_config.json)."""
+    found = sorted(
+        entry.name for entry in app_dir.iterdir()
+        if entry.name.lower() in FORBIDDEN_RUNTIME_ENTRIES
+    )
+    if found:
+        raise RuntimeError(
+            f"В каталоге сборки обнаружены лишние runtime-артефакты ({', '.join(found)}): {app_dir}"
+        )
+
+
+def _run_self_check(exe_path: Path, app_dir: Path) -> None:
+    """Запускает headless --self-check с изолированным GTT_APP_DIR, чтобы не писать логи в dist/."""
+    with tempfile.TemporaryDirectory(prefix="gtt-win-selfcheck-") as tmp:
+        env = os.environ.copy()
+        env["GTT_APP_DIR"] = tmp
+        print(f"[build_release] Smoke-тест: {exe_path} --self-check")
+        proc = subprocess.run(
+            [str(exe_path), "--self-check"],
+            cwd=str(app_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
+    if proc.stderr.strip():
+        print(proc.stderr.strip(), file=sys.stderr)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Smoke-тест --self-check завершился с кодом {proc.returncode}")
+
+
 def build_portable_zip(app_dir: Path, zip_path: Path) -> Path:
     """Упаковывает каталог --onedir в портативный .zip с корневой папкой GameTimeTracker/."""
     if not app_dir.is_dir():
         raise FileNotFoundError(f"Каталог сборки не найден: {app_dir}")
+    assert_no_runtime_artifacts(app_dir)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = zip_path.with_suffix(".zip.tmp")
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -208,20 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         raise FileNotFoundError(f"Собранный бинарник не найден: {exe_path}")
 
     if not args.skip_self_check:
-        print(f"[build_release] Smoke-тест: {exe_path} --self-check")
-        proc = subprocess.run(
-            [str(exe_path), "--self-check"],
-            cwd=str(app_dir),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.stdout.strip():
-            print(proc.stdout.strip())
-        if proc.stderr.strip():
-            print(proc.stderr.strip(), file=sys.stderr)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Smoke-тест --self-check завершился с кодом {proc.returncode}")
+        _run_self_check(exe_path, app_dir)
 
     archive_name = f"{DIST_APP_NAME}-v{version_str}-win64-portable.zip"
     archive_path = DIST_DIR / archive_name

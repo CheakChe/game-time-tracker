@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "game-time-tracker"
-version = "1.2.1"
-description = "Настольный игровой лаунчер и трекер реального игрового времени для Windows 10/11"
-readme = "plan.md"
+version = "1.2.2"
+description = "Настольный игровой лаунчер и трекер реального игрового времени для Windows 10/11 и macOS"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "pywebview>=6.0,<7",

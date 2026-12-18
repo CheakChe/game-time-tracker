@@ -156,6 +156,7 @@ def run_self_check(*, check_runtime_deps: Optional[bool] = None) -> int:
             ("/ui/css/utilities.css", "text/css"),
         ):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+                resp.read()
                 if resp.status != 200:
                     errors.append(f"HTTP {path} вернул статус {resp.status}")
                 ct = (resp.headers.get("Content-Type") or "").lower()

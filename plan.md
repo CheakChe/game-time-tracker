@@ -1,9 +1,9 @@
 # PLAN.md — Текущий статус и очередь задач
 
 ## Текущее состояние
-- **Версия:** `1.1.0` (синхронизирована между `pyproject.toml` и `src/launcher/runtime.py`).
+- **Версия:** `1.2.2` (синхронизирована между `pyproject.toml` и `src/launcher/runtime.py`).
 - **Архитектура:** чистый `src/`-layout с четырьмя изолированными слоями (`src/launcher/` → `src/library/` → `src/tracker/` + офлайн-фронтенд `src/ui/`: 6 слоёв CSS `tokens/base/components/views/modals/utilities`, 18 нативных ES-модулей L0→L4, 20 a11y-модалок, строгий CSP `style-src 'self'; img-src 'self' data:`), единая точка входа `launcher.pyw`. На macOS живой захват выключен (`platform_gate.py`): учёт запуска через `step(presence=...)` пишет `GAMEPLAY` / `AFK` / `UNFOCUSED` (`presence.py`, `launched_time.py`), строка меню — `macos_status.py` / `StatusController`, секреты — `keychain_store.py`, сборка DMG описана в `README.md`.
-- **База проверок:** **393/393** тестов (`python -W error::SyntaxWarning -m unittest discover -s tests -v`), `ruff check`, синтаксис всех 18 ES-модулей (`node --input-type=module --check`).
+- **База проверок:** **399/399** тестов (`python -W error::SyntaxWarning -m unittest discover -s tests -v`), `ruff check`, синтаксис всех 18 ES-модулей (`node --input-type=module --check`).
 - **Завершённые вехи:**
   - `v1.0.0`: модульный рефакторинг монолитов, унификация контрактов `LauncherApi` ↔ `callApi()`, потокобезопасный `BoundedStatCache`, производный `timeline_cache.json`, DPAPI-шифрование секретов, Tier 0–2 сигналы и «Красная линия» античитов, сканеры магазинов/эмуляторов, авто-бэкапы и аудит стабилизации.
   - `v1.1.0`: полировка UI и навигации (закрытие модалок по `mousedown`, контекстное меню `#gameContextMenu`, избранное, скрытие игр), недельный календарь активности Пн–Вс, общий `renderSessionsFeedCard()`, сортировка ачивок, CSP-безопасное превью и настройка обложки/иконки (`#gameMediaModal`), переносимый экспорт/импорт настроек (`gtt-app-settings` v1), системный трей Windows (`tray.py`), автостарт (`autostart.py`), `#appSettingsModal`, PR-контур CI и диагностический лог `session_debug.log`.

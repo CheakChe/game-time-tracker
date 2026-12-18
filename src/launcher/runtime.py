@@ -88,7 +88,7 @@ __all__ = [
 # Одно имя и для Win32 RegisterWindowMessage, и для уведомления между процессами macOS.
 SHOW_WINDOW_SIGNAL: str = "GameTimeTracker_ShowWindow"
 
-APP_VERSION: str = "1.2.1"
+APP_VERSION: str = "1.2.2"
 IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
 
 
@@ -118,10 +118,10 @@ def _is_macos_app_bundle(exe_path: Path) -> bool:
 
 def _frozen_user_data_dir(exe_path: Path) -> Path:
     """Папка данных frozen-сборки. Внутри `.app` это Application Support, чтобы не писать в бандл."""
+    override = os.environ.get("GTT_APP_DIR", "").strip()
+    if override and not is_unc_or_control_path(override):
+        return Path(override).expanduser()
     if IS_MACOS and _is_macos_app_bundle(exe_path):
-        override = os.environ.get("GTT_APP_DIR", "").strip()
-        if override and not is_unc_or_control_path(override):
-            return Path(override).expanduser()
         return Path.home() / "Library" / "Application Support" / "GameTimeTracker"
     return exe_path.parent
 
