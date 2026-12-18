@@ -88,7 +88,7 @@ __all__ = [
 # Одно имя и для Win32 RegisterWindowMessage, и для уведомления между процессами macOS.
 SHOW_WINDOW_SIGNAL: str = "GameTimeTracker_ShowWindow"
 
-APP_VERSION: str = "1.2.0"
+APP_VERSION: str = "1.2.1"
 IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
 
 
